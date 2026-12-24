@@ -223,13 +223,49 @@ pub async fn spawn_web_ui_server(
     Ok((ui_url, handle))
 }
 
+/// 检测本机指定端口是否已有正在运行的 `drift` Web 控制台实例（用于双击应用图标时的单实例唤起）。
+pub async fn probe_existing_instance(port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = tokio::time::timeout(Duration::from_millis(250), TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let req = format!(
+        "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    tokio::time::timeout(Duration::from_millis(250), stream.write_all(req.as_bytes()))
+        .await
+        .ok()?
+        .ok()?;
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_millis(250), stream.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf[..n]);
+    if text.contains("\"endpoint_id\"") {
+        Some(format!("{HTTP_SCHEME}://127.0.0.1:{port}"))
+    } else {
+        None
+    }
+}
+
 /// 使用操作系统默认浏览器打开内置 Web 控制台。
 pub fn open_in_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let res = Command::new("open").arg(url).spawn();
 
     #[cfg(target_os = "windows")]
-    let res = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let res = {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(0x0800_0000)
+            .spawn()
+    };
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let res = Command::new("xdg-open").arg(url).spawn();

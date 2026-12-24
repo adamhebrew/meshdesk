@@ -1,10 +1,12 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod autostart;
 mod client_app;
 mod host_service;
 mod web_ui;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
@@ -13,7 +15,7 @@ use drift_media::capture::ScreenCapturer;
 use drift_proto::{ALPN, ALPN_AUDIO, ALPN_FILE};
 use drift_transport::{
     TransportConfig, bind_endpoint,
-    config::{load_app_config, resolve_config_path},
+    config::{default_data_dir, load_app_config, resolve_config_path, resolve_data_path},
     identity::parse_endpoint_id,
 };
 use iroh::RelayUrl;
@@ -219,6 +221,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let _ = std::fs::create_dir_all(default_data_dir());
     let config_path = resolve_config_path(args.config.as_deref());
     let file_cfg = load_app_config(args.config.as_deref())?;
     let initial_app_cfg = file_cfg.clone();
@@ -233,12 +236,14 @@ fn main() -> Result<()> {
         },
     };
 
-    let key_path = args
-        .key_path
-        .or(file_cfg.key_path)
-        .or(hp.key_path)
-        .or(cp.key_path)
-        .unwrap_or_else(|| PathBuf::from("drift.key"));
+    let key_path = resolve_data_path(
+        args.key_path
+            .or(file_cfg.key_path)
+            .or(hp.key_path)
+            .or(cp.key_path)
+            .as_deref()
+            .unwrap_or_else(|| Path::new("drift.key")),
+    );
 
     let host_token = args
         .access_token
@@ -260,11 +265,12 @@ fn main() -> Result<()> {
     let host_cfg = HostRuntimeConfig {
         allow_peers: Arc::new(allow_peers),
         access_token: host_token.map(Arc::new),
-        transfer_dir: Arc::new(
+        transfer_dir: Arc::new(resolve_data_path(
             args.transfer_dir
                 .or(hp.transfer_dir)
-                .unwrap_or_else(|| PathBuf::from("drift-shared")),
-        ),
+                .as_deref()
+                .unwrap_or_else(|| Path::new("drift-shared")),
+        )),
         enable_file_transfer: !args.no_file_transfer && hp.file_transfer.unwrap_or(true),
         allow_input: !args.no_input && hp.allow_input.unwrap_or(true),
         enable_clipboard: !args.no_clipboard && hp.clipboard.unwrap_or(true),
@@ -329,6 +335,14 @@ fn main() -> Result<()> {
         let no_ui = args.no_ui;
         let auto_open_browser = !args.host_only && !args.no_browser && !no_ui;
         return rt.block_on(async move {
+            if auto_open_browser
+                && let Some(existing_url) = web_ui::probe_existing_instance(ui_port).await
+            {
+                info!(url = %existing_url, "detected existing drift instance; opening Web Console");
+                web_ui::open_in_browser(&existing_url);
+                return Ok(());
+            }
+
             let transport_cfg = TransportConfig {
                 key_path: Some(key_path.clone()),
                 relay_url: relay_url.clone(),

@@ -20,7 +20,7 @@ env:
 
 jobs:
   build-windows:
-    name: Build Windows EXE (unified drift)
+    name: Build Windows Installer (.exe)
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -37,20 +37,36 @@ jobs:
       - name: Build unified drift
         run: cargo build --release --target x86_64-pc-windows-msvc -p drift
 
-      - name: Prepare standalone Windows executable
+      - name: Generate Windows app icon (.ico)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/drift.exe" "dist/drift-windows-x86_64.exe"
+          python packaging/generate_icons.py --windows-ico dist/Drift.ico
 
-      - name: Upload Windows EXE
+      - name: Build Windows installer (.exe via Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "packaging\windows\drift.iss"
+          if (-not (Test-Path "dist\Drift-Setup-windows-x86_64.exe")) {
+            throw "Expected Windows installer not found"
+          }
+
+      - name: Upload Windows installer (.exe)
         uses: actions/upload-artifact@v7
         with:
-          name: drift-windows-x86_64.exe
-          path: dist/drift-windows-x86_64.exe
+          name: Drift-Setup-windows-x86_64.exe
+          path: dist/Drift-Setup-windows-x86_64.exe
 
   build-macos:
-    name: Build macOS executable (Apple Silicon arm64)
+    name: Build macOS Installer (.dmg, Apple Silicon arm64)
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -67,18 +83,29 @@ jobs:
       - name: Build unified drift
         run: cargo build --release --target aarch64-apple-darwin -p drift
 
-      - name: Prepare standalone macOS executable
+      - name: Package Drift.app and create .dmg
         shell: bash
         run: |
-          mkdir -p dist
-          cp target/aarch64-apple-darwin/release/drift dist/drift-macos-arm64
-          chmod +x dist/drift-macos-arm64
+          set -euo pipefail
+          mkdir -p dist/dmg-root/Drift.app/Contents/MacOS
+          mkdir -p dist/dmg-root/Drift.app/Contents/Resources
 
-      - name: Upload macOS executable
+          python3 packaging/generate_icons.py --macos-icns dist/dmg-root/Drift.app/Contents/Resources/AppIcon.icns
+
+          cp packaging/macos/Info.plist dist/dmg-root/Drift.app/Contents/Info.plist
+          cp target/aarch64-apple-darwin/release/drift dist/dmg-root/Drift.app/Contents/MacOS/drift
+          chmod +x dist/dmg-root/Drift.app/Contents/MacOS/drift
+
+          codesign --force --deep --sign - dist/dmg-root/Drift.app
+
+          ln -s /Applications dist/dmg-root/Applications
+          hdiutil create -volname "Drift" -srcfolder dist/dmg-root -ov -format UDZO dist/Drift-macos-arm64.dmg
+
+      - name: Upload macOS installer (.dmg)
         uses: actions/upload-artifact@v7
         with:
-          name: drift-macos-arm64
-          path: dist/drift-macos-arm64
+          name: Drift-macos-arm64.dmg
+          path: dist/Drift-macos-arm64.dmg
 
   build-linux-relay-container:
     name: Build & Push Linux Relay Container (GHCR)

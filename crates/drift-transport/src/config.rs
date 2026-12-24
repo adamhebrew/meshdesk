@@ -76,28 +76,86 @@ pub struct ClientProfile {
     pub auto_reconnect: Option<bool>,
 }
 
-/// 解析配置文件目标路径（未指定 `--config` 时默认为当前目录 `./drift.toml`）。
-pub fn resolve_config_path(explicit_path: Option<&Path>) -> PathBuf {
-    match explicit_path {
-        Some(p) => p.to_path_buf(),
-        None => PathBuf::from("drift.toml"),
+/// 返回操作系统标准的 Drift 用户可写数据目录（适用于安装到 `/Applications/Drift.app` 或 `Program Files\Drift` 后的运行场景）：
+/// - macOS: `~/Library/Application Support/Drift`
+/// - Windows: `%APPDATA%\Drift`（回退 `%LOCALAPPDATA%\Drift`）
+/// - 其他 Unix: `$XDG_CONFIG_HOME/drift` 或 `~/.config/drift`
+pub fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Drift");
+        }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.is_empty()
+        {
+            return PathBuf::from(appdata).join("Drift");
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local).join("Drift");
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg).join("drift");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home).join(".config").join("drift");
+        }
+    }
+    PathBuf::from(".")
+}
+
+/// 将相对路径解析到应用数据目录（绝对路径原样保留）。
+/// 若当前工作目录下已存在同名文件（兼容便携 CLI 运行方式），则优先使用当前目录路径。
+pub fn resolve_data_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if path.exists() {
+        return path.to_path_buf();
+    }
+    default_data_dir().join(path)
+}
+
+/// 解析配置文件目标路径：
+/// 1. 显式传入 `--config <path>` 时直接使用；
+/// 2. 当前工作目录存在 `./drift.toml` 时优先使用（兼容便携模式）；
+/// 3. 否则使用操作系统标准可写数据目录下的 `drift.toml`。
+pub fn resolve_config_path(explicit_path: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit_path {
+        return p.to_path_buf();
+    }
+    let cwd_cfg = PathBuf::from("drift.toml");
+    if cwd_cfg.exists() {
+        return cwd_cfg;
+    }
+    default_data_dir().join("drift.toml")
 }
 
 /// 加载配置文件：
 /// - 显式指定 `--config <path>` 时文件必须存在且合法；
-/// - 未指定时自动尝试读取当前目录 `./drift.toml`，不存在则返回空默认配置。
+/// - 未指定时依次检查 `./drift.toml` 与标准数据目录 `drift.toml`，均不存在则返回空默认配置。
 pub fn load_app_config(explicit_path: Option<&Path>) -> Result<AppConfig> {
-    let path = match explicit_path {
-        Some(p) => p.to_path_buf(),
-        None => {
-            let default_path = PathBuf::from("drift.toml");
-            if !default_path.exists() {
-                return Ok(AppConfig::default());
-            }
-            default_path
-        }
-    };
+    let path = resolve_config_path(explicit_path);
+    if explicit_path.is_none() && !path.exists() {
+        return Ok(AppConfig::default());
+    }
 
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read config file {}", path.display()))?;

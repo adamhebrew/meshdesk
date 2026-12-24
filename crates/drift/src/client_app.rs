@@ -21,6 +21,7 @@ use drift_proto::{
 };
 use drift_transport::{
     TransportConfig, bind_endpoint,
+    config::default_data_dir,
     path::{ActivePathKind, inspect_active_path},
     resolve_target_addr,
 };
@@ -99,7 +100,9 @@ fn save_screenshot_bmp(framebuffer: &[u32], width: usize, height: usize) -> Resu
     if width == 0 || height == 0 || framebuffer.len() < width * height {
         bail!("framebuffer is empty");
     }
-    let filename = PathBuf::from(format!("drift-shot-{}.bmp", now_secs()));
+    let shots_dir = default_data_dir().join("screenshots");
+    let _ = std::fs::create_dir_all(&shots_dir);
+    let filename = shots_dir.join(format!("drift-shot-{}.bmp", now_secs()));
     let row_raw = width * 3;
     let row_stride = (row_raw + 3) & !3;
     let pixel_bytes = row_stride * height;

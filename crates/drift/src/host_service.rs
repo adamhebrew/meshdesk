@@ -24,7 +24,7 @@ use drift_proto::{
     read_frame, write_audio_frame, write_frame, write_video_frame,
 };
 use drift_transport::{
-    config::AppConfig,
+    config::{AppConfig, resolve_data_path},
     format_ticket,
     identity::parse_endpoint_id,
     path::{ActivePathKind, inspect_active_path},
@@ -73,11 +73,11 @@ impl HostRuntimeConfig {
         Ok(Self {
             allow_peers: Arc::new(allow_peers),
             access_token: token,
-            transfer_dir: Arc::new(
+            transfer_dir: Arc::new(resolve_data_path(
                 hp.transfer_dir
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("drift-shared")),
-            ),
+                    .as_deref()
+                    .unwrap_or_else(|| std::path::Path::new("drift-shared")),
+            )),
             enable_file_transfer: hp.file_transfer.unwrap_or(true),
             allow_input: hp.allow_input.unwrap_or(true),
             enable_clipboard: hp.clipboard.unwrap_or(true),
