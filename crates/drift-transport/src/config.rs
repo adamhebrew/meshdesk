@@ -18,6 +18,9 @@ pub struct HostProfile {
     pub key_path: Option<PathBuf>,
     #[serde(default)]
     pub allow_peers: Vec<String>,
+    pub access_token: Option<String>,
+    pub transfer_dir: Option<PathBuf>,
+    pub file_transfer: Option<bool>,
     pub monitor: Option<usize>,
     pub bitrate_kbps: Option<u32>,
     pub allow_input: Option<bool>,
@@ -29,6 +32,7 @@ pub struct ClientProfile {
     pub relay_url: Option<String>,
     pub peer_id: Option<String>,
     pub key_path: Option<PathBuf>,
+    pub access_token: Option<String>,
     pub max_width: Option<u16>,
     pub fps: Option<u8>,
     pub bitrate_kbps: Option<u32>,

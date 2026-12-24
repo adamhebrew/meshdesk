@@ -3,8 +3,14 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// 应用层协议标识（ALPN），在 QUIC TLS 握手阶段协商。
+/// 远控桌面控制与视频流 ALPN，在 QUIC TLS 握手阶段协商。
 pub const ALPN: &[u8] = b"/drift/v1";
+
+/// 独立文件传输协议 ALPN（与画面/输入彻底隔离，避免大文件阻塞桌面帧）。
+pub const ALPN_FILE: &[u8] = b"/drift/file/v1";
+
+/// 文件传输流分块大小（64 KiB）。
+pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
 /// 单条控制消息最大长度（1 MiB）。
 const MAX_CONTROL_FRAME_LEN: usize = 1024 * 1024;
@@ -21,6 +27,50 @@ pub const VIDEO_HEADER_LEN: usize = 26;
 
 pub const CODEC_H264: u8 = 1;
 pub const FLAG_KEYFRAME: u8 = 1 << 0;
+
+/// 恒定时间字节比较，用于校验会话访问口令，避免时序侧信道。
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 纯 Rust 流式 CRC32（IEEE 802.3），用于端到端文件完整性校验（零外部依赖）。
+#[derive(Debug, Clone)]
+pub struct Crc32 {
+    state: u32,
+}
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Crc32 {
+    pub fn new() -> Self {
+        Self { state: 0xFFFF_FFFF }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state ^= b as u32;
+            for _ in 0..8 {
+                let mask = (self.state & 1).wrapping_neg();
+                self.state = (self.state >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+    }
+
+    pub fn finalize(self) -> u32 {
+        !self.state
+    }
+}
 
 /// 跨平台鼠标按键定义。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +154,12 @@ pub enum ControlMessage {
         /// 目标显示器序号（0 为主屏）
         #[serde(default)]
         monitor_index: usize,
+        /// 可选会话访问口令（当被控端启用 --access-token 时必填）
+        #[serde(default)]
+        access_token: Option<String>,
     },
+    /// 访问口令校验失败或会话被拒绝
+    AuthFailed { reason: String },
     /// 被控端返回实际协商后的画面参数
     StreamInfo {
         width: u16,
@@ -133,6 +188,60 @@ pub enum ControlMessage {
     ClipboardText { text: String },
     /// 客户端发送键鼠输入事件
     Input(InputEvent),
+}
+
+/// 独立文件传输协议（`ALPN_FILE`）请求头。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum FileRequest {
+    /// 上传本地文件到被控端共享目录
+    Push {
+        filename: String,
+        size: u64,
+        #[serde(default)]
+        access_token: Option<String>,
+    },
+    /// 从被控端共享目录下载文件
+    Pull {
+        filename: String,
+        #[serde(default)]
+        access_token: Option<String>,
+    },
+    /// 列出被控端共享目录中的文件
+    List {
+        #[serde(default)]
+        access_token: Option<String>,
+    },
+}
+
+/// 被控端共享目录文件条目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteFileEntry {
+    pub name: String,
+    pub size: u64,
+}
+
+/// 独立文件传输协议（`ALPN_FILE`）响应帧。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FileResponse {
+    /// 被控端已准备好接收上传字节流
+    Ready,
+    /// 被控端即将发送指定长度的文件字节流
+    FileMeta { filename: String, size: u64 },
+    /// 共享目录文件列表
+    ListResult {
+        dir: String,
+        files: Vec<RemoteFileEntry>,
+    },
+    /// 传输完成并附带校验值
+    Done {
+        bytes: u64,
+        crc32: u32,
+        saved_name: Option<String>,
+    },
+    /// 权限拒绝或 I/O 错误
+    Error { message: String },
 }
 
 /// QUIC 单向视频流上每帧的前置二进制帧头。

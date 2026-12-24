@@ -18,8 +18,9 @@ use drift_media::{
     input::InputInjector,
 };
 use drift_proto::{
-    ALPN, CODEC_H264, ControlMessage, FLAG_KEYFRAME, InputEvent, VideoFrameHeader, read_frame,
-    write_frame, write_video_frame,
+    ALPN, ALPN_FILE, CODEC_H264, ControlMessage, Crc32, FILE_CHUNK_SIZE, FLAG_KEYFRAME,
+    FileRequest, FileResponse, InputEvent, RemoteFileEntry, VideoFrameHeader, constant_time_eq,
+    read_frame, write_frame, write_video_frame,
 };
 use drift_transport::{
     TransportConfig, bind_endpoint,
@@ -33,10 +34,11 @@ use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler, Router},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
 
-/// 被控端守护进程（Phase 3：自建 Relay P2P + ABR 自适应码率 + 多屏切换 + 双向剪贴板 + 配置文件）
+/// 被控端守护进程（Phase 4：自建 Relay P2P + ABR + 多屏切换 + 双向剪贴板 + 独立文件传输 + 访问口令）
 #[derive(Debug, Parser)]
 #[command(name = "drift-host", version)]
 struct Args {
@@ -59,6 +61,18 @@ struct Args {
     /// 允许接入的客户端 EndpointId 白名单（可重复传入）
     #[arg(long = "allow-peer")]
     allow_peers: Vec<String>,
+
+    /// 可选会话访问口令（配置后主控端必须提供相同口令才能查看桌面或传输文件）
+    #[arg(long, env = "DRIFT_ACCESS_TOKEN")]
+    access_token: Option<String>,
+
+    /// 远控文件传输共享目录（默认 ./drift-shared，所有上传/下载均严格限制在该目录内）
+    #[arg(long, env = "DRIFT_TRANSFER_DIR")]
+    transfer_dir: Option<PathBuf>,
+
+    /// 禁用独立 QUIC 文件传输服务
+    #[arg(long, default_value_t = false)]
+    no_file_transfer: bool,
 
     /// 默认采集显示器编号（0 为主屏）
     #[arg(long)]
@@ -106,9 +120,35 @@ fn now_us() -> u64 {
         .as_micros() as u64
 }
 
+fn verify_access_token(expected: Option<&str>, provided: Option<&str>) -> bool {
+    let Some(exp) = expected.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(got) = provided else {
+        return false;
+    };
+    constant_time_eq(exp.as_bytes(), got.as_bytes())
+}
+
+/// 严格校验文件名，防止路径穿越（仅允许单层文件名，禁止 `/`, `\`, `..`, 空字符）。
+fn sanitize_filename(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("invalid empty or relative filename".to_string());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err("filename must not contain path separators".to_string());
+    }
+    if trimmed.len() > 255 {
+        return Err("filename exceeds 255 bytes".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug, Clone)]
 struct SessionHandler {
     allow_peers: Arc<HashSet<EndpointId>>,
+    access_token: Option<Arc<String>>,
     allow_input: bool,
     enable_clipboard: bool,
     default_monitor: usize,
@@ -152,31 +192,7 @@ impl ProtocolHandler for SessionHandler {
         let mut abr: Option<AdaptiveController> = None;
         let mut stream_settings: Option<Arc<Mutex<DynamicStreamSettings>>> = None;
         let active_max_width = Arc::new(AtomicUsize::new(1280));
-
-        // 双向剪贴板轮询线程（被控端本地复制 -> 推送给主控端）
-        if self.enable_clipboard {
-            let clip_stop = Arc::clone(&stop_flag);
-            let clip_state = Arc::clone(&clipboard_state);
-            let clip_tx = ctrl_tx.clone();
-            std::thread::Builder::new()
-                .name("drift-host-clipboard".to_string())
-                .spawn(move || {
-                    let mut clipboard = match Clipboard::new() {
-                        Ok(c) => c,
-                        Err(err) => {
-                            warn!(%err, "host clipboard unavailable");
-                            return;
-                        }
-                    };
-                    while !clip_stop.load(Ordering::Relaxed) {
-                        if let Some(text) = clip_state.poll_local_change(&mut clipboard) {
-                            let _ = clip_tx.try_send(ControlMessage::ClipboardText { text });
-                        }
-                        std::thread::sleep(Duration::from_millis(400));
-                    }
-                })
-                .ok();
-        }
+        let mut clipboard_started = false;
 
         loop {
             let msg = match read_frame::<_, ControlMessage>(&mut recv).await {
@@ -226,10 +242,52 @@ impl ProtocolHandler for SessionHandler {
                     fps,
                     bitrate_kbps,
                     monitor_index,
+                    access_token,
                 } => {
+                    if !verify_access_token(
+                        self.access_token.as_deref().map(String::as_str),
+                        access_token.as_deref(),
+                    ) {
+                        warn!(%peer_id, "rejected StartStream: invalid or missing access token");
+                        let _ = ctrl_tx
+                            .send(ControlMessage::AuthFailed {
+                                reason: "invalid or missing access token".to_string(),
+                            })
+                            .await;
+                        break;
+                    }
+
                     if stream_started {
                         force_idr.store(true, Ordering::Relaxed);
                         continue;
+                    }
+
+                    // 认证通过后再启动双向剪贴板轮询线程，防止未认证会话窃取剪贴板
+                    if self.enable_clipboard && !clipboard_started {
+                        clipboard_started = true;
+                        let clip_stop = Arc::clone(&stop_flag);
+                        let clip_state = Arc::clone(&clipboard_state);
+                        let clip_tx = ctrl_tx.clone();
+                        std::thread::Builder::new()
+                            .name("drift-host-clipboard".to_string())
+                            .spawn(move || {
+                                let mut clipboard = match Clipboard::new() {
+                                    Ok(c) => c,
+                                    Err(err) => {
+                                        warn!(%err, "host clipboard unavailable");
+                                        return;
+                                    }
+                                };
+                                while !clip_stop.load(Ordering::Relaxed) {
+                                    if let Some(text) = clip_state.poll_local_change(&mut clipboard)
+                                    {
+                                        let _ = clip_tx
+                                            .try_send(ControlMessage::ClipboardText { text });
+                                    }
+                                    std::thread::sleep(Duration::from_millis(400));
+                                }
+                            })
+                            .ok();
                     }
 
                     let fps = fps.clamp(5, 60);
@@ -547,18 +605,22 @@ impl ProtocolHandler for SessionHandler {
                     force_idr.store(true, Ordering::Relaxed);
                 }
                 ControlMessage::ClipboardText { text } => {
-                    if self.enable_clipboard {
+                    if stream_started && self.enable_clipboard {
                         if let Err(err) = clipboard_state.apply_remote_text(text) {
                             debug!(%err, "failed to apply remote clipboard text");
                         }
                     }
                 }
                 ControlMessage::Input(ev) => {
-                    if let Some(tx) = &input_tx {
-                        let _ = tx.try_send(InputCommand::Event(ev));
+                    if stream_started {
+                        if let Some(tx) = &input_tx {
+                            let _ = tx.try_send(InputCommand::Event(ev));
+                        }
                     }
                 }
-                ControlMessage::Pong { .. } | ControlMessage::StreamInfo { .. } => {
+                ControlMessage::Pong { .. }
+                | ControlMessage::StreamInfo { .. }
+                | ControlMessage::AuthFailed { .. } => {
                     debug!(%peer_id, "ignoring client-bound message on host");
                 }
             }
@@ -569,6 +631,358 @@ impl ProtocolHandler for SessionHandler {
         drop(ctrl_tx);
         let _ = send_task.await;
         info!(%peer_id, "client session ended");
+        Ok(())
+    }
+}
+
+/// 独立 QUIC 文件传输协议处理器（ALPN = `/drift/file/v1`）。
+#[derive(Debug, Clone)]
+struct FileTransferHandler {
+    allow_peers: Arc<HashSet<EndpointId>>,
+    access_token: Option<Arc<String>>,
+    transfer_dir: Arc<PathBuf>,
+    enabled: bool,
+}
+
+impl ProtocolHandler for FileTransferHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let peer_id = connection.remote_id();
+        if !self.allow_peers.is_empty() && !self.allow_peers.contains(&peer_id) {
+            warn!(%peer_id, "rejected unauthorized file transfer peer");
+            return Err(AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "peer not in allowlist",
+            )));
+        }
+
+        let (mut send, mut recv) = connection.accept_bi().await?;
+        let req = match read_frame::<_, FileRequest>(&mut recv).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                warn!(%peer_id, %err, "invalid file transfer request");
+                return Ok(());
+            }
+        };
+
+        if !self.enabled {
+            let _ = write_frame(
+                &mut send,
+                &FileResponse::Error {
+                    message: "file transfer is disabled on host (--no-file-transfer)".to_string(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+            return Ok(());
+        }
+
+        let provided_token = match &req {
+            FileRequest::Push { access_token, .. }
+            | FileRequest::Pull { access_token, .. }
+            | FileRequest::List { access_token } => access_token.as_deref(),
+        };
+        if !verify_access_token(
+            self.access_token.as_deref().map(String::as_str),
+            provided_token,
+        ) {
+            warn!(%peer_id, "rejected file transfer: invalid access token");
+            let _ = write_frame(
+                &mut send,
+                &FileResponse::Error {
+                    message: "invalid or missing access token".to_string(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+            return Ok(());
+        }
+
+        match req {
+            FileRequest::List { .. } => {
+                if let Err(err) = tokio::fs::create_dir_all(self.transfer_dir.as_ref()).await {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileResponse::Error {
+                            message: format!("failed to prepare transfer dir: {err}"),
+                        },
+                    )
+                    .await;
+                } else {
+                    let mut files = Vec::new();
+                    match tokio::fs::read_dir(self.transfer_dir.as_ref()).await {
+                        Ok(mut rd) => {
+                            while let Ok(Some(entry)) = rd.next_entry().await {
+                                if let Ok(meta) = entry.metadata().await {
+                                    if meta.is_file() {
+                                        let name = entry.file_name().to_string_lossy().to_string();
+                                        if !name.ends_with(".drift.part") {
+                                            files.push(RemoteFileEntry {
+                                                name,
+                                                size: meta.len(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            files.sort_by(|a, b| a.name.cmp(&b.name));
+                            let _ = write_frame(
+                                &mut send,
+                                &FileResponse::ListResult {
+                                    dir: self.transfer_dir.display().to_string(),
+                                    files,
+                                },
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            let _ = write_frame(
+                                &mut send,
+                                &FileResponse::Error {
+                                    message: format!("failed to read transfer dir: {err}"),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            FileRequest::Push { filename, size, .. } => {
+                let safe_name = match sanitize_filename(&filename) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        let _ = write_frame(&mut send, &FileResponse::Error { message: msg }).await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                            .await;
+                        return Ok(());
+                    }
+                };
+                if let Err(err) = tokio::fs::create_dir_all(self.transfer_dir.as_ref()).await {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileResponse::Error {
+                            message: format!("failed to create transfer dir: {err}"),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                }
+
+                let final_path = self.transfer_dir.join(&safe_name);
+                let part_path = self.transfer_dir.join(format!("{safe_name}.drift.part"));
+
+                let mut file = match tokio::fs::File::create(&part_path).await {
+                    Ok(f) => f,
+                    Err(err) => {
+                        let _ = write_frame(
+                            &mut send,
+                            &FileResponse::Error {
+                                message: format!("failed to create file: {err}"),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                            .await;
+                        return Ok(());
+                    }
+                };
+
+                if write_frame(&mut send, &FileResponse::Ready).await.is_err() {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Ok(());
+                }
+
+                info!(%peer_id, file = %safe_name, size, "receiving file from client");
+                let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                let mut remaining = size;
+                let mut received = 0u64;
+                let mut hasher = Crc32::new();
+                let mut transfer_err: Option<String> = None;
+
+                while remaining > 0 {
+                    let to_read = (remaining as usize).min(buf.len());
+                    match recv.read(&mut buf[..to_read]).await {
+                        Ok(Some(n)) if n > 0 => {
+                            if let Err(err) = file.write_all(&buf[..n]).await {
+                                transfer_err = Some(format!("disk write error: {err}"));
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                            received += n as u64;
+                            remaining -= n as u64;
+                        }
+                        Ok(_) => {
+                            transfer_err = Some(format!(
+                                "unexpected EOF after {received}/{size} bytes"
+                            ));
+                            break;
+                        }
+                        Err(err) => {
+                            transfer_err = Some(format!("stream read error: {err}"));
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(msg) = transfer_err {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    warn!(%peer_id, file = %safe_name, %msg, "file upload failed");
+                    let _ = write_frame(&mut send, &FileResponse::Error { message: msg }).await;
+                } else {
+                    let _ = file.flush().await;
+                    drop(file);
+                    if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        let _ = write_frame(
+                            &mut send,
+                            &FileResponse::Error {
+                                message: format!("failed to finalize file: {err}"),
+                            },
+                        )
+                        .await;
+                    } else {
+                        let crc = hasher.finalize();
+                        info!(
+                            %peer_id,
+                            path = %final_path.display(),
+                            bytes = received,
+                            crc32 = format!("{crc:08x}"),
+                            "file upload complete"
+                        );
+                        let _ = write_frame(
+                            &mut send,
+                            &FileResponse::Done {
+                                bytes: received,
+                                crc32: crc,
+                                saved_name: Some(safe_name),
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            FileRequest::Pull { filename, .. } => {
+                let safe_name = match sanitize_filename(&filename) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        let _ = write_frame(&mut send, &FileResponse::Error { message: msg }).await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                            .await;
+                        return Ok(());
+                    }
+                };
+                let target_path = self.transfer_dir.join(&safe_name);
+                let mut file = match tokio::fs::File::open(&target_path).await {
+                    Ok(f) => f,
+                    Err(err) => {
+                        let _ = write_frame(
+                            &mut send,
+                            &FileResponse::Error {
+                                message: format!("cannot open '{safe_name}': {err}"),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                            .await;
+                        return Ok(());
+                    }
+                };
+                let size = match file.metadata().await {
+                    Ok(meta) if meta.is_file() => meta.len(),
+                    Ok(_) => {
+                        let _ = write_frame(
+                            &mut send,
+                            &FileResponse::Error {
+                                message: format!("'{safe_name}' is not a regular file"),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                            .await;
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        let _ = write_frame(
+                            &mut send,
+                            &FileResponse::Error {
+                                message: format!("failed to stat '{safe_name}': {err}"),
+                            },
+                        )
+                        .await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                            .await;
+                        return Ok(());
+                    }
+                };
+
+                info!(%peer_id, file = %safe_name, size, "sending file to client");
+                if write_frame(
+                    &mut send,
+                    &FileResponse::FileMeta {
+                        filename: safe_name.clone(),
+                        size,
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    return Ok(());
+                }
+
+                let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                let mut sent = 0u64;
+                let mut hasher = Crc32::new();
+
+                loop {
+                    match file.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if send.write_all(&buf[..n]).await.is_err() {
+                                return Ok(());
+                            }
+                            hasher.update(&buf[..n]);
+                            sent += n as u64;
+                        }
+                        Err(err) => {
+                            warn!(%peer_id, file = %safe_name, %err, "disk read error during pull");
+                            return Ok(());
+                        }
+                    }
+                }
+
+                let crc = hasher.finalize();
+                let _ = write_frame(
+                    &mut send,
+                    &FileResponse::Done {
+                        bytes: sent,
+                        crc32: crc,
+                        saved_name: None,
+                    },
+                )
+                .await;
+                info!(
+                    %peer_id,
+                    file = %safe_name,
+                    bytes = sent,
+                    crc32 = format!("{crc:08x}"),
+                    "file download served"
+                );
+            }
+        }
+
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
         Ok(())
     }
 }
@@ -619,6 +1033,18 @@ async fn main() -> Result<()> {
         allow_peers.insert(parse_endpoint_id(raw)?);
     }
 
+    let access_token = args
+        .access_token
+        .or(hp.access_token)
+        .filter(|s| !s.is_empty())
+        .map(Arc::new);
+    let transfer_dir = Arc::new(
+        args.transfer_dir
+            .or(hp.transfer_dir)
+            .unwrap_or_else(|| PathBuf::from("drift-shared")),
+    );
+    let enable_file_transfer = !args.no_file_transfer && hp.file_transfer.unwrap_or(true);
+
     let allow_input = !args.no_input && hp.allow_input.unwrap_or(true);
     let enable_clipboard = !args.no_clipboard && hp.clipboard.unwrap_or(true);
     let default_monitor = args.monitor.or(hp.monitor).unwrap_or(0);
@@ -628,7 +1054,7 @@ async fn main() -> Result<()> {
         key_path: Some(key_path),
         relay_url: relay_url.clone(),
         enable_n0_discovery: args.enable_n0_discovery,
-        alpns: vec![ALPN.to_vec()],
+        alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec()],
     };
 
     let endpoint = bind_endpoint(&cfg).await?;
@@ -655,21 +1081,47 @@ async fn main() -> Result<()> {
         println!("Allowlist   : {} peer(s)", allow_peers.len());
     }
     println!(
+        "Access Token: {}",
+        if access_token.is_some() {
+            "enabled"
+        } else {
+            "disabled (use --access-token to require passphrase)"
+        }
+    );
+    println!(
+        "File Share  : {} (dir: {})",
+        if enable_file_transfer {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        transfer_dir.display()
+    );
+    println!(
         "Features    : input={} | clipboard={} | monitor={} | max_bitrate={}kbps",
         allow_input, enable_clipboard, default_monitor, default_bitrate_kbps
     );
     println!("Ticket      : {ticket}");
     println!("============================================================");
 
+    let allow_peers = Arc::new(allow_peers);
     let handler = SessionHandler {
-        allow_peers: Arc::new(allow_peers),
+        allow_peers: Arc::clone(&allow_peers),
+        access_token: access_token.clone(),
         allow_input,
         enable_clipboard,
         default_monitor,
         default_bitrate_kbps,
     };
+    let file_handler = FileTransferHandler {
+        allow_peers,
+        access_token,
+        transfer_dir,
+        enabled: enable_file_transfer,
+    };
     let router = Router::builder(endpoint)
         .accept(ALPN, handler)
+        .accept(ALPN_FILE, file_handler)
         .spawn();
 
     tokio::signal::ctrl_c().await?;

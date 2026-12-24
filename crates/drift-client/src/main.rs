@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +15,8 @@ use drift_media::{
     freshness::FreshnessSlot,
 };
 use drift_proto::{
-    ALPN, ControlMessage, InputEvent, KeyCode, MouseButtonKind, VideoFrameHeader, read_frame,
-    read_video_frame, write_frame,
+    ALPN, ALPN_FILE, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, InputEvent,
+    KeyCode, MouseButtonKind, VideoFrameHeader, read_frame, read_video_frame, write_frame,
 };
 use drift_transport::{
     TransportConfig, bind_endpoint,
@@ -25,12 +26,12 @@ use drift_transport::{
 };
 use iroh::RelayUrl;
 use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 /// 主控端程序（Windows / macOS Apple Silicon）
-/// 默认进入实时远控桌面窗口（支持 ABR 反馈、多屏热键切换、双向剪贴板与断线自动重连）。
+/// 默认进入实时远控桌面窗口；也支持独立 QUIC 文件上传/下载/列表及网络诊断模式。
 #[derive(Debug, Parser)]
 #[command(name = "drift-client", version)]
 struct Args {
@@ -54,9 +55,33 @@ struct Args {
     #[arg(long, env = "DRIFT_CLIENT_KEY")]
     key_path: Option<PathBuf>,
 
+    /// 会话访问口令（当被控端启用 --access-token 时必填）
+    #[arg(long, env = "DRIFT_ACCESS_TOKEN")]
+    access_token: Option<String>,
+
     /// 即使指定了自定义 relay，也同时开启 n0 公共发现服务
     #[arg(long, default_value_t = false)]
     enable_n0_discovery: bool,
+
+    /// 上传本地文件到被控端共享目录（独立 QUIC 通道，不打开桌面窗口）
+    #[arg(long, value_name = "LOCAL_PATH", conflicts_with_all = ["pull_file", "list_remote_files"])]
+    send_file: Option<PathBuf>,
+
+    /// 配合 --send-file 指定保存到被控端的文件名（默认沿用本地文件名）
+    #[arg(long, value_name = "REMOTE_NAME")]
+    remote_name: Option<String>,
+
+    /// 从被控端共享目录下载指定文件（独立 QUIC 通道，不打开桌面窗口）
+    #[arg(long, value_name = "REMOTE_NAME", conflicts_with_all = ["send_file", "list_remote_files"])]
+    pull_file: Option<String>,
+
+    /// 配合 --pull-file 指定本地保存路径（默认保存到当前目录同名文件）
+    #[arg(long, value_name = "LOCAL_PATH")]
+    out: Option<PathBuf>,
+
+    /// 列出被控端共享目录中的所有可下载文件
+    #[arg(long, default_value_t = false, conflicts_with_all = ["send_file", "pull_file"])]
+    list_remote_files: bool,
 
     /// 远控画面最大编码宽度（默认 1280，传 0 使用被控端原生分辨率）
     #[arg(long)]
@@ -74,7 +99,7 @@ struct Args {
     #[arg(long)]
     monitor: Option<usize>,
 
-    /// 仅观看模式（不向被控端发送键鼠事件）
+    /// 仅观看模式（不向被控端发送键鼠事件；运行中可按 右Ctrl+V 实时切换）
     #[arg(long, default_value_t = false)]
     view_only: bool,
 
@@ -109,7 +134,13 @@ struct ResolvedClientArgs {
     peer_id: Option<String>,
     relay_url: Option<RelayUrl>,
     key_path: PathBuf,
+    access_token: Option<String>,
     enable_n0_discovery: bool,
+    send_file: Option<PathBuf>,
+    remote_name: Option<String>,
+    pull_file: Option<String>,
+    out: Option<PathBuf>,
+    list_remote_files: bool,
     max_width: u16,
     fps: u8,
     bitrate_kbps: u32,
@@ -135,6 +166,29 @@ fn now_us() -> u64 {
         .as_micros() as u64
 }
 
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn resolve_args(args: Args) -> Result<ResolvedClientArgs> {
     let file_cfg = load_app_config(args.config.as_deref())?;
     let cp = file_cfg.client;
@@ -152,13 +206,23 @@ fn resolve_args(args: Args) -> Result<ResolvedClientArgs> {
         .key_path
         .or(cp.key_path)
         .unwrap_or_else(|| PathBuf::from("client.key"));
+    let access_token = args
+        .access_token
+        .or(cp.access_token)
+        .filter(|s| !s.is_empty());
 
     Ok(ResolvedClientArgs {
         ticket: args.ticket,
         peer_id,
         relay_url,
         key_path,
+        access_token,
         enable_n0_discovery: args.enable_n0_discovery,
+        send_file: args.send_file,
+        remote_name: args.remote_name,
+        pull_file: args.pull_file,
+        out: args.out,
+        list_remote_files: args.list_remote_files,
         max_width: args.max_width.or(cp.max_width).unwrap_or(1280),
         fps: args.fps.or(cp.fps).unwrap_or(30).clamp(5, 60),
         bitrate_kbps: args.bitrate_kbps.or(cp.bitrate_kbps).unwrap_or(4000),
@@ -184,6 +248,13 @@ fn main() -> Result<()> {
     let raw_args = Args::parse();
     let cfg = resolve_args(raw_args)?;
 
+    if cfg.send_file.is_some() || cfg.pull_file.is_some() || cfg.list_remote_files {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        return rt.block_on(run_file_transfer_mode(cfg));
+    }
+
     if cfg.ping_only || cfg.interactive {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -193,6 +264,89 @@ fn main() -> Result<()> {
 
     // macOS 要求 GUI 窗口事件循环必须在主线程执行，因此将 Tokio 网络运行时放在后台线程
     run_remote_desktop_gui(cfg)
+}
+
+/// 纯 Rust 无损保存 24-bit BMP 截图（零外部依赖，Windows/macOS 均可直接双击打开）。
+fn save_screenshot_bmp(framebuffer: &[u32], width: usize, height: usize) -> Result<PathBuf> {
+    if width == 0 || height == 0 || framebuffer.len() < width * height {
+        bail!("framebuffer is empty");
+    }
+    let filename = PathBuf::from(format!("drift-shot-{}.bmp", now_secs()));
+    let row_raw = width * 3;
+    let row_stride = (row_raw + 3) & !3;
+    let pixel_bytes = row_stride * height;
+    let file_size = (54 + pixel_bytes) as u32;
+
+    let mut out = Vec::with_capacity(54 + pixel_bytes);
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&24u16.to_le_bytes()); // bpp
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes()); // 72 DPI
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let pad = row_stride - row_raw;
+    // BMP 为自底向上行序，像素序为 B, G, R
+    for y in (0..height).rev() {
+        let row = &framebuffer[y * width..(y + 1) * width];
+        for &px in row {
+            let r = ((px >> 16) & 0xFF) as u8;
+            let g = ((px >> 8) & 0xFF) as u8;
+            let b = (px & 0xFF) as u8;
+            out.push(b);
+            out.push(g);
+            out.push(r);
+        }
+        for _ in 0..pad {
+            out.push(0);
+        }
+    }
+
+    let mut f = std::fs::File::create(&filename)
+        .with_context(|| format!("failed to create screenshot {}", filename.display()))?;
+    f.write_all(&out)?;
+    Ok(filename)
+}
+
+/// 切入仅观看模式时自动释放所有已按下的鼠标与键盘键，避免被控端卡键。
+fn release_all_inputs(
+    last_buttons: &mut [bool; 3],
+    last_keys: &mut HashSet<Key>,
+    ctrl_tx: &mpsc::Sender<ControlMessage>,
+) {
+    let kinds = [
+        MouseButtonKind::Left,
+        MouseButtonKind::Right,
+        MouseButtonKind::Middle,
+    ];
+    for (idx, kind) in kinds.iter().enumerate() {
+        if last_buttons[idx] {
+            last_buttons[idx] = false;
+            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseButton {
+                button: *kind,
+                pressed: false,
+            }));
+        }
+    }
+    for key in last_keys.drain() {
+        if let Some(code) = map_minifb_key(key) {
+            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::Key {
+                key: code,
+                pressed: false,
+            }));
+        }
+    }
 }
 
 fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
@@ -361,6 +515,7 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                             fps: net_cfg.fps,
                             bitrate_kbps: net_cfg.bitrate_kbps,
                             monitor_index: net_cfg.monitor,
+                            access_token: net_cfg.access_token.clone(),
                         },
                     )
                     .await
@@ -370,10 +525,13 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                     }
 
                     let session_ended = Arc::new(AtomicBool::new(false));
+                    let auth_failed = Arc::new(AtomicBool::new(false));
                     let monitor_label = Arc::new(Mutex::new(format!("mon#{}", net_cfg.monitor)));
 
-                    // 控制流接收任务（StreamInfo + ClipboardText）
+                    // 控制流接收任务（StreamInfo + ClipboardText + AuthFailed）
                     let recv_ended = Arc::clone(&session_ended);
+                    let recv_auth_failed = Arc::clone(&auth_failed);
+                    let recv_status = Arc::clone(&net_status);
                     let recv_clip = Arc::clone(&net_clip);
                     let recv_mon = Arc::clone(&monitor_label);
                     let clip_enabled = net_cfg.enable_clipboard;
@@ -382,6 +540,14 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                             read_frame::<_, ControlMessage>(&mut ctrl_recv).await
                         {
                             match msg {
+                                ControlMessage::AuthFailed { reason } => {
+                                    warn!(%reason, "host rejected session authentication");
+                                    if let Ok(mut s) = recv_status.lock() {
+                                        *s = format!("AUTH FAILED: {reason}");
+                                    }
+                                    recv_auth_failed.store(true, Ordering::Relaxed);
+                                    break;
+                                }
                                 ControlMessage::StreamInfo {
                                     width,
                                     height,
@@ -507,6 +673,11 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                     ctrl_recv_task.abort();
                     video_rx_task.abort();
 
+                    if auth_failed.load(Ordering::Relaxed) {
+                        eprintln!("Authentication failed: check --access-token / drift.toml");
+                        net_stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
                     if !net_cfg.auto_reconnect {
                         net_stop.store(true, Ordering::Relaxed);
                         break;
@@ -540,10 +711,12 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
     .context("failed to create native client window")?;
     window.set_target_fps(60);
 
+    let mut view_only = cfg.view_only;
     let mut last_mouse: Option<(f32, f32)> = None;
     let mut last_buttons = [false; 3];
     let mut last_keys: HashSet<Key> = HashSet::new();
     let mut last_hotkey_time = Instant::now() - Duration::from_secs(1);
+    let mut flash_notice: Option<(String, Instant)> = None;
 
     let mut fps_frames = 0u32;
     let mut fps_timer = Instant::now();
@@ -572,6 +745,30 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                     last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::R) {
                     let _ = ctrl_tx.try_send(ControlMessage::RequestKeyframe);
+                    flash_notice = Some(("IDR".to_string(), Instant::now()));
+                    last_hotkey_time = Instant::now();
+                } else if window.is_key_down(Key::V) {
+                    view_only = !view_only;
+                    if view_only {
+                        release_all_inputs(&mut last_buttons, &mut last_keys, &ctrl_tx);
+                    }
+                    info!(view_only, "toggled view-only mode");
+                    flash_notice = Some((
+                        if view_only { "VIEW-ONLY" } else { "CONTROL" }.to_string(),
+                        Instant::now(),
+                    ));
+                    last_hotkey_time = Instant::now();
+                } else if window.is_key_down(Key::S) {
+                    match save_screenshot_bmp(&framebuffer, width, height) {
+                        Ok(path) => {
+                            info!(path = %path.display(), "saved remote screenshot");
+                            println!("Saved screenshot: {}", path.display());
+                            flash_notice = Some(("SHOT SAVED".to_string(), Instant::now()));
+                        }
+                        Err(err) => {
+                            warn!(%err, "failed to save screenshot");
+                        }
+                    }
                     last_hotkey_time = Instant::now();
                 }
             }
@@ -595,8 +792,16 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                 .map(|s| s.clone())
                 .unwrap_or_default();
             let dropped = encoded_slot.dropped_count() + display_slot.dropped_count();
+            let mode_badge = if view_only { " [VIEW]" } else { "" };
+            let notice = match &flash_notice {
+                Some((msg, at)) if at.elapsed() < Duration::from_secs(3) => format!(" | {msg}"),
+                _ => {
+                    flash_notice = None;
+                    String::new()
+                }
+            };
             window.set_title(&format!(
-                "drift ({}x{}) | {net_info} | fps={current_fps} | drop={dropped} | RCtrl+1..4 mon | RCtrl+Esc exit",
+                "drift ({}x{}){mode_badge} | {net_info} | fps={current_fps} | drop={dropped}{notice} | RCtrl+1..4/S/V/Esc",
                 width, height
             ));
         }
@@ -605,7 +810,7 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
             .update_with_buffer(&framebuffer, width, height)
             .context("failed to present framebuffer")?;
 
-        if !cfg.view_only && !window.is_key_down(Key::RightCtrl) {
+        if !view_only && !window.is_key_down(Key::RightCtrl) {
             forward_window_inputs(
                 &window,
                 width,
@@ -619,6 +824,262 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// 独立 QUIC 文件传输模式（`--send-file` / `--pull-file` / `--list-remote-files`）。
+async fn run_file_transfer_mode(cfg: ResolvedClientArgs) -> Result<()> {
+    let transport_cfg = TransportConfig {
+        key_path: Some(cfg.key_path.clone()),
+        relay_url: cfg.relay_url.clone(),
+        enable_n0_discovery: cfg.enable_n0_discovery,
+        alpns: vec![],
+    };
+
+    let endpoint = bind_endpoint(&transport_cfg).await?;
+    endpoint.online().await;
+
+    let target = resolve_target_addr(
+        cfg.ticket.as_deref(),
+        cfg.peer_id.as_deref(),
+        cfg.relay_url.as_ref(),
+    )?;
+
+    let conn = endpoint
+        .connect(target, ALPN_FILE)
+        .await
+        .context("failed to connect to drift-host file service")?;
+    let path = inspect_active_path(&conn);
+    println!("Connected file channel | path={path}");
+
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .context("failed to open file transfer bi-stream")?;
+
+    if cfg.list_remote_files {
+        write_frame(
+            &mut send,
+            &FileRequest::List {
+                access_token: cfg.access_token.clone(),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+
+        match read_frame::<_, FileResponse>(&mut recv).await? {
+            Some(FileResponse::ListResult { dir, files }) => {
+                println!("Remote shared directory: {dir}");
+                if files.is_empty() {
+                    println!("  (empty)");
+                } else {
+                    for f in files {
+                        println!("  {:>12}  {}", format_bytes(f.size), f.name);
+                    }
+                }
+            }
+            Some(FileResponse::Error { message }) => bail!("host error: {message}"),
+            other => bail!("unexpected response: {other:?}"),
+        }
+    } else if let Some(local_path) = cfg.send_file {
+        let mut file = tokio::fs::File::open(&local_path)
+            .await
+            .with_context(|| format!("failed to open local file {}", local_path.display()))?;
+        let meta = file.metadata().await?;
+        if !meta.is_file() {
+            bail!("{} is not a regular file", local_path.display());
+        }
+        let total_size = meta.len();
+        let filename = match cfg.remote_name {
+            Some(name) => name,
+            None => local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("invalid local filename")?
+                .to_string(),
+        };
+
+        write_frame(
+            &mut send,
+            &FileRequest::Push {
+                filename: filename.clone(),
+                size: total_size,
+                access_token: cfg.access_token.clone(),
+            },
+        )
+        .await?;
+
+        match read_frame::<_, FileResponse>(&mut recv).await? {
+            Some(FileResponse::Ready) => {}
+            Some(FileResponse::Error { message }) => bail!("host rejected upload: {message}"),
+            other => bail!("unexpected response before upload: {other:?}"),
+        }
+
+        let start = Instant::now();
+        let mut last_report = Instant::now();
+        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+        let mut sent = 0u64;
+        let mut hasher = Crc32::new();
+
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            send.write_all(&buf[..n]).await?;
+            hasher.update(&buf[..n]);
+            sent += n as u64;
+
+            if last_report.elapsed() >= Duration::from_millis(500) {
+                let pct = if total_size > 0 {
+                    (sent as f64 / total_size as f64) * 100.0
+                } else {
+                    100.0
+                };
+                let mbps = (sent as f64 / (1024.0 * 1024.0))
+                    / start.elapsed().as_secs_f64().max(0.001);
+                eprint!(
+                    "\rUploading {} : {}/{} ({:.1}%) @ {:.2} MiB/s",
+                    filename,
+                    format_bytes(sent),
+                    format_bytes(total_size),
+                    pct,
+                    mbps
+                );
+                let _ = std::io::stderr().flush();
+                last_report = Instant::now();
+            }
+        }
+        let _ = send.finish();
+        let local_crc = hasher.finalize();
+
+        match read_frame::<_, FileResponse>(&mut recv).await? {
+            Some(FileResponse::Done {
+                bytes,
+                crc32,
+                saved_name,
+            }) => {
+                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                let mbps = (bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                if crc32 != local_crc {
+                    bail!(
+                        "CRC32 mismatch! local={local_crc:08x}, remote={crc32:08x}"
+                    );
+                }
+                eprintln!();
+                println!(
+                    "Upload complete: {} ({}) in {:.2}s ({:.2} MiB/s, crc32={:08x})",
+                    saved_name.unwrap_or(filename),
+                    format_bytes(bytes),
+                    elapsed,
+                    mbps,
+                    crc32
+                );
+            }
+            Some(FileResponse::Error { message }) => bail!("host upload error: {message}"),
+            other => bail!("unexpected upload completion response: {other:?}"),
+        }
+    } else if let Some(remote_name) = cfg.pull_file {
+        write_frame(
+            &mut send,
+            &FileRequest::Pull {
+                filename: remote_name.clone(),
+                access_token: cfg.access_token.clone(),
+            },
+        )
+        .await?;
+        let _ = send.finish();
+
+        let (confirmed_name, total_size) = match read_frame::<_, FileResponse>(&mut recv).await? {
+            Some(FileResponse::FileMeta { filename, size }) => (filename, size),
+            Some(FileResponse::Error { message }) => bail!("host rejected download: {message}"),
+            other => bail!("unexpected response before download: {other:?}"),
+        };
+
+        let dest_path = cfg.out.unwrap_or_else(|| PathBuf::from(&confirmed_name));
+        let part_path = PathBuf::from(format!("{}.drift.part", dest_path.display()));
+        let mut file = tokio::fs::File::create(&part_path)
+            .await
+            .with_context(|| format!("failed to create local file {}", part_path.display()))?;
+
+        let start = Instant::now();
+        let mut last_report = Instant::now();
+        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+        let mut remaining = total_size;
+        let mut received = 0u64;
+        let mut hasher = Crc32::new();
+
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            match recv.read(&mut buf[..to_read]).await? {
+                Some(n) if n > 0 => {
+                    file.write_all(&buf[..n]).await?;
+                    hasher.update(&buf[..n]);
+                    received += n as u64;
+                    remaining -= n as u64;
+                    if last_report.elapsed() >= Duration::from_millis(500) {
+                        let pct = if total_size > 0 {
+                            (received as f64 / total_size as f64) * 100.0
+                        } else {
+                            100.0
+                        };
+                        let mbps = (received as f64 / (1024.0 * 1024.0))
+                            / start.elapsed().as_secs_f64().max(0.001);
+                        eprint!(
+                            "\rDownloading {} : {}/{} ({:.1}%) @ {:.2} MiB/s",
+                            confirmed_name,
+                            format_bytes(received),
+                            format_bytes(total_size),
+                            pct,
+                            mbps
+                        );
+                        let _ = std::io::stderr().flush();
+                        last_report = Instant::now();
+                    }
+                }
+                _ => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    bail!("unexpected EOF after {received}/{total_size} bytes");
+                }
+            }
+        }
+        file.flush().await?;
+        drop(file);
+        let local_crc = hasher.finalize();
+
+        match read_frame::<_, FileResponse>(&mut recv).await? {
+            Some(FileResponse::Done { bytes, crc32, .. }) => {
+                if crc32 != local_crc {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    bail!("CRC32 mismatch! local={local_crc:08x}, remote={crc32:08x}");
+                }
+                tokio::fs::rename(&part_path, &dest_path).await?;
+                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                let mbps = (bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                eprintln!();
+                println!(
+                    "Download complete: {} ({}) in {:.2}s ({:.2} MiB/s, crc32={:08x})",
+                    dest_path.display(),
+                    format_bytes(bytes),
+                    elapsed,
+                    mbps,
+                    crc32
+                );
+            }
+            Some(FileResponse::Error { message }) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                bail!("host download error: {message}");
+            }
+            other => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                bail!("unexpected download completion response: {other:?}");
+            }
+        }
+    }
+
+    conn.close(0u32.into(), b"file transfer done");
+    endpoint.close().await;
     Ok(())
 }
 

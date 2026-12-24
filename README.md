@@ -3,7 +3,7 @@
 `drift` 是基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的自研低延迟远程桌面工具。
 
 - **流量路径**：打洞成功后视频流与键鼠控制直接走点对点 QUIC（`DIRECT`），**不消耗中继 VPS 带宽**；仅在公司防火墙封禁 UDP 或双对称 NAT 下自动回退至自建 443 TLS 中继（`RELAY`）。
-- **核心特性**：每帧独立 QUIC 单向流（无队头阻塞）、有界新鲜度帧队列（丢弃过期帧不堆积延迟）、桌面锐度优化 H.264、ABR 自适应码率/帧率、多显示器热键切换、双向剪贴板同步、`drift.toml` 免参数配置与断线自动重连。
+- **核心特性**：每帧独立 QUIC 单向流（无队头阻塞）、有界新鲜度帧队列（丢弃过期帧不堆积延迟）、桌面锐度优化 H.264、ABR 自适应码率/帧率、多显示器热键切换、双向剪贴板同步、独立 QUIC 通道高速文件传输（CRC32 校验）、会话访问口令认证、本地一键截图与实时观控切换、`drift.toml` 免参数配置与断线自动重连。
 
 ---
 
@@ -83,6 +83,9 @@ docker compose logs drift-relay
 
 常用开关：
 - `--allow-peer <ID>`：客户端白名单（可重复传多个），拒绝未授权节点连接；
+- `--access-token <口令>`（或环境变量 `DRIFT_ACCESS_TOKEN`）：启用会话访问口令，主控端必须提供相同口令才能查看桌面或传输文件；
+- `--transfer-dir <目录>`（默认 `./drift-shared`）：指定文件传输共享目录，所有上传与下载均严格限制在该目录内；
+- `--no-file-transfer`：禁用独立文件传输服务；
 - `--no-input`：只读观看模式，禁止远端控制键鼠；
 - `--no-clipboard`：关闭双向剪贴板同步；
 - `--config <路径>`：指定配置文件（不传时自动加载同目录 `drift.toml`）。
@@ -118,25 +121,44 @@ xattr -d com.apple.quarantine ./drift-client-macos-arm64
 - **免参数启动（推荐）**：将 `drift.toml.example` 复制为同目录 `drift.toml`，填好 `[client]` 段的 `relay_url` 与 `peer_id`，之后直接运行程序即可自动连入并打开桌面窗口。
 
 ### 3. 主控端常用参数
+- `--access-token <口令>`（或环境变量 `DRIFT_ACCESS_TOKEN`）：当被控端启用访问口令时传入；
 - `--max-width <像素>`：最大编码宽度（默认 `1280`，传 `0` 使用被控端原生分辨率）；
 - `--fps <帧率>`：目标帧率（默认 `30`，范围 `5..=60`）；
 - `--bitrate-kbps <码率>`：直连码率上限（默认 `4000` kbps，中继模式下会自动限流保护 VPS 带宽）；
 - `--monitor <编号>`：初始连接的被控端显示器编号（默认 `0`）；
-- `--view-only`：仅观看，不发送键鼠事件；
+- `--view-only`：仅观看，不发送键鼠事件（运行中可按 `右 Ctrl + V` 随时切换）；
 - `--no-clipboard`：关闭双向剪贴板同步；
 - `--no-reconnect`：关闭断线自动重连（默认开启，Wi-Fi 波动或休眠唤醒会自动重连）。
 
 ### 4. 窗口标题栏与快捷键
 窗口标题栏每秒刷新实时状态：
 `drift (1280x720) | DIRECT | mon#0/2 | rtt=8.4ms | fps=30 | drop=0`
-- `DIRECT`：已打洞直连，流量不经 VPS；`RELAY`：当前走自建中继兜底。
+- `DIRECT`：已打洞直连，流量不经 VPS；`RELAY`：当前走自建中继兜底；`[VIEW]`：当前处于仅观看模式。
 
 内置快捷键（均以**右 Ctrl** 为前缀，避免与远端系统快捷键冲突）：
 - **`右 Ctrl + 1 / 2 / 3 / 4`**：实时切换被控端第 1–4 块显示器；
+- **`右 Ctrl + S`**：将当前远控画面无损截图保存至本地（`drift-shot-<时间戳>.bmp`）；
+- **`右 Ctrl + V`**：实时切换“操控模式 / 仅观看模式（VIEW-ONLY）”，切入仅观看时自动释放已按下的键鼠防止卡键；
 - **`右 Ctrl + R`**：立即向被控端请求一个关键帧（IDR）刷新画面；
 - **`右 Ctrl + Esc`**：关闭主控端窗口并退出。
 
-### 5. 纯网络与打洞诊断模式（不打开画面窗口）
+### 5. 独立 QUIC 高速文件传输（不阻塞桌面画面）
+文件传输运行在独立 ALPN（`/drift/file/v1`）上，走同一套打洞/中继链路与白名单/口令鉴权，支持 64 KiB 流式分块与端到端 CRC32 校验：
+
+```bash
+# 查看被控端共享目录（默认 drift-shared）中的所有文件
+./drift-client-macos-arm64 --list-remote-files
+
+# 上传本地文件到被控端共享目录（可选 --remote-name 重命名）
+./drift-client-macos-arm64 --send-file ./report.zip
+
+# 从被控端共享目录下载文件到本地（可选 --out 指定保存路径）
+./drift-client-macos-arm64 --pull-file report.zip --out ./downloaded-report.zip
+```
+
+> 若未配置 `drift.toml`，在上述命令中补充 `--relay-url <RELAY_URL> --peer-id <HOST_ENDPOINT_ID>`（以及可选 `--access-token <口令>`）即可。
+
+### 6. 纯网络与打洞诊断模式（不打开画面窗口）
 
 ```bash
 # 周期探测路径（DIRECT/RELAY）与延迟
@@ -150,9 +172,10 @@ xattr -d com.apple.quarantine ./drift-client-macos-arm64
 
 ## 四、上线安全加固（强烈建议）
 
-首次在两端各运行一次并拿到固定 `Endpoint ID` 后，执行两处白名单锁定：
+首次在两端各运行一次并拿到固定 `Endpoint ID` 后，建议执行三层安全锁定：
 1. **锁定 Linux 中继白名单**：在 VPS 的 `.env` 里设置 `RELAY_ALLOWLIST=<HOST_ID>,<CLIENT1_ID>,<CLIENT2_ID>`，然后执行 `docker compose up -d --force-recreate`，防止第三方蹭用你的 VPS 中继带宽。
 2. **锁定被控端白名单**：在被控端 `drift.toml` 的 `[host].allow_peers` 中填入允许接入的主控端 `Endpoint ID`。
+3. **启用会话访问口令**：在被控端与主控端的 `drift.toml` 中配置相同的 `access_token`（或启动时传 `--access-token`），实现节点身份 + 访问口令双重校验。
 
 ---
 

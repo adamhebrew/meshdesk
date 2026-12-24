@@ -2,11 +2,16 @@
 # 命令行参数优先级高于本配置文件。
 
 [host]
-# 自建 Linux iroh-relay 地址，例如：
-# relay_url = "https://relay.example.com"
+# 自建 Linux iroh-relay 地址（替换为中继容器日志输出的发布地址）
+# relay_url = "<RELAY_URL>"
 key_path = "host.key"
 # 允许接入的主控端 EndpointId 白名单（可填多台 Windows / Mac）
 allow_peers = []
+# 可选：会话访问口令（启用后主控端必须提供相同口令才能查看桌面或传输文件）
+# access_token = "replace-with-a-strong-passphrase"
+# 文件传输共享目录（上传与下载均严格限制在该目录内，防止越权访问）
+transfer_dir = "drift-shared"
+file_transfer = true
 # 默认采集显示器编号（0 为主屏，可用 --list-monitors 查看）
 monitor = 0
 # 初始码率上限（kbps，直连模式下可自动上调，中继模式自动限流保护 VPS 带宽）
@@ -16,10 +21,12 @@ clipboard = true
 
 [client]
 # 自建 Linux iroh-relay 地址（与被控端保持一致）
-# relay_url = "https://relay.example.com"
+# relay_url = "<RELAY_URL>"
 # 被控端固定 EndpointId
 # peer_id = "<HOST_ENDPOINT_ID>"
 key_path = "client.key"
+# 若被控端启用了 access_token，在此填写相同口令
+# access_token = "replace-with-a-strong-passphrase"
 max_width = 1280
 fps = 30
 bitrate_kbps = 4000
