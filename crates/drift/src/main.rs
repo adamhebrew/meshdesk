@@ -1,3 +1,4 @@
+mod autostart;
 mod client_app;
 mod host_service;
 
@@ -39,6 +40,18 @@ struct Args {
     /// 仅作为主控端运行（连接远端时不对外暴露本机桌面/文件/音频服务）
     #[arg(long, default_value_t = false, conflicts_with = "host_only")]
     no_host: bool,
+
+    /// 安装并启动本机开机后台自启（以 --host-only 在交互式桌面会话静默运行）
+    #[arg(long, default_value_t = false, conflicts_with_all = ["uninstall_autostart", "autostart_status"])]
+    install_autostart: bool,
+
+    /// 停止并卸载本机开机后台自启
+    #[arg(long, default_value_t = false, conflicts_with_all = ["install_autostart", "autostart_status"])]
+    uninstall_autostart: bool,
+
+    /// 查看本机开机后台自启的安装与运行状态
+    #[arg(long, default_value_t = false, conflicts_with_all = ["install_autostart", "uninstall_autostart"])]
+    autostart_status: bool,
 
     /// 列出本机所有显示器编号与分辨率后退出
     #[arg(long, default_value_t = false)]
@@ -164,6 +177,16 @@ fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+
+    if args.install_autostart {
+        return autostart::install_autostart(args.config.as_ref());
+    }
+    if args.uninstall_autostart {
+        return autostart::uninstall_autostart();
+    }
+    if args.autostart_status {
+        return autostart::autostart_status();
+    }
 
     if args.list_monitors {
         let monitors = ScreenCapturer::list_monitors()?;

@@ -120,9 +120,9 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Package Linux relay deployment config & endpoint service scripts
+      - name: Package Linux relay deployment config
         run: |
-          mkdir -p dist/drift-relay-deploy dist/drift-service-scripts
+          mkdir -p dist/drift-relay-deploy
           cp deploy/relay/Dockerfile dist/drift-relay-deploy/
           cp deploy/relay/entrypoint.sh dist/drift-relay-deploy/
           cp deploy/relay/docker-compose.yml dist/drift-relay-deploy/
@@ -130,21 +130,12 @@ jobs:
           cp deploy/relay/relay.toml.example dist/drift-relay-deploy/
           cp deploy/relay/drift-relay.service dist/drift-relay-deploy/
           tar -C dist -czf drift-relay-deploy.tar.gz drift-relay-deploy
-          cp -r deploy/service/* dist/drift-service-scripts/
-          cp drift.toml.example dist/drift-service-scripts/
-          tar -C dist -czf drift-service-scripts.tar.gz drift-service-scripts
 
       - name: Upload Linux relay deploy config
         uses: actions/upload-artifact@v7
         with:
           name: drift-relay-deploy.tar.gz
           path: drift-relay-deploy.tar.gz
-
-      - name: Upload Windows/macOS service auto-start scripts
-        uses: actions/upload-artifact@v7
-        with:
-          name: drift-service-scripts.tar.gz
-          path: drift-service-scripts.tar.gz
 
   release:
     name: Publish GitHub Release

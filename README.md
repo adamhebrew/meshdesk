@@ -5,7 +5,7 @@ Windows 与 Apple Silicon macOS 均为**单一独立可执行文件**——同�
 
 - **优先点对点直连**：打洞成功后视频、音频与键鼠控制直接走 `DIRECT` P2P QUIC，**不消耗中继 VPS 带宽**；仅在严苛防火墙或双对称 NAT 下自动回退至自建 443 TLS 中继（`RELAY`）。
 - **低延迟媒体管线**：每帧独立 QUIC 单向流（无队头阻塞）、有界新鲜度帧槽位（丢弃过期帧不堆积延迟）、桌面锐度优化 H.264、ABR 自适应码率/帧率，以及独立 QUIC 通道实时音频回传（IMA ADPCM + 150ms 有界缓冲）。
-- **双端一体 + 实用工具集**：同一固定 `Endpoint ID` 支持边控远端边被连入、多显示器热键切换、双向剪贴板、独立 QUIC 通道高速文件传输（CRC32 校验）、会话访问口令、无损一键截图、实时观控切换与 Windows/macOS 后台开机自启。
+- **双端一体 + 实用工具集**：同一固定 `Endpoint ID` 支持边控远端边被连入、多显示器热键切换、双向剪贴板、独立 QUIC 通道高速文件传输（CRC32 校验）、会话访问口令、无损一键截图、实时观控切换，以及应用内置的 Windows/macOS 后台开机自启管理。
 
 ---
 
@@ -54,7 +54,6 @@ flowchart LR
 | **Windows（`x86_64`）** | `drift-windows-x86_64.exe` | 单文件双端一体（主控 + 被控） |
 | **macOS Apple Silicon（M 系列）** | `drift-macos-arm64` | 单文件双端一体（主控 + 被控） |
 | **Linux 中继容器部署包（`x86_64`）** | `drift-relay-deploy.tar.gz` | 含 `Dockerfile`、`docker-compose.yml`、`.env.example`、`entrypoint.sh` |
-| **后台自启脚本包** | `drift-service-scripts.tar.gz` | 含 Windows 计划任务脚本、macOS LaunchAgent 脚本与 `drift.toml.example` |
 | **校验清单** | `SHA256SUMS.txt` | 所有发布产物的 SHA-256 校验值 |
 
 ---
@@ -170,6 +169,7 @@ docker compose logs drift-relay
 | `--relay-url <URL>` | 通用 | 自建中继地址（环境变量 `DRIFT_RELAY_URL`） |
 | `--key-path <路径>` | 通用 | 持久化私钥路径（默认 `drift.key`，环境变量 `DRIFT_KEY_PATH`） |
 | `--access-token <口令>` | 通用 | 会话访问口令（环境变量 `DRIFT_ACCESS_TOKEN`） |
+| `--install-autostart` / `--uninstall-autostart` / `--autostart-status` | 通用 | 内置安装、卸载或查询本机开机后台自启状态 |
 | `--list-monitors` | 通用 | 列出本机所有显示器编号与分辨率后退出 |
 | `--allow-peer <ID>` | 被控 | 允许连入的远端 `Endpoint ID` 白名单（可重复传入） |
 | `--transfer-dir <目录>` | 被控 | 文件传输共享目录（默认 `./drift-shared`） |
@@ -182,37 +182,37 @@ docker compose logs drift-relay
 
 ---
 
-## 四、Windows / macOS 后台开机自启
+## 四、Windows / macOS 后台开机自启（应用内置）
 
-> 远程桌面采图与键鼠注入必须运行在交互式图形桌面会话中（Windows Session 0 服务与 macOS root Daemon 均受系统会话隔离），因此自启脚本均采用会话级守护方案，并以 `--host-only` 静默运行。
+无需任何外部脚本，`drift` 已内置跨平台后台自启管理（采用交互式图形会话级守护以支持采图与键鼠注入，后台自动以 `--host-only` 静默运行并在异常退出时自动拉起）。
 
-### 1. Windows（任务计划程序高权限静默自启）
-先在程序同目录准备好 `drift.toml`，以**管理员身份**打开 PowerShell 运行：
+### 1. Windows（以管理员身份运行 PowerShell）
+先在程序同目录准备好 `drift.toml`：
 
 ```powershell
-Set-ExecutionPolicy -Scope Process Bypass
+# 安装并立即后台启动（无黑框、崩溃自动重启、支持操作 UAC 提权窗口）
+.\drift-windows-x86_64.exe --install-autostart
 
-# 安装并立即启动（无黑框窗口、崩溃自动拉起、支持操作 UAC 提权窗口）
-.\deploy\service\windows\install-host-service.ps1 `
-  -ExePath "C:\drift\drift-windows-x86_64.exe" `
-  -WorkDir "C:\drift"
+# 查询自启状态
+.\drift-windows-x86_64.exe --autostart-status
 
-# 卸载后台自启任务
-.\deploy\service\windows\uninstall-host-service.ps1
+# 停止并卸载后台自启
+.\drift-windows-x86_64.exe --uninstall-autostart
 ```
-日志位置：`<WorkDir>\logs\drift-host.log`。
+日志位置：程序工作目录下的 `logs\drift-host.log`。
 
 ### 2. macOS Apple Silicon（用户级 LaunchAgent）
-先在程序同目录准备好 `drift.toml`，在终端运行：
+先在程序同目录准备好 `drift.toml`：
 
 ```bash
-chmod +x ./deploy/service/macos/*.sh
-
 # 安装并立即启动（登录后自启、异常退出自动重启）
-./deploy/service/macos/install-host-launchagent.sh /path/to/drift-macos-arm64
+./drift-macos-arm64 --install-autostart
 
-# 卸载后台自启
-./deploy/service/macos/uninstall-host-launchagent.sh
+# 查询自启状态
+./drift-macos-arm64 --autostart-status
+
+# 停止并卸载后台自启
+./drift-macos-arm64 --uninstall-autostart
 ```
 日志位置：`~/Library/Logs/drift/drift-host.out.log` 与 `drift-host.err.log`。
 
@@ -249,8 +249,7 @@ chmod +x ./deploy/service/macos/*.sh
 │   ├── drift-transport/    # iroh QUIC 传输封装、私钥持久化、路径探测与 drift.toml 加载
 │   └── drift-media/        # 屏幕采集、OpenH264、ABR、IMA ADPCM 音频、键鼠注入、剪贴板
 ├── deploy/
-│   ├── relay/              # Linux 中继容器 Dockerfile、docker-compose.yml 与启动脚本
-│   └── service/            # Windows & macOS 后台开机自启安装/卸载脚本
+│   └── relay/              # Linux 中继容器 Dockerfile、docker-compose.yml 与启动脚本
 ├── drift.toml.example      # 统一配置文件模板
 └── .github/workflows/
     └── release.yml         # GitHub Actions 自动编译（Windows EXE + macOS arm64 + Linux 中继镜像）
