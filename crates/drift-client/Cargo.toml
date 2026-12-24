@@ -6,10 +6,13 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
+drift-media.workspace = true
 drift-proto.workspace = true
 drift-transport.workspace = true
 iroh.workspace = true
+minifb.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -7,4 +7,9 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
+drift-proto.workspace = true
+enigo.workspace = true
+openh264.workspace = true
 serde.workspace = true
+tracing.workspace = true
+xcap.workspace = true

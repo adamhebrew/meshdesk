@@ -17,16 +17,21 @@ license = "MIT OR Apache-2.0"
 anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+enigo = "0.6"
 iroh = "1"
 iroh-tickets = "1"
+minifb = "0.29"
+openh264 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+xcap = "0.10"
 
 drift-proto = { path = "crates/drift-proto" }
 drift-transport = { path = "crates/drift-transport" }
+drift-media = { path = "crates/drift-media" }
 
 [profile.release]
 lto = "thin"

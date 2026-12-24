@@ -1,15 +1,74 @@
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 应用层协议标识（ALPN），在 QUIC TLS 握手阶段协商。
 pub const ALPN: &[u8] = b"/drift/v1";
 
-/// 单条控制消息最大长度（1 MiB），防止恶意/异常长度前缀导致 OOM。
-const MAX_FRAME_LEN: usize = 1024 * 1024;
+/// 单条控制消息最大长度（1 MiB）。
+const MAX_CONTROL_FRAME_LEN: usize = 1024 * 1024;
 
-/// 控制流上的基础消息类型。
-/// 第一步用于验证连通性、路径切换与 RTT；后续可扩展视频协商与键鼠输入。
+/// 单帧视频数据包最大长度（16 MiB），防止异常包导致 OOM。
+const MAX_VIDEO_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// 视频帧头固定字节长度：
+/// frame_id(8) + pts_us(8) + width(2) + height(2) + codec(1) + flags(1) + payload_len(4) = 26 bytes
+pub const VIDEO_HEADER_LEN: usize = 26;
+
+pub const CODEC_H264: u8 = 1;
+pub const FLAG_KEYFRAME: u8 = 1 << 0;
+
+/// 跨平台鼠标按键定义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButtonKind {
+    Left,
+    Right,
+    Middle,
+}
+
+/// 跨平台按键定义（覆盖常用字符与控制键）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "val", rename_all = "snake_case")]
+pub enum KeyCode {
+    Char(char),
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Space,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Delete,
+    Shift,
+    Control,
+    Alt,
+    Meta,
+    F(u8),
+}
+
+/// 主控端回传给被控端的输入事件。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "input", rename_all = "snake_case")]
+pub enum InputEvent {
+    /// 归一化绝对坐标（0.0..=1.0），自动适配两端不同分辨率与缩放比
+    MouseMove { x: f32, y: f32 },
+    MouseButton {
+        button: MouseButtonKind,
+        pressed: bool,
+    },
+    MouseWheel { dx: i32, dy: i32 },
+    Key { key: KeyCode, pressed: bool },
+}
+
+/// 控制双向流上的消息类型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
@@ -26,16 +85,126 @@ pub enum ControlMessage {
         payload: String,
         host_note: String,
     },
+    /// 客户端请求开始推流
+    StartStream {
+        /// 期望编码最大宽度（0 表示按原始屏幕宽度）
+        max_width: u16,
+        /// 目标帧率（1..=60）
+        fps: u8,
+    },
+    /// 被控端返回实际协商后的画面参数
+    StreamInfo {
+        width: u16,
+        height: u16,
+        fps: u8,
+        codec: String,
+        screen_width: u16,
+        screen_height: u16,
+    },
+    /// 客户端请求立即发送关键帧（IDR），用于丢帧或重连快速恢复
+    RequestKeyframe,
+    /// 客户端发送键鼠输入事件
+    Input(InputEvent),
 }
 
-/// 以 4 字节大端长度前缀写入一条 JSON 帧。
+/// QUIC 单向视频流上每帧的前置二进制帧头。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoFrameHeader {
+    pub frame_id: u64,
+    pub pts_us: u64,
+    pub width: u16,
+    pub height: u16,
+    pub codec: u8,
+    pub flags: u8,
+    pub payload_len: u32,
+}
+
+impl VideoFrameHeader {
+    pub fn is_keyframe(&self) -> bool {
+        (self.flags & FLAG_KEYFRAME) != 0
+    }
+
+    pub fn encode(&self) -> [u8; VIDEO_HEADER_LEN] {
+        let mut buf = [0u8; VIDEO_HEADER_LEN];
+        buf[0..8].copy_from_slice(&self.frame_id.to_be_bytes());
+        buf[8..16].copy_from_slice(&self.pts_us.to_be_bytes());
+        buf[16..18].copy_from_slice(&self.width.to_be_bytes());
+        buf[18..20].copy_from_slice(&self.height.to_be_bytes());
+        buf[20] = self.codec;
+        buf[21] = self.flags;
+        buf[22..26].copy_from_slice(&self.payload_len.to_be_bytes());
+        buf
+    }
+
+    pub fn decode(buf: &[u8; VIDEO_HEADER_LEN]) -> Self {
+        Self {
+            frame_id: u64::from_be_bytes(buf[0..8].try_into().unwrap()),
+            pts_us: u64::from_be_bytes(buf[8..16].try_into().unwrap()),
+            width: u16::from_be_bytes(buf[16..18].try_into().unwrap()),
+            height: u16::from_be_bytes(buf[18..20].try_into().unwrap()),
+            codec: buf[20],
+            flags: buf[21],
+            payload_len: u32::from_be_bytes(buf[22..26].try_into().unwrap()),
+        }
+    }
+}
+
+/// 写入一帧完整的二进制视频数据（帧头 + 编码码流），适合跑在每帧独立的 QUIC 单向流上。
+pub async fn write_video_frame<W>(
+    writer: &mut W,
+    header: &VideoFrameHeader,
+    payload: &[u8],
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if payload.len() > MAX_VIDEO_FRAME_LEN {
+        bail!("video frame too large: {} bytes", payload.len());
+    }
+    let mut hdr = *header;
+    hdr.payload_len = payload.len() as u32;
+    writer
+        .write_all(&hdr.encode())
+        .await
+        .context("write video header")?;
+    writer
+        .write_all(payload)
+        .await
+        .context("write video payload")?;
+    Ok(())
+}
+
+/// 从 QUIC 单向流读取一帧完整的二进制视频数据。
+pub async fn read_video_frame<R>(reader: &mut R) -> Result<(VideoFrameHeader, Bytes)>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut hdr_buf = [0u8; VIDEO_HEADER_LEN];
+    reader
+        .read_exact(&mut hdr_buf)
+        .await
+        .context("read video header")?;
+    let header = VideoFrameHeader::decode(&hdr_buf);
+    let len = header.payload_len as usize;
+    if len > MAX_VIDEO_FRAME_LEN {
+        bail!("incoming video frame exceeds limit: {len} bytes");
+    }
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .context("read video payload")?;
+    Ok((header, Bytes::from(payload)))
+}
+
+/// 以 4 字节大端长度前缀写入一条 JSON 控制帧。
 pub async fn write_frame<W, T>(writer: &mut W, msg: &T) -> Result<()>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
     let payload = serde_json::to_vec(msg).context("serialize control message")?;
-    if payload.len() > MAX_FRAME_LEN {
+    if payload.len() > MAX_CONTROL_FRAME_LEN {
         bail!("control frame too large: {} bytes", payload.len());
     }
     let len = payload.len() as u32;
@@ -51,7 +220,7 @@ where
     Ok(())
 }
 
-/// 读取一条带 4 字节大端长度前缀的 JSON 帧。
+/// 读取一条带 4 字节大端长度前缀的 JSON 控制帧。
 /// 对端正常关闭流时返回 `Ok(None)`。
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<Option<T>>
 where
@@ -66,7 +235,7 @@ where
     }
 
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_FRAME_LEN {
+    if len > MAX_CONTROL_FRAME_LEN {
         bail!("incoming frame exceeds limit: {len} bytes");
     }
 

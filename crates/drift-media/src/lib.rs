@@ -1,3 +1,9 @@
+pub mod capture;
+pub mod codec;
+pub mod convert;
+pub mod freshness;
+pub mod input;
+
 use anyhow::Result;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -11,7 +17,7 @@ pub enum VideoCodec {
     Av1,
 }
 
-/// 跨网络传输的单帧编码数据包（Phase 2 走 QUIC 单向流或 Datagram）。
+/// 跨网络传输的单帧编码数据包（走 QUIC 每帧独立单向流）。
 #[derive(Debug, Clone)]
 pub struct EncodedFrame {
     pub codec: VideoCodec,
@@ -20,19 +26,19 @@ pub struct EncodedFrame {
     pub payload: Bytes,
 }
 
-/// 当前平台首选的硬件解码与渲染后端。
+/// 当前平台首选的硬件解码与渲染后端（Phase 3 接入硬件管线时使用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientMediaBackend {
     /// macOS: VideoToolbox 硬件解码 + Metal / IOSurface 零拷贝呈现
     MacOsVideoToolboxMetal,
     /// Windows: Media Foundation / D3D11VA 硬件解码 + Direct3D 11 共享纹理零拷贝呈现
     WindowsD3d11,
-    /// 其他平台回退占位
-    SoftwareFallback,
+    /// 通用软件编解码回退（Phase 2 默认启用，保证零外部依赖跨平台可用）
+    SoftwareOpenH264,
 }
 
 impl ClientMediaBackend {
-    pub const fn current() -> Self {
+    pub const fn current_hardware_target() -> Self {
         #[cfg(target_os = "macos")]
         {
             Self::MacOsVideoToolboxMetal
@@ -43,12 +49,12 @@ impl ClientMediaBackend {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            Self::SoftwareFallback
+            Self::SoftwareOpenH264
         }
     }
 }
 
-/// 跨平台视频解码器抽象（Phase 2 分别实现 Windows D3D11VA 与 macOS VideoToolbox）。
+/// 跨平台视频解码器抽象。
 pub trait VideoDecoder: Send {
     type OutputFrame;
 
@@ -56,7 +62,7 @@ pub trait VideoDecoder: Send {
     fn decode(&mut self, frame: &EncodedFrame) -> Result<Option<Self::OutputFrame>>;
 }
 
-/// 跨平台帧呈现器抽象（Phase 2 分别实现 Windows DXGI/D3D11 与 macOS Metal）。
+/// 跨平台帧呈现器抽象。
 pub trait FramePresenter: Send {
     type InputFrame;
 
