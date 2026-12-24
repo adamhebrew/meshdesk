@@ -3,9 +3,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-/// `drift.toml` 根配置结构，支持同时存放 `[host]` 与 `[client]` 配置。
+/// `drift.toml` 统一配置结构：
+/// - 顶层字段为公共配置（同时作用于本机被控服务与主控连接）；
+/// - `[host]` 与 `[client]` 中的同名字段可按需覆盖顶层默认值。
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AppConfig {
+    pub relay_url: Option<String>,
+    pub key_path: Option<PathBuf>,
+    pub access_token: Option<String>,
     #[serde(default)]
     pub host: HostProfile,
     #[serde(default)]
@@ -14,6 +19,7 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HostProfile {
+    pub enabled: Option<bool>,
     pub relay_url: Option<String>,
     pub key_path: Option<PathBuf>,
     #[serde(default)]

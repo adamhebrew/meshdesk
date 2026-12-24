@@ -8,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use arboard::Clipboard;
 use bytes::Bytes;
-use clap::Parser;
 use drift_media::{
     audio::{decode_ima_adpcm_mono, spawn_audio_playback_thread},
     clipboard::ClipboardState,
@@ -22,7 +21,6 @@ use drift_proto::{
 };
 use drift_transport::{
     TransportConfig, bind_endpoint,
-    config::load_app_config,
     path::{ActivePathKind, inspect_active_path},
     resolve_target_addr,
 };
@@ -32,133 +30,33 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-/// 主控端程序（Windows / macOS Apple Silicon）
-/// 默认进入实时远控桌面窗口；也支持独立 QUIC 文件上传/下载/列表及网络诊断模式。
-#[derive(Debug, Parser)]
-#[command(name = "drift-client", version)]
-struct Args {
-    /// 可选配置文件路径（不传时自动加载当前目录 ./drift.toml）
-    #[arg(long)]
-    config: Option<PathBuf>,
+use crate::host_service::{HostRuntimeConfig, print_host_banner, spawn_host_router};
 
-    /// 被控端启动时打印的完整 Ticket（与 --peer-id 二选一）
-    #[arg(long, conflicts_with = "peer_id")]
-    ticket: Option<String>,
-
-    /// 被控端的 EndpointId（配合 --relay-url 使用，无需每次复制 Ticket）
-    #[arg(long, env = "DRIFT_PEER_ID", conflicts_with = "ticket")]
-    peer_id: Option<String>,
-
-    /// 自建 iroh-relay URL（与被控端保持一致）
-    #[arg(long, env = "DRIFT_RELAY_URL")]
-    relay_url: Option<RelayUrl>,
-
-    /// 客户端持久化私钥路径（固定 EndpointId，便于写入 relay 与 host 白名单）
-    #[arg(long, env = "DRIFT_CLIENT_KEY")]
-    key_path: Option<PathBuf>,
-
-    /// 会话访问口令（当被控端启用 --access-token 时必填）
-    #[arg(long, env = "DRIFT_ACCESS_TOKEN")]
-    access_token: Option<String>,
-
-    /// 即使指定了自定义 relay，也同时开启 n0 公共发现服务
-    #[arg(long, default_value_t = false)]
-    enable_n0_discovery: bool,
-
-    /// 上传本地文件到被控端共享目录（独立 QUIC 通道，不打开桌面窗口）
-    #[arg(long, value_name = "LOCAL_PATH", conflicts_with_all = ["pull_file", "list_remote_files"])]
-    send_file: Option<PathBuf>,
-
-    /// 配合 --send-file 指定保存到被控端的文件名（默认沿用本地文件名）
-    #[arg(long, value_name = "REMOTE_NAME")]
-    remote_name: Option<String>,
-
-    /// 从被控端共享目录下载指定文件（独立 QUIC 通道，不打开桌面窗口）
-    #[arg(long, value_name = "REMOTE_NAME", conflicts_with_all = ["send_file", "list_remote_files"])]
-    pull_file: Option<String>,
-
-    /// 配合 --pull-file 指定本地保存路径（默认保存到当前目录同名文件）
-    #[arg(long, value_name = "LOCAL_PATH")]
-    out: Option<PathBuf>,
-
-    /// 列出被控端共享目录中的所有可下载文件
-    #[arg(long, default_value_t = false, conflicts_with_all = ["send_file", "pull_file"])]
-    list_remote_files: bool,
-
-    /// 远控画面最大编码宽度（默认 1280，传 0 使用被控端原生分辨率）
-    #[arg(long)]
-    max_width: Option<u16>,
-
-    /// 目标帧率（1..=60）
-    #[arg(long)]
-    fps: Option<u8>,
-
-    /// 初始码率上限（kbps）
-    #[arg(long)]
-    bitrate_kbps: Option<u32>,
-
-    /// 目标被控端显示器编号（0 为主屏）
-    #[arg(long)]
-    monitor: Option<usize>,
-
-    /// 仅观看模式（不向被控端发送键鼠事件；运行中可按 右Ctrl+V 实时切换）
-    #[arg(long, default_value_t = false)]
-    view_only: bool,
-
-    /// 禁用双向剪贴板同步
-    #[arg(long, default_value_t = false)]
-    no_clipboard: bool,
-
-    /// 禁用远控实时音频播放（运行中可按 右Ctrl+M 实时静音/取消静音）
-    #[arg(long, default_value_t = false)]
-    no_audio: bool,
-
-    /// 禁用断线自动重连
-    #[arg(long, default_value_t = false)]
-    no_reconnect: bool,
-
-    /// 仅执行 Phase 1 连通性与打洞延迟探测（不打开画面窗口）
-    #[arg(long, default_value_t = false)]
-    ping_only: bool,
-
-    /// Ping 探测次数（0 表示持续运行；仅在 --ping-only 模式下生效）
-    #[arg(long, default_value_t = 10)]
-    count: u64,
-
-    /// Ping 间隔（毫秒；仅在 --ping-only 模式下生效）
-    #[arg(long, default_value_t = 1000)]
-    interval_ms: u64,
-
-    /// 进入 Phase 1 交互式文本 Echo 模式（不打开画面窗口）
-    #[arg(long, default_value_t = false)]
-    interactive: bool,
-}
-
+/// 主控端运行参数（当 `host_service` 为 `Some` 时，与本机被控服务共享同一个 Endpoint 同时运行）。
 #[derive(Debug, Clone)]
-struct ResolvedClientArgs {
-    ticket: Option<String>,
-    peer_id: Option<String>,
-    relay_url: Option<RelayUrl>,
-    key_path: PathBuf,
-    access_token: Option<String>,
-    enable_n0_discovery: bool,
-    send_file: Option<PathBuf>,
-    remote_name: Option<String>,
-    pull_file: Option<String>,
-    out: Option<PathBuf>,
-    list_remote_files: bool,
-    max_width: u16,
-    fps: u8,
-    bitrate_kbps: u32,
-    monitor: usize,
-    view_only: bool,
-    enable_clipboard: bool,
-    enable_audio: bool,
-    auto_reconnect: bool,
-    ping_only: bool,
-    count: u64,
-    interval_ms: u64,
-    interactive: bool,
+pub struct ClientRuntimeConfig {
+    pub ticket: Option<String>,
+    pub peer_id: Option<String>,
+    pub relay_url: Option<RelayUrl>,
+    pub key_path: PathBuf,
+    pub access_token: Option<String>,
+    pub enable_n0_discovery: bool,
+    pub send_file: Option<PathBuf>,
+    pub remote_name: Option<String>,
+    pub pull_file: Option<String>,
+    pub out: Option<PathBuf>,
+    pub list_remote_files: bool,
+    pub max_width: u16,
+    pub fps: u8,
+    pub bitrate_kbps: u32,
+    pub monitor: usize,
+    pub view_only: bool,
+    pub enable_clipboard: bool,
+    pub enable_audio: bool,
+    pub auto_reconnect: bool,
+    pub count: u64,
+    pub interval_ms: u64,
+    pub interactive: bool,
 }
 
 struct RawEncodedVideo {
@@ -196,84 +94,6 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn resolve_args(args: Args) -> Result<ResolvedClientArgs> {
-    let file_cfg = load_app_config(args.config.as_deref())?;
-    let cp = file_cfg.client;
-
-    let relay_url = match args.relay_url {
-        Some(url) => Some(url),
-        None => match cp.relay_url {
-            Some(raw) => Some(raw.parse()?),
-            None => None,
-        },
-    };
-
-    let peer_id = args.peer_id.or(cp.peer_id);
-    let key_path = args
-        .key_path
-        .or(cp.key_path)
-        .unwrap_or_else(|| PathBuf::from("client.key"));
-    let access_token = args
-        .access_token
-        .or(cp.access_token)
-        .filter(|s| !s.is_empty());
-
-    Ok(ResolvedClientArgs {
-        ticket: args.ticket,
-        peer_id,
-        relay_url,
-        key_path,
-        access_token,
-        enable_n0_discovery: args.enable_n0_discovery,
-        send_file: args.send_file,
-        remote_name: args.remote_name,
-        pull_file: args.pull_file,
-        out: args.out,
-        list_remote_files: args.list_remote_files,
-        max_width: args.max_width.or(cp.max_width).unwrap_or(1280),
-        fps: args.fps.or(cp.fps).unwrap_or(30).clamp(5, 60),
-        bitrate_kbps: args.bitrate_kbps.or(cp.bitrate_kbps).unwrap_or(4000),
-        monitor: args.monitor.or(cp.monitor).unwrap_or(0),
-        view_only: args.view_only || cp.view_only.unwrap_or(false),
-        enable_clipboard: !args.no_clipboard && cp.clipboard.unwrap_or(true),
-        enable_audio: !args.no_audio && cp.audio.unwrap_or(true),
-        auto_reconnect: !args.no_reconnect && cp.auto_reconnect.unwrap_or(true),
-        ping_only: args.ping_only,
-        count: args.count,
-        interval_ms: args.interval_ms,
-        interactive: args.interactive,
-    })
-}
-
-fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "drift_client=info,drift_transport=info,drift_media=info".into()),
-        )
-        .init();
-
-    let raw_args = Args::parse();
-    let cfg = resolve_args(raw_args)?;
-
-    if cfg.send_file.is_some() || cfg.pull_file.is_some() || cfg.list_remote_files {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        return rt.block_on(run_file_transfer_mode(cfg));
-    }
-
-    if cfg.ping_only || cfg.interactive {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        return rt.block_on(run_diagnostic_mode(cfg));
-    }
-
-    // macOS 要求 GUI 窗口事件循环必须在主线程执行，因此将 Tokio 网络运行时放在后台线程
-    run_remote_desktop_gui(cfg)
-}
-
 /// 纯 Rust 无损保存 24-bit BMP 截图（零外部依赖，Windows/macOS 均可直接双击打开）。
 fn save_screenshot_bmp(framebuffer: &[u32], width: usize, height: usize) -> Result<PathBuf> {
     if width == 0 || height == 0 || framebuffer.len() < width * height {
@@ -286,26 +106,23 @@ fn save_screenshot_bmp(framebuffer: &[u32], width: usize, height: usize) -> Resu
     let file_size = (54 + pixel_bytes) as u32;
 
     let mut out = Vec::with_capacity(54 + pixel_bytes);
-    // BITMAPFILEHEADER (14 bytes)
     out.extend_from_slice(b"BM");
     out.extend_from_slice(&file_size.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&54u32.to_le_bytes());
-    // BITMAPINFOHEADER (40 bytes)
     out.extend_from_slice(&40u32.to_le_bytes());
     out.extend_from_slice(&(width as i32).to_le_bytes());
     out.extend_from_slice(&(height as i32).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // planes
-    out.extend_from_slice(&24u16.to_le_bytes()); // bpp
-    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    out.extend_from_slice(&2835i32.to_le_bytes()); // 72 DPI
+    out.extend_from_slice(&2835i32.to_le_bytes());
     out.extend_from_slice(&2835i32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
 
     let pad = row_stride - row_raw;
-    // BMP 为自底向上行序，像素序为 B, G, R
     for y in (0..height).rev() {
         let row = &framebuffer[y * width..(y + 1) * width];
         for &px in row {
@@ -357,7 +174,11 @@ fn release_all_inputs(
     }
 }
 
-fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
+/// 启动实时远控桌面窗口；当 `host_service` 为 `Some` 时，同时在同一节点上提供本机被控服务（双向互控）。
+pub fn run_remote_desktop_gui(
+    cfg: ClientRuntimeConfig,
+    host_service: Option<HostRuntimeConfig>,
+) -> Result<()> {
     let display_slot = FreshnessSlot::<DecodedDisplayFrame>::shared();
     let encoded_slot = FreshnessSlot::<RawEncodedVideo>::shared();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -366,8 +187,8 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
     let live_fps = Arc::new(AtomicU32::new(0));
     let clipboard_state = ClipboardState::shared();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
+    let dual_mode = host_service.is_some();
 
-    // 0) 独立音频播放线程（若无声卡或 --no-audio 则静默跳过，不影响画面远控）
     let audio_ring = if cfg.enable_audio {
         match spawn_audio_playback_thread(Arc::clone(&stop_flag), Arc::clone(&muted_flag)) {
             Ok(ring) => Some(ring),
@@ -414,7 +235,7 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
         })
         .context("failed to spawn decoder thread")?;
 
-    // 2) 本地剪贴板轮询线程（主控端复制 -> 发送给被控端）
+    // 2) 本地剪贴板轮询线程
     if cfg.enable_clipboard {
         let clip_stop = Arc::clone(&stop_flag);
         let clip_state = Arc::clone(&clipboard_state);
@@ -439,7 +260,7 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
             .ok();
     }
 
-    // 3) 后台 Tokio 网络线程（支持指数退避自动重连）
+    // 3) 后台 Tokio 网络线程（可选同时承载本机被控 Router + 主控自动重连会话）
     let net_stop = Arc::clone(&stop_flag);
     let net_encoded = Arc::clone(&encoded_slot);
     let net_display = Arc::clone(&display_slot);
@@ -465,11 +286,16 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
             };
 
             rt.block_on(async move {
+                let alpns = if host_service.is_some() {
+                    vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()]
+                } else {
+                    vec![]
+                };
                 let transport_cfg = TransportConfig {
                     key_path: Some(net_cfg.key_path.clone()),
                     relay_url: net_cfg.relay_url.clone(),
                     enable_n0_discovery: net_cfg.enable_n0_discovery,
-                    alpns: vec![],
+                    alpns,
                 };
 
                 let endpoint = match bind_endpoint(&transport_cfg).await {
@@ -482,7 +308,15 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                 };
                 endpoint.online().await;
                 let my_id = endpoint.id();
-                info!(%my_id, "drift-client online");
+                info!(%my_id, dual_mode = host_service.is_some(), "drift endpoint online");
+
+                // 若启用双端模式，在同一 Endpoint 上同步启动本机被控服务
+                let host_router = if let Some(hcfg) = host_service {
+                    print_host_banner(&endpoint, net_cfg.relay_url.as_ref(), &hcfg, "HOST+CLIENT");
+                    Some(spawn_host_router(endpoint.clone(), hcfg))
+                } else {
+                    None
+                };
 
                 let target = match resolve_target_addr(
                     net_cfg.ticket.as_deref(),
@@ -493,6 +327,10 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                     Err(err) => {
                         warn!(%err, "invalid target peer/ticket");
                         net_stop.store(true, Ordering::Relaxed);
+                        if let Some(router) = host_router {
+                            let _ = router.shutdown().await;
+                        }
+                        endpoint.close().await;
                         return;
                     }
                 };
@@ -525,7 +363,7 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                     };
 
                     let initial_path = inspect_active_path(&conn);
-                    info!(path = %initial_path, "connected to drift-host");
+                    info!(path = %initial_path, "connected to remote drift peer");
 
                     let Ok((mut ctrl_send, mut ctrl_recv)) = conn.open_bi().await else {
                         continue;
@@ -551,7 +389,6 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                     let auth_failed = Arc::new(AtomicBool::new(false));
                     let monitor_label = Arc::new(Mutex::new(format!("mon#{}", net_cfg.monitor)));
 
-                    // 控制流接收任务（StreamInfo + ClipboardText + AuthFailed）
                     let recv_ended = Arc::clone(&session_ended);
                     let recv_auth_failed = Arc::clone(&auth_failed);
                     let recv_status = Arc::clone(&net_status);
@@ -564,7 +401,7 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                         {
                             match msg {
                                 ControlMessage::AuthFailed { reason } => {
-                                    warn!(%reason, "host rejected session authentication");
+                                    warn!(%reason, "remote host rejected session authentication");
                                     if let Ok(mut s) = recv_status.lock() {
                                         *s = format!("AUTH FAILED: {reason}");
                                     }
@@ -606,7 +443,6 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                         recv_ended.store(true, Ordering::Relaxed);
                     });
 
-                    // 视频单向流并发接收任务
                     let rx_conn = conn.clone();
                     let rx_ended = Arc::clone(&session_ended);
                     let rx_stop = Arc::clone(&net_stop);
@@ -638,7 +474,6 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                         rx_ended.store(true, Ordering::Relaxed);
                     });
 
-                    // 独立实时音频流接收任务（ALPN_AUDIO，与视频/控制流隔离）
                     let audio_rx_task = net_audio_ring.as_ref().map(|ring| {
                         let a_ep = endpoint.clone();
                         let a_target = target.clone();
@@ -703,7 +538,6 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                         })
                     });
 
-                    // 控制发送 + 每秒 ABR 反馈循环
                     let mut last_kind = initial_path.kind;
                     let mut feedback_tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -782,12 +616,14 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                     }
                 }
 
+                if let Some(router) = host_router {
+                    let _ = router.shutdown().await;
+                }
                 endpoint.close().await;
             });
         })
         .context("failed to spawn network runtime thread")?;
 
-    // 主线程立即打开原生窗口（无需阻塞等待握手，断线重连期间窗口也保持不关闭）
     let mut width = (cfg.max_width as usize).clamp(640, 1920);
     let mut height = (width * 9 / 16).max(360);
     let mut framebuffer = vec![0x0018_1A1Fu32; width * height];
@@ -816,7 +652,6 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
     let mut fps_timer = Instant::now();
 
     while window.is_open() && !stop_flag.load(Ordering::Relaxed) {
-        // 客户端本地热键（均以 Right Ctrl 为前缀，不干扰远端普通快捷键）
         if window.is_key_down(Key::RightCtrl) {
             if window.is_key_down(Key::Escape) {
                 break;
@@ -901,6 +736,9 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                 .unwrap_or_default();
             let dropped = encoded_slot.dropped_count() + display_slot.dropped_count();
             let mut badges = String::new();
+            if dual_mode {
+                badges.push_str(" [HOST+CLIENT]");
+            }
             if view_only {
                 badges.push_str(" [VIEW]");
             }
@@ -942,7 +780,7 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
 }
 
 /// 独立 QUIC 文件传输模式（`--send-file` / `--pull-file` / `--list-remote-files`）。
-async fn run_file_transfer_mode(cfg: ResolvedClientArgs) -> Result<()> {
+pub async fn run_file_transfer_mode(cfg: ClientRuntimeConfig) -> Result<()> {
     let transport_cfg = TransportConfig {
         key_path: Some(cfg.key_path.clone()),
         relay_url: cfg.relay_url.clone(),
@@ -962,7 +800,7 @@ async fn run_file_transfer_mode(cfg: ResolvedClientArgs) -> Result<()> {
     let conn = endpoint
         .connect(target, ALPN_FILE)
         .await
-        .context("failed to connect to drift-host file service")?;
+        .context("failed to connect to remote drift file service")?;
     let path = inspect_active_path(&conn);
     println!("Connected file channel | path={path}");
 
@@ -1076,9 +914,7 @@ async fn run_file_transfer_mode(cfg: ResolvedClientArgs) -> Result<()> {
                 let elapsed = start.elapsed().as_secs_f64().max(0.001);
                 let mbps = (bytes as f64 / (1024.0 * 1024.0)) / elapsed;
                 if crc32 != local_crc {
-                    bail!(
-                        "CRC32 mismatch! local={local_crc:08x}, remote={crc32:08x}"
-                    );
+                    bail!("CRC32 mismatch! local={local_crc:08x}, remote={crc32:08x}");
                 }
                 eprintln!();
                 println!(
@@ -1193,6 +1029,141 @@ async fn run_file_transfer_mode(cfg: ResolvedClientArgs) -> Result<()> {
     }
 
     conn.close(0u32.into(), b"file transfer done");
+    endpoint.close().await;
+    Ok(())
+}
+
+/// 网络连通性与打洞诊断模式（`--ping-only` / `--interactive`）。
+pub async fn run_diagnostic_mode(cfg: ClientRuntimeConfig) -> Result<()> {
+    let transport_cfg = TransportConfig {
+        key_path: Some(cfg.key_path.clone()),
+        relay_url: cfg.relay_url.clone(),
+        enable_n0_discovery: cfg.enable_n0_discovery,
+        alpns: vec![],
+    };
+
+    let endpoint = bind_endpoint(&transport_cfg).await?;
+    endpoint.online().await;
+
+    let my_id = endpoint.id();
+    info!(%my_id, "drift online (diagnostic mode)");
+
+    let target = resolve_target_addr(
+        cfg.ticket.as_deref(),
+        cfg.peer_id.as_deref(),
+        cfg.relay_url.as_ref(),
+    )?;
+
+    let connect_start = Instant::now();
+    let conn = endpoint
+        .connect(target, ALPN)
+        .await
+        .context("failed to connect to remote drift peer")?;
+
+    let initial_path = inspect_active_path(&conn);
+    println!(
+        "Connected in {:.1}ms | local={}/{} | local_id={my_id} | path={initial_path}",
+        connect_start.elapsed().as_secs_f64() * 1000.0,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .context("failed to open control bi-stream")?;
+    let mut last_kind = initial_path.kind;
+
+    if cfg.interactive {
+        println!("Interactive echo mode. Type a line and press Enter (Ctrl+D to quit):");
+        let stdin = BufReader::new(tokio::io::stdin());
+        let mut lines = stdin.lines();
+        let mut seq = 1u64;
+
+        while let Some(line) = lines.next_line().await? {
+            let t0 = Instant::now();
+            write_frame(
+                &mut send,
+                &ControlMessage::Ping {
+                    seq,
+                    sent_at_us: now_us(),
+                    payload: line,
+                },
+            )
+            .await?;
+
+            match read_frame::<_, ControlMessage>(&mut recv).await? {
+                Some(ControlMessage::Pong {
+                    seq: rseq,
+                    payload,
+                    host_note,
+                    ..
+                }) => {
+                    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let path = inspect_active_path(&conn);
+                    if path.kind != last_kind {
+                        println!(">>> PATH SWITCHED: {last_kind} -> {} ({path})", path.kind);
+                        last_kind = path.kind;
+                    }
+                    println!(
+                        "[#{rseq}] echo={payload:?} | app_rtt={rtt_ms:.2}ms | client_path={path} | {host_note}"
+                    );
+                }
+                Some(other) => bail!("unexpected response: {other:?}"),
+                None => break,
+            }
+            seq += 1;
+        }
+    } else {
+        let interval = Duration::from_millis(cfg.interval_ms);
+        let mut seq = 1u64;
+
+        loop {
+            let t0 = Instant::now();
+            write_frame(
+                &mut send,
+                &ControlMessage::Ping {
+                    seq,
+                    sent_at_us: now_us(),
+                    payload: format!("ping-{seq}"),
+                },
+            )
+            .await?;
+
+            match read_frame::<_, ControlMessage>(&mut recv).await? {
+                Some(ControlMessage::Pong {
+                    seq: rseq,
+                    host_note,
+                    ..
+                }) => {
+                    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let path = inspect_active_path(&conn);
+                    if path.kind != last_kind {
+                        if path.kind == ActivePathKind::Direct {
+                            println!(">>> HOLE PUNCH UPGRADE: {last_kind} -> DIRECT ({path})");
+                        } else {
+                            println!(">>> PATH SWITCHED: {last_kind} -> {} ({path})", path.kind);
+                        }
+                        last_kind = path.kind;
+                    }
+                    println!(
+                        "[#{rseq}] app_rtt={rtt_ms:.2}ms | client_path={path} | {host_note}"
+                    );
+                }
+                Some(other) => bail!("unexpected response: {other:?}"),
+                None => break,
+            }
+
+            if cfg.count > 0 && seq >= cfg.count {
+                break;
+            }
+            seq += 1;
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    let _ = send.finish();
+    conn.close(0u32.into(), b"done");
     endpoint.close().await;
     Ok(())
 }
@@ -1347,139 +1318,4 @@ fn map_minifb_key(key: Key) -> Option<KeyCode> {
         Key::F12 => KeyCode::F(12),
         _ => return None,
     })
-}
-
-/// Phase 1 保留的网络连通性与打洞诊断模式（`--ping-only` / `--interactive`）。
-async fn run_diagnostic_mode(cfg: ResolvedClientArgs) -> Result<()> {
-    let transport_cfg = TransportConfig {
-        key_path: Some(cfg.key_path.clone()),
-        relay_url: cfg.relay_url.clone(),
-        enable_n0_discovery: cfg.enable_n0_discovery,
-        alpns: vec![],
-    };
-
-    let endpoint = bind_endpoint(&transport_cfg).await?;
-    endpoint.online().await;
-
-    let my_id = endpoint.id();
-    info!(%my_id, "drift-client online (diagnostic mode)");
-
-    let target = resolve_target_addr(
-        cfg.ticket.as_deref(),
-        cfg.peer_id.as_deref(),
-        cfg.relay_url.as_ref(),
-    )?;
-
-    let connect_start = Instant::now();
-    let conn = endpoint
-        .connect(target, ALPN)
-        .await
-        .context("failed to connect to drift-host")?;
-
-    let initial_path = inspect_active_path(&conn);
-    println!(
-        "Connected in {:.1}ms | client={}/{} | client_id={my_id} | path={initial_path}",
-        connect_start.elapsed().as_secs_f64() * 1000.0,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    );
-
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .context("failed to open control bi-stream")?;
-    let mut last_kind = initial_path.kind;
-
-    if cfg.interactive {
-        println!("Interactive echo mode. Type a line and press Enter (Ctrl+D to quit):");
-        let stdin = BufReader::new(tokio::io::stdin());
-        let mut lines = stdin.lines();
-        let mut seq = 1u64;
-
-        while let Some(line) = lines.next_line().await? {
-            let t0 = Instant::now();
-            write_frame(
-                &mut send,
-                &ControlMessage::Ping {
-                    seq,
-                    sent_at_us: now_us(),
-                    payload: line,
-                },
-            )
-            .await?;
-
-            match read_frame::<_, ControlMessage>(&mut recv).await? {
-                Some(ControlMessage::Pong {
-                    seq: rseq,
-                    payload,
-                    host_note,
-                    ..
-                }) => {
-                    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let path = inspect_active_path(&conn);
-                    if path.kind != last_kind {
-                        println!(">>> PATH SWITCHED: {last_kind} -> {} ({path})", path.kind);
-                        last_kind = path.kind;
-                    }
-                    println!(
-                        "[#{rseq}] echo={payload:?} | app_rtt={rtt_ms:.2}ms | client_path={path} | {host_note}"
-                    );
-                }
-                Some(other) => bail!("unexpected response: {other:?}"),
-                None => break,
-            }
-            seq += 1;
-        }
-    } else {
-        let interval = Duration::from_millis(cfg.interval_ms);
-        let mut seq = 1u64;
-
-        loop {
-            let t0 = Instant::now();
-            write_frame(
-                &mut send,
-                &ControlMessage::Ping {
-                    seq,
-                    sent_at_us: now_us(),
-                    payload: format!("ping-{seq}"),
-                },
-            )
-            .await?;
-
-            match read_frame::<_, ControlMessage>(&mut recv).await? {
-                Some(ControlMessage::Pong {
-                    seq: rseq,
-                    host_note,
-                    ..
-                }) => {
-                    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let path = inspect_active_path(&conn);
-                    if path.kind != last_kind {
-                        if path.kind == ActivePathKind::Direct {
-                            println!(">>> HOLE PUNCH UPGRADE: {last_kind} -> DIRECT ({path})");
-                        } else {
-                            println!(">>> PATH SWITCHED: {last_kind} -> {} ({path})", path.kind);
-                        }
-                        last_kind = path.kind;
-                    }
-                    println!(
-                        "[#{rseq}] app_rtt={rtt_ms:.2}ms | client_path={path} | {host_note}"
-                    );
-                }
-                Some(other) => bail!("unexpected response: {other:?}"),
-                None => break,
-            }
-
-            if cfg.count > 0 && seq >= cfg.count {
-                break;
-            }
-            seq += 1;
-            tokio::time::sleep(interval).await;
-        }
-    }
-
-    let _ = send.finish();
-    conn.close(0u32.into(), b"done");
-    endpoint.close().await;
-    Ok(())
 }

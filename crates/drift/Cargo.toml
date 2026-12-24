@@ -1,8 +1,12 @@
 [package]
-name = "drift-host"
+name = "drift"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[[bin]]
+name = "drift"
+path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -13,6 +17,7 @@ drift-media.workspace = true
 drift-proto.workspace = true
 drift-transport.workspace = true
 iroh.workspace = true
+minifb.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -76,24 +76,23 @@ drift-relay 中继容器已启动
 发布地址   : ${PUBLISHED_URL}
 
 ------------------------------------------------------------------------
-[1] 发布给被控端 (Windows / drift-host) 的配置与命令：
+[1] 统一配置 drift.toml（Windows / macOS arm64 同一个程序 drift）：
 ------------------------------------------------------------------------
-  drift.toml ([host] 段):
+  顶层公共配置（同时作用于本机被控与主控）：
     relay_url = "${PUBLISHED_URL}"
 
-  或命令行直接启动:
-    drift-host-windows-x86_64.exe --relay-url ${PUBLISHED_URL}
+------------------------------------------------------------------------
+[2] 作为被控端运行（等待连入并打印本机 Endpoint ID）：
+------------------------------------------------------------------------
+    Windows : drift-windows-x86_64.exe --relay-url ${PUBLISHED_URL}
+    macOS   : ./drift-macos-arm64 --relay-url ${PUBLISHED_URL}
 
 ------------------------------------------------------------------------
-[2] 发布给主控端 (Windows / macOS arm64 / drift-client) 的配置与命令：
+[3] 同时作为【被控端 + 主控端】连接远端（加 --no-host 可仅作主控）：
 ------------------------------------------------------------------------
-  drift.toml ([client] 段):
-    relay_url = "${PUBLISHED_URL}"
-    peer_id   = "<填入被控端首次启动打印的 Endpoint ID>"
-
-  或命令行直接启动:
-    drift-client --relay-url ${PUBLISHED_URL} --peer-id <HOST_ENDPOINT_ID>
-    (首次联调也可直接用被控端打印的 --ticket <HOST_TICKET>)
+    Windows : drift-windows-x86_64.exe --relay-url ${PUBLISHED_URL} --peer-id <REMOTE_ENDPOINT_ID>
+    macOS   : ./drift-macos-arm64 --relay-url ${PUBLISHED_URL} --peer-id <REMOTE_ENDPOINT_ID>
+    (首次联调也可直接用对端打印的 --ticket <REMOTE_TICKET>)
 
 ========================================================================
 EOF

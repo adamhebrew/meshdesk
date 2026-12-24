@@ -4,8 +4,7 @@ members = [
     "crates/drift-proto",
     "crates/drift-transport",
     "crates/drift-media",
-    "crates/drift-host",
-    "crates/drift-client",
+    "crates/drift",
 ]
 
 [workspace.package]

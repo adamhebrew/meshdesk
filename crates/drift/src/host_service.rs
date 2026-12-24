@@ -4,10 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
 use arboard::Clipboard;
 use bytes::Bytes;
-use clap::Parser;
 use drift_media::{
     abr::AdaptiveController,
     audio::{EncodedAudioPacket, spawn_audio_capture_thread},
@@ -25,14 +23,11 @@ use drift_proto::{
     read_frame, write_audio_frame, write_frame, write_video_frame,
 };
 use drift_transport::{
-    TransportConfig, bind_endpoint,
-    config::load_app_config,
     format_ticket,
-    identity::parse_endpoint_id,
     path::{ActivePathKind, inspect_active_path},
 };
 use iroh::{
-    EndpointId, RelayUrl,
+    Endpoint, EndpointId, RelayUrl,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler, Router},
 };
@@ -40,65 +35,103 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
 
-/// 被控端守护进程（Phase 4：自建 Relay P2P + ABR + 多屏切换 + 双向剪贴板 + 独立文件传输 + 访问口令）
-#[derive(Debug, Parser)]
-#[command(name = "drift-host", version)]
-struct Args {
-    /// 可选配置文件路径（不传时自动加载当前目录 ./drift.toml）
-    #[arg(long)]
-    config: Option<PathBuf>,
+/// 本机被控端服务运行参数（可独立运行，也可与主控端共享同一个 iroh Endpoint 同时运行）。
+#[derive(Debug, Clone)]
+pub struct HostRuntimeConfig {
+    pub allow_peers: Arc<HashSet<EndpointId>>,
+    pub access_token: Option<Arc<String>>,
+    pub transfer_dir: Arc<PathBuf>,
+    pub enable_file_transfer: bool,
+    pub allow_input: bool,
+    pub enable_clipboard: bool,
+    pub enable_audio: bool,
+    pub default_monitor: usize,
+    pub default_bitrate_kbps: u32,
+}
 
-    /// 列出本机所有显示器编号与分辨率后退出
-    #[arg(long, default_value_t = false)]
-    list_monitors: bool,
+/// 在给定 `iroh::Endpoint` 上挂载全套被控服务（桌面视频/控制 + 独立文件传输 + 独立实时音频）。
+pub fn spawn_host_router(endpoint: Endpoint, cfg: HostRuntimeConfig) -> Router {
+    let session_handler = SessionHandler {
+        allow_peers: Arc::clone(&cfg.allow_peers),
+        access_token: cfg.access_token.clone(),
+        allow_input: cfg.allow_input,
+        enable_clipboard: cfg.enable_clipboard,
+        default_monitor: cfg.default_monitor,
+        default_bitrate_kbps: cfg.default_bitrate_kbps,
+    };
+    let file_handler = FileTransferHandler {
+        allow_peers: Arc::clone(&cfg.allow_peers),
+        access_token: cfg.access_token.clone(),
+        transfer_dir: Arc::clone(&cfg.transfer_dir),
+        enabled: cfg.enable_file_transfer,
+    };
+    let audio_handler = AudioHandler {
+        allow_peers: cfg.allow_peers,
+        access_token: cfg.access_token,
+        enabled: cfg.enable_audio,
+    };
 
-    /// 自建 iroh-relay URL（不传时回退至 drift.toml 或默认 n0 公共网络）
-    #[arg(long, env = "DRIFT_RELAY_URL")]
-    relay_url: Option<RelayUrl>,
+    Router::builder(endpoint)
+        .accept(ALPN, session_handler)
+        .accept(ALPN_FILE, file_handler)
+        .accept(ALPN_AUDIO, audio_handler)
+        .spawn()
+}
 
-    /// 节点持久化私钥路径（固定 EndpointId，便于配置 relay 白名单）
-    #[arg(long, env = "DRIFT_HOST_KEY")]
-    key_path: Option<PathBuf>,
+/// 打印本机被控服务就绪信息（包含固定 EndpointId 与 Ticket，方便其他主控端接入）。
+pub fn print_host_banner(
+    endpoint: &Endpoint,
+    relay_url: Option<&RelayUrl>,
+    cfg: &HostRuntimeConfig,
+    mode_label: &str,
+) {
+    let endpoint_id = endpoint.id();
+    let ticket = format_ticket(endpoint);
 
-    /// 允许接入的客户端 EndpointId 白名单（可重复传入）
-    #[arg(long = "allow-peer")]
-    allow_peers: Vec<String>,
-
-    /// 可选会话访问口令（配置后主控端必须提供相同口令才能查看桌面或传输文件）
-    #[arg(long, env = "DRIFT_ACCESS_TOKEN")]
-    access_token: Option<String>,
-
-    /// 远控文件传输共享目录（默认 ./drift-shared，所有上传/下载均严格限制在该目录内）
-    #[arg(long, env = "DRIFT_TRANSFER_DIR")]
-    transfer_dir: Option<PathBuf>,
-
-    /// 禁用独立 QUIC 文件传输服务
-    #[arg(long, default_value_t = false)]
-    no_file_transfer: bool,
-
-    /// 默认采集显示器编号（0 为主屏）
-    #[arg(long)]
-    monitor: Option<usize>,
-
-    /// 码率上限（kbps）
-    #[arg(long)]
-    bitrate_kbps: Option<u32>,
-
-    /// 即使指定了自定义 relay，也同时开启 n0 公共发现服务
-    #[arg(long, default_value_t = false)]
-    enable_n0_discovery: bool,
-
-    /// 仅观看模式：禁用远端键鼠输入注入
-    #[arg(long, default_value_t = false)]
-    no_input: bool,
-
-    /// 禁用双向剪贴板同步
-    #[arg(long, default_value_t = false)]
-    no_clipboard: bool,
-
-    /// 禁用实时音频采集与回传
-    #[arg(long, default_value_t = false)]
-    no_audio: bool,
+    println!("============================================================");
+    println!(
+        "drift ready [{mode_label}] ({}/{})",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("Endpoint ID : {endpoint_id}");
+    if let Some(relay) = relay_url {
+        println!("Custom Relay: {relay}");
+    } else {
+        println!("Relay Mode  : default (n0 public)");
+    }
+    if cfg.allow_peers.is_empty() {
+        println!("Allowlist   : open (use --allow-peer <ID> to restrict)");
+    } else {
+        println!("Allowlist   : {} peer(s)", cfg.allow_peers.len());
+    }
+    println!(
+        "Access Token: {}",
+        if cfg.access_token.is_some() {
+            "enabled"
+        } else {
+            "disabled (use --access-token to require passphrase)"
+        }
+    );
+    println!(
+        "File Share  : {} (dir: {})",
+        if cfg.enable_file_transfer {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        cfg.transfer_dir.display()
+    );
+    println!(
+        "Host Caps   : input={} | clipboard={} | audio={} | monitor={} | max_bitrate={}kbps",
+        cfg.allow_input,
+        cfg.enable_clipboard,
+        cfg.enable_audio,
+        cfg.default_monitor,
+        cfg.default_bitrate_kbps
+    );
+    println!("Ticket      : {ticket}");
+    println!("============================================================");
 }
 
 struct OutgoingVideoFrame {
@@ -173,12 +206,11 @@ impl ProtocolHandler for SessionHandler {
         }
 
         let initial_path = inspect_active_path(&connection);
-        info!(%peer_id, path = %initial_path, "client connected");
+        info!(%peer_id, path = %initial_path, "remote peer connected to local host service");
 
         let (mut send, mut recv) = connection.accept_bi().await?;
         let mut last_kind = initial_path.kind;
 
-        // 统一异步控制消息发送队列（供 Ping/StreamInfo/Clipboard 共享同一条控制双向流）
         let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel::<ControlMessage>(128);
         let send_task = tokio::spawn(async move {
             while let Some(msg) = ctrl_rx.recv().await {
@@ -204,7 +236,7 @@ impl ProtocolHandler for SessionHandler {
             let msg = match read_frame::<_, ControlMessage>(&mut recv).await {
                 Ok(Some(m)) => m,
                 Ok(None) => {
-                    info!(%peer_id, "control stream closed by client");
+                    info!(%peer_id, "control stream closed by remote peer");
                     break;
                 }
                 Err(err) => {
@@ -268,7 +300,6 @@ impl ProtocolHandler for SessionHandler {
                         continue;
                     }
 
-                    // 认证通过后再启动双向剪贴板轮询线程，防止未认证会话窃取剪贴板
                     if self.enable_clipboard && !clipboard_started {
                         clipboard_started = true;
                         let clip_stop = Arc::clone(&stop_flag);
@@ -352,7 +383,6 @@ impl ProtocolHandler for SessionHandler {
                         })
                         .await;
 
-                    // 启动独立键鼠注入线程
                     if self.allow_input {
                         let (tx, rx) = mpsc::sync_channel::<InputCommand>(256);
                         input_tx = Some(tx);
@@ -392,10 +422,8 @@ impl ProtocolHandler for SessionHandler {
                     abr = Some(AdaptiveController::new(init_bitrate, fps));
                     stream_settings = Some(Arc::clone(&settings));
 
-                    // 有界新鲜度槽位（容量 1）
                     let slot = FreshnessSlot::<OutgoingVideoFrame>::shared();
 
-                    // 1) 采集 + H.264 编码线程（支持运行时 ABR 重配与多屏切换）
                     let cap_stop = Arc::clone(&stop_flag);
                     let cap_idr = Arc::clone(&force_idr);
                     let cap_slot = Arc::clone(&slot);
@@ -430,7 +458,6 @@ impl ProtocolHandler for SessionHandler {
                             while !cap_stop.load(Ordering::Relaxed) {
                                 let tick = Instant::now();
 
-                                // 检查是否有 ABR 码率/帧率调整或多屏切换请求
                                 let (do_reconf, do_switch, target_br, target_fps, target_mon) = {
                                     let mut guard =
                                         cap_settings.lock().unwrap_or_else(|e| e.into_inner());
@@ -544,7 +571,6 @@ impl ProtocolHandler for SessionHandler {
                         })
                         .ok();
 
-                    // 2) QUIC 每帧独立单向流发送任务
                     let tx_conn = connection.clone();
                     let tx_stop = Arc::clone(&stop_flag);
                     let tx_slot = Arc::clone(&slot);
@@ -636,7 +662,7 @@ impl ProtocolHandler for SessionHandler {
         drop(input_tx);
         drop(ctrl_tx);
         let _ = send_task.await;
-        info!(%peer_id, "client session ended");
+        info!(%peer_id, "host session ended");
         Ok(())
     }
 }
@@ -804,7 +830,7 @@ impl ProtocolHandler for FileTransferHandler {
                     return Ok(());
                 }
 
-                info!(%peer_id, file = %safe_name, size, "receiving file from client");
+                info!(%peer_id, file = %safe_name, size, "receiving file from peer");
                 let mut buf = vec![0u8; FILE_CHUNK_SIZE];
                 let mut remaining = size;
                 let mut received = 0u64;
@@ -932,7 +958,7 @@ impl ProtocolHandler for FileTransferHandler {
                     }
                 };
 
-                info!(%peer_id, file = %safe_name, size, "sending file to client");
+                info!(%peer_id, file = %safe_name, size, "sending file to peer");
                 if write_frame(
                     &mut send,
                     &FileResponse::FileMeta {
@@ -1102,7 +1128,7 @@ impl ProtocolHandler for AudioHandler {
             }
         });
 
-        info!(%peer_id, sample_rate, "streaming live audio to client");
+        info!(%peer_id, sample_rate, "streaming live audio to peer");
         let mut seq = 1u64;
         loop {
             tokio::select! {
@@ -1135,154 +1161,4 @@ impl ProtocolHandler for AudioHandler {
         info!(%peer_id, "audio stream session ended");
         Ok(())
     }
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "drift_host=info,drift_transport=info,drift_media=info".into()),
-        )
-        .init();
-
-    let args = Args::parse();
-
-    if args.list_monitors {
-        let monitors = ScreenCapturer::list_monitors()?;
-        for m in monitors {
-            println!(
-                "[{}] {} ({}x{}){}",
-                m.index,
-                m.name,
-                m.width,
-                m.height,
-                if m.is_primary { " [PRIMARY]" } else { "" }
-            );
-        }
-        return Ok(());
-    }
-
-    let file_cfg = load_app_config(args.config.as_deref())?;
-    let hp = file_cfg.host;
-
-    let relay_url = match args.relay_url {
-        Some(url) => Some(url),
-        None => match hp.relay_url {
-            Some(raw) => Some(raw.parse()?),
-            None => None,
-        },
-    };
-    let key_path = args
-        .key_path
-        .or(hp.key_path)
-        .unwrap_or_else(|| PathBuf::from("host.key"));
-
-    let mut allow_peers = HashSet::new();
-    for raw in hp.allow_peers.iter().chain(args.allow_peers.iter()) {
-        allow_peers.insert(parse_endpoint_id(raw)?);
-    }
-
-    let access_token = args
-        .access_token
-        .or(hp.access_token)
-        .filter(|s| !s.is_empty())
-        .map(Arc::new);
-    let transfer_dir = Arc::new(
-        args.transfer_dir
-            .or(hp.transfer_dir)
-            .unwrap_or_else(|| PathBuf::from("drift-shared")),
-    );
-    let enable_file_transfer = !args.no_file_transfer && hp.file_transfer.unwrap_or(true);
-
-    let allow_input = !args.no_input && hp.allow_input.unwrap_or(true);
-    let enable_clipboard = !args.no_clipboard && hp.clipboard.unwrap_or(true);
-    let enable_audio = !args.no_audio && hp.audio.unwrap_or(true);
-    let default_monitor = args.monitor.or(hp.monitor).unwrap_or(0);
-    let default_bitrate_kbps = args.bitrate_kbps.or(hp.bitrate_kbps).unwrap_or(4000);
-
-    let cfg = TransportConfig {
-        key_path: Some(key_path),
-        relay_url: relay_url.clone(),
-        enable_n0_discovery: args.enable_n0_discovery,
-        alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()],
-    };
-
-    let endpoint = bind_endpoint(&cfg).await?;
-    endpoint.online().await;
-
-    let endpoint_id = endpoint.id();
-    let ticket = format_ticket(&endpoint);
-
-    println!("============================================================");
-    println!(
-        "drift-host ready ({}/{})",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    println!("Endpoint ID : {endpoint_id}");
-    if let Some(relay) = &relay_url {
-        println!("Custom Relay: {relay}");
-    } else {
-        println!("Relay Mode  : default (n0 public)");
-    }
-    if allow_peers.is_empty() {
-        println!("Allowlist   : open (use --allow-peer <ID> to restrict)");
-    } else {
-        println!("Allowlist   : {} peer(s)", allow_peers.len());
-    }
-    println!(
-        "Access Token: {}",
-        if access_token.is_some() {
-            "enabled"
-        } else {
-            "disabled (use --access-token to require passphrase)"
-        }
-    );
-    println!(
-        "File Share  : {} (dir: {})",
-        if enable_file_transfer {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        transfer_dir.display()
-    );
-    println!(
-        "Features    : input={} | clipboard={} | audio={} | monitor={} | max_bitrate={}kbps",
-        allow_input, enable_clipboard, enable_audio, default_monitor, default_bitrate_kbps
-    );
-    println!("Ticket      : {ticket}");
-    println!("============================================================");
-
-    let allow_peers = Arc::new(allow_peers);
-    let handler = SessionHandler {
-        allow_peers: Arc::clone(&allow_peers),
-        access_token: access_token.clone(),
-        allow_input,
-        enable_clipboard,
-        default_monitor,
-        default_bitrate_kbps,
-    };
-    let file_handler = FileTransferHandler {
-        allow_peers: Arc::clone(&allow_peers),
-        access_token: access_token.clone(),
-        transfer_dir,
-        enabled: enable_file_transfer,
-    };
-    let audio_handler = AudioHandler {
-        allow_peers,
-        access_token,
-        enabled: enable_audio,
-    };
-    let router = Router::builder(endpoint)
-        .accept(ALPN, handler)
-        .accept(ALPN_FILE, file_handler)
-        .accept(ALPN_AUDIO, audio_handler)
-        .spawn();
-
-    tokio::signal::ctrl_c().await?;
-    info!("shutting down drift-host...");
-    router.shutdown().await?;
-    Ok(())
 }
