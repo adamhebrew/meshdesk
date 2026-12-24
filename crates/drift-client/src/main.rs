@@ -10,13 +10,15 @@ use arboard::Clipboard;
 use bytes::Bytes;
 use clap::Parser;
 use drift_media::{
+    audio::{decode_ima_adpcm_mono, spawn_audio_playback_thread},
     clipboard::ClipboardState,
     codec::{DecodedDisplayFrame, H264Decoder},
     freshness::FreshnessSlot,
 };
 use drift_proto::{
-    ALPN, ALPN_FILE, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, InputEvent,
-    KeyCode, MouseButtonKind, VideoFrameHeader, read_frame, read_video_frame, write_frame,
+    ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioStartRequest, AudioStartResponse,
+    ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, InputEvent, KeyCode,
+    MouseButtonKind, VideoFrameHeader, read_audio_frame, read_frame, read_video_frame, write_frame,
 };
 use drift_transport::{
     TransportConfig, bind_endpoint,
@@ -107,6 +109,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_clipboard: bool,
 
+    /// 禁用远控实时音频播放（运行中可按 右Ctrl+M 实时静音/取消静音）
+    #[arg(long, default_value_t = false)]
+    no_audio: bool,
+
     /// 禁用断线自动重连
     #[arg(long, default_value_t = false)]
     no_reconnect: bool,
@@ -147,6 +153,7 @@ struct ResolvedClientArgs {
     monitor: usize,
     view_only: bool,
     enable_clipboard: bool,
+    enable_audio: bool,
     auto_reconnect: bool,
     ping_only: bool,
     count: u64,
@@ -229,6 +236,7 @@ fn resolve_args(args: Args) -> Result<ResolvedClientArgs> {
         monitor: args.monitor.or(cp.monitor).unwrap_or(0),
         view_only: args.view_only || cp.view_only.unwrap_or(false),
         enable_clipboard: !args.no_clipboard && cp.clipboard.unwrap_or(true),
+        enable_audio: !args.no_audio && cp.audio.unwrap_or(true),
         auto_reconnect: !args.no_reconnect && cp.auto_reconnect.unwrap_or(true),
         ping_only: args.ping_only,
         count: args.count,
@@ -353,10 +361,24 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
     let display_slot = FreshnessSlot::<DecodedDisplayFrame>::shared();
     let encoded_slot = FreshnessSlot::<RawEncodedVideo>::shared();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let muted_flag = Arc::new(AtomicBool::new(false));
     let status_text = Arc::new(Mutex::new("Connecting...".to_string()));
     let live_fps = Arc::new(AtomicU32::new(0));
     let clipboard_state = ClipboardState::shared();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
+
+    // 0) 独立音频播放线程（若无声卡或 --no-audio 则静默跳过，不影响画面远控）
+    let audio_ring = if cfg.enable_audio {
+        match spawn_audio_playback_thread(Arc::clone(&stop_flag), Arc::clone(&muted_flag)) {
+            Ok(ring) => Some(ring),
+            Err(err) => {
+                warn!(%err, "client audio playback unavailable; continuing without audio");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // 1) 独立解码线程
     let dec_stop = Arc::clone(&stop_flag);
@@ -424,6 +446,7 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
     let net_status = Arc::clone(&status_text);
     let net_fps = Arc::clone(&live_fps);
     let net_clip = Arc::clone(&clipboard_state);
+    let net_audio_ring = audio_ring.clone();
     let net_cfg = cfg.clone();
 
     std::thread::Builder::new()
@@ -615,6 +638,71 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                         rx_ended.store(true, Ordering::Relaxed);
                     });
 
+                    // 独立实时音频流接收任务（ALPN_AUDIO，与视频/控制流隔离）
+                    let audio_rx_task = net_audio_ring.as_ref().map(|ring| {
+                        let a_ep = endpoint.clone();
+                        let a_target = target.clone();
+                        let a_token = net_cfg.access_token.clone();
+                        let a_ring = Arc::clone(ring);
+                        let a_stop = Arc::clone(&net_stop);
+                        let a_ended = Arc::clone(&session_ended);
+                        tokio::spawn(async move {
+                            let Ok(audio_conn) = a_ep.connect(a_target, ALPN_AUDIO).await else {
+                                debug!("failed to open audio connection");
+                                return;
+                            };
+                            let Ok((mut a_send, mut a_recv)) = audio_conn.open_bi().await else {
+                                return;
+                            };
+                            if write_frame(
+                                &mut a_send,
+                                &AudioStartRequest {
+                                    access_token: a_token,
+                                },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                return;
+                            }
+                            let _ = a_send.finish();
+
+                            match read_frame::<_, AudioStartResponse>(&mut a_recv).await {
+                                Ok(Some(AudioStartResponse::Ready {
+                                    sample_rate,
+                                    channels,
+                                    codec,
+                                })) => {
+                                    info!(sample_rate, channels, codec, "remote audio channel active");
+                                }
+                                Ok(Some(AudioStartResponse::Error { message })) => {
+                                    warn!(%message, "remote audio disabled or unavailable");
+                                    return;
+                                }
+                                _ => return,
+                            }
+
+                            let latest_seq = Arc::new(AtomicU64::new(0));
+                            while !a_stop.load(Ordering::Relaxed) && !a_ended.load(Ordering::Relaxed) {
+                                let Ok(mut uni) = audio_conn.accept_uni().await else {
+                                    break;
+                                };
+                                let ring_ref = Arc::clone(&a_ring);
+                                let seq_ref = Arc::clone(&latest_seq);
+                                tokio::spawn(async move {
+                                    if let Ok((hdr, payload)) = read_audio_frame(&mut uni).await {
+                                        let prev = seq_ref.fetch_max(hdr.seq, Ordering::Relaxed);
+                                        if hdr.seq > prev && hdr.codec == AUDIO_CODEC_ADPCM_IMA {
+                                            let pcm = decode_ima_adpcm_mono(&payload);
+                                            ring_ref.push_mono(&pcm, hdr.sample_rate);
+                                        }
+                                    }
+                                });
+                            }
+                            audio_conn.close(0u32.into(), b"audio ended");
+                        })
+                    });
+
                     // 控制发送 + 每秒 ABR 反馈循环
                     let mut last_kind = initial_path.kind;
                     let mut feedback_tick = tokio::time::interval(Duration::from_secs(1));
@@ -672,6 +760,12 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                     conn.close(0u32.into(), b"session ended");
                     ctrl_recv_task.abort();
                     video_rx_task.abort();
+                    if let Some(task) = audio_rx_task {
+                        task.abort();
+                    }
+                    if let Some(ring) = &net_audio_ring {
+                        ring.clear();
+                    }
 
                     if auth_failed.load(Ordering::Relaxed) {
                         eprintln!("Authentication failed: check --access-token / drift.toml");
@@ -770,6 +864,20 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                         }
                     }
                     last_hotkey_time = Instant::now();
+                } else if window.is_key_down(Key::M) {
+                    let now_muted = !muted_flag.load(Ordering::Relaxed);
+                    muted_flag.store(now_muted, Ordering::Relaxed);
+                    if now_muted {
+                        if let Some(ring) = &audio_ring {
+                            ring.clear();
+                        }
+                    }
+                    info!(muted = now_muted, "toggled remote audio mute");
+                    flash_notice = Some((
+                        if now_muted { "MUTED" } else { "AUDIO ON" }.to_string(),
+                        Instant::now(),
+                    ));
+                    last_hotkey_time = Instant::now();
                 }
             }
         }
@@ -792,7 +900,13 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                 .map(|s| s.clone())
                 .unwrap_or_default();
             let dropped = encoded_slot.dropped_count() + display_slot.dropped_count();
-            let mode_badge = if view_only { " [VIEW]" } else { "" };
+            let mut badges = String::new();
+            if view_only {
+                badges.push_str(" [VIEW]");
+            }
+            if muted_flag.load(Ordering::Relaxed) || !cfg.enable_audio {
+                badges.push_str(" [MUTE]");
+            }
             let notice = match &flash_notice {
                 Some((msg, at)) if at.elapsed() < Duration::from_secs(3) => format!(" | {msg}"),
                 _ => {
@@ -801,7 +915,7 @@ fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
                 }
             };
             window.set_title(&format!(
-                "drift ({}x{}){mode_badge} | {net_info} | fps={current_fps} | drop={dropped}{notice} | RCtrl+1..4/S/V/Esc",
+                "drift ({}x{}){badges} | {net_info} | fps={current_fps} | drop={dropped}{notice} | RCtrl+1..4/S/V/M/Esc",
                 width, height
             ));
         }

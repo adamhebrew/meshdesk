@@ -18,6 +18,7 @@ monitor = 0
 bitrate_kbps = 4000
 allow_input = true
 clipboard = true
+audio = true
 
 [client]
 # 自建 Linux iroh-relay 地址（与被控端保持一致）
@@ -33,4 +34,5 @@ bitrate_kbps = 4000
 monitor = 0
 view_only = false
 clipboard = true
+audio = true
 auto_reconnect = true

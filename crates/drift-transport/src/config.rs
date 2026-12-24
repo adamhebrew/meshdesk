@@ -25,6 +25,7 @@ pub struct HostProfile {
     pub bitrate_kbps: Option<u32>,
     pub allow_input: Option<bool>,
     pub clipboard: Option<bool>,
+    pub audio: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -39,6 +40,7 @@ pub struct ClientProfile {
     pub monitor: Option<usize>,
     pub view_only: Option<bool>,
     pub clipboard: Option<bool>,
+    pub audio: Option<bool>,
     pub auto_reconnect: Option<bool>,
 }
 

@@ -1,0 +1,554 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use bytes::Bytes;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, StreamConfig};
+use drift_proto::AUDIO_CODEC_ADPCM_IMA;
+use tracing::{debug, info, warn};
+
+/// 标准 IMA ADPCM 步长表（89 项）。
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408,
+    449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+    2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630,
+    9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767,
+];
+
+/// 标准 IMA ADPCM 索引增量表。
+const IMA_INDEX_TABLE: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+/// 独立自包含单声道 IMA ADPCM 编码（4:1 压缩，每包自带 4 字节预测器头，抗丢包零累积漂移）。
+/// 格式：`predictor(i16 LE, 2B) | step_index(u8, 1B) | sample_count_parity(u8, 1B) | packed 4-bit nibbles`
+pub fn encode_ima_adpcm_mono(samples: &[i16]) -> Vec<u8> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mut predictor = samples[0] as i32;
+    let mut step_index: i32 = 0;
+
+    let rem = samples.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(4 + rem.div_ceil(2));
+    out.extend_from_slice(&(predictor as i16).to_le_bytes());
+    out.push(step_index as u8);
+    // 标记剩余样本数是否为奇数，解码端可精确还原样本数量
+    out.push((rem & 1) as u8);
+
+    let mut pending_nibble: Option<u8> = None;
+
+    for &sample in &samples[1..] {
+        let step = IMA_STEP_TABLE[step_index as usize];
+        let mut diff = (sample as i32) - predictor;
+        let mut code = 0u8;
+        if diff < 0 {
+            code = 8;
+            diff = -diff;
+        }
+        let mut vpdiff = step >> 3;
+        if diff >= step {
+            code |= 4;
+            diff -= step;
+            vpdiff += step;
+        }
+        if diff >= (step >> 1) {
+            code |= 2;
+            diff -= step >> 1;
+            vpdiff += step >> 1;
+        }
+        if diff >= (step >> 2) {
+            code |= 1;
+            vpdiff += step >> 2;
+        }
+        if (code & 8) != 0 {
+            predictor -= vpdiff;
+        } else {
+            predictor += vpdiff;
+        }
+        predictor = predictor.clamp(-32768, 32767);
+        step_index = (step_index + IMA_INDEX_TABLE[code as usize]).clamp(0, 88);
+
+        if let Some(lo) = pending_nibble.take() {
+            out.push((lo & 0x0F) | ((code & 0x0F) << 4));
+        } else {
+            pending_nibble = Some(code & 0x0F);
+        }
+    }
+
+    if let Some(lo) = pending_nibble {
+        out.push(lo & 0x0F);
+    }
+    out
+}
+
+/// 解码由 `encode_ima_adpcm_mono` 生成的自包含单声道 IMA ADPCM 数据包。
+pub fn decode_ima_adpcm_mono(data: &[u8]) -> Vec<i16> {
+    if data.len() < 4 {
+        return Vec::new();
+    }
+    let mut predictor = i16::from_le_bytes([data[0], data[1]]) as i32;
+    let mut step_index = (data[2] as i32).clamp(0, 88);
+    let odd_tail = (data[3] & 1) != 0;
+    let payload = &data[4..];
+
+    let total_nibbles = if payload.is_empty() {
+        0
+    } else if odd_tail {
+        payload.len() * 2 - 1
+    } else {
+        payload.len() * 2
+    };
+
+    let mut out = Vec::with_capacity(1 + total_nibbles);
+    out.push(predictor as i16);
+
+    let mut decoded = 0usize;
+    for &byte in payload {
+        for shift in [0u8, 4u8] {
+            if decoded >= total_nibbles {
+                break;
+            }
+            let code = (byte >> shift) & 0x0F;
+            let step = IMA_STEP_TABLE[step_index as usize];
+            let mut vpdiff = step >> 3;
+            if (code & 4) != 0 {
+                vpdiff += step;
+            }
+            if (code & 2) != 0 {
+                vpdiff += step >> 1;
+            }
+            if (code & 1) != 0 {
+                vpdiff += step >> 2;
+            }
+            if (code & 8) != 0 {
+                predictor -= vpdiff;
+            } else {
+                predictor += vpdiff;
+            }
+            predictor = predictor.clamp(-32768, 32767);
+            step_index = (step_index + IMA_INDEX_TABLE[code as usize]).clamp(0, 88);
+            out.push(predictor as i16);
+            decoded += 1;
+        }
+    }
+    out
+}
+
+/// 轻量线性重采样（用于适配被控端与主控端音频设备采样率不一致的场景，如 48kHz <-> 44.1kHz）。
+pub fn resample_mono_i16(input: &[i16], in_rate: u32, out_rate: u32) -> Vec<i16> {
+    if input.is_empty() || in_rate == 0 || out_rate == 0 || in_rate == out_rate {
+        return input.to_vec();
+    }
+    let out_len = ((input.len() as u64) * (out_rate as u64) / (in_rate as u64)).max(1) as usize;
+    let ratio = (in_rate as f64) / (out_rate as f64);
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = (i as f64) * ratio;
+        let idx = (src_pos as usize).min(input.len() - 1);
+        let next = (idx + 1).min(input.len() - 1);
+        let frac = src_pos - (idx as f64);
+        let s = (input[idx] as f64) * (1.0 - frac) + (input[next] as f64) * frac;
+        out.push(s.round().clamp(-32768.0, 32767.0) as i16);
+    }
+    out
+}
+
+/// 采集编码后的一包音频数据（约 20ms）。
+#[derive(Debug, Clone)]
+pub struct EncodedAudioPacket {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub codec: u8,
+    pub payload: Bytes,
+}
+
+/// 有界低延迟音频播放环形缓冲（容量上限约 150ms，超限时丢弃最旧样本，杜绝延迟累积）。
+pub struct AudioRingBuffer {
+    buf: Mutex<VecDeque<i16>>,
+    max_samples: usize,
+    out_sample_rate: u32,
+}
+
+impl AudioRingBuffer {
+    pub fn shared(out_sample_rate: u32) -> Arc<Self> {
+        let max_samples = ((out_sample_rate as usize) * 150 / 1000).max(2048);
+        Arc::new(Self {
+            buf: Mutex::new(VecDeque::with_capacity(max_samples)),
+            max_samples,
+            out_sample_rate,
+        })
+    }
+
+    pub fn out_sample_rate(&self) -> u32 {
+        self.out_sample_rate
+    }
+
+    pub fn push_mono(&self, samples: &[i16], in_sample_rate: u32) {
+        let resampled = resample_mono_i16(samples, in_sample_rate, self.out_sample_rate);
+        let mut guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        for s in resampled {
+            if guard.len() >= self.max_samples {
+                guard.pop_front();
+            }
+            guard.push_back(s);
+        }
+    }
+
+    pub fn pop_sample(&self) -> i16 {
+        let mut guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop_front().unwrap_or(0)
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
+/// 选择被控端采集设备：
+/// - Windows 优先打开默认输出设备的 WASAPI Loopback（零配置直接采集系统桌面声音），失败时回退默认输入设备；
+/// - macOS 使用默认输入设备（若将 BlackHole 等虚拟音频设备设为默认输入，即可直接采集系统声音）。
+fn select_capture_device_and_config() -> Result<(cpal::Device, SampleFormat, StreamConfig, &'static str)> {
+    let host = cpal::default_host();
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dev) = host.default_output_device() {
+            if let Ok(supported) = dev.default_output_config() {
+                let fmt = supported.sample_format();
+                let cfg: StreamConfig = supported.into();
+                return Ok((dev, fmt, cfg, "WASAPI loopback"));
+            }
+        }
+    }
+
+    let dev = host
+        .default_input_device()
+        .ok_or_else(|| anyhow!("no audio capture device available"))?;
+    let supported = dev
+        .default_input_config()
+        .context("failed to query default input audio config")?;
+    let fmt = supported.sample_format();
+    let cfg: StreamConfig = supported.into();
+    Ok((dev, fmt, cfg, "default input"))
+}
+
+struct MonoChunker {
+    channels: usize,
+    sample_rate: u32,
+    frame_samples: usize,
+    accum: Vec<i16>,
+    tx: mpsc::SyncSender<EncodedAudioPacket>,
+}
+
+impl MonoChunker {
+    fn new(channels: u16, sample_rate: u32, tx: mpsc::SyncSender<EncodedAudioPacket>) -> Self {
+        let frame_samples = ((sample_rate as usize) / 50).max(160); // 20ms 一包
+        Self {
+            channels: (channels as usize).max(1),
+            sample_rate,
+            frame_samples,
+            accum: Vec::with_capacity(frame_samples * 2),
+            tx,
+        }
+    }
+
+    fn push_interleaved_i16(&mut self, interleaved: &[i16]) {
+        if self.channels == 1 {
+            self.accum.extend_from_slice(interleaved);
+        } else {
+            for frame in interleaved.chunks(self.channels) {
+                let sum: i32 = frame.iter().map(|&s| s as i32).sum();
+                self.accum.push((sum / (frame.len() as i32)) as i16);
+            }
+        }
+
+        while self.accum.len() >= self.frame_samples {
+            let chunk: Vec<i16> = self.accum.drain(..self.frame_samples).collect();
+            let encoded = encode_ima_adpcm_mono(&chunk);
+            let _ = self.tx.try_send(EncodedAudioPacket {
+                sample_rate: self.sample_rate,
+                channels: 1,
+                codec: AUDIO_CODEC_ADPCM_IMA,
+                payload: Bytes::from(encoded),
+            });
+        }
+    }
+}
+
+/// 在独立 OS 线程中启动音频采集（确保 `!Send` 的 `cpal::Stream` 永不跨线程），
+/// 返回 `(采样率, 同步接收端)`。
+pub fn spawn_audio_capture_thread(
+    stop_flag: Arc<AtomicBool>,
+) -> Result<(u32, mpsc::Receiver<EncodedAudioPacket>)> {
+    let (init_tx, init_rx) = mpsc::channel::<Result<u32>>();
+    let (pkt_tx, pkt_rx) = mpsc::sync_channel::<EncodedAudioPacket>(32);
+
+    std::thread::Builder::new()
+        .name("drift-audio-capture".to_string())
+        .spawn(move || {
+            let (device, sample_format, config, source_kind) =
+                match select_capture_device_and_config() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+            let sample_rate = config.sample_rate.0;
+            let channels = config.channels;
+            let chunker = Arc::new(Mutex::new(MonoChunker::new(channels, sample_rate, pkt_tx)));
+            let err_fn = |err| debug!(%err, "audio capture stream error");
+
+            let stream_res = match sample_format {
+                SampleFormat::F32 => {
+                    let ch = Arc::clone(&chunker);
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                            let pcm: Vec<i16> = data
+                                .iter()
+                                .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
+                                .collect();
+                            if let Ok(mut guard) = ch.lock() {
+                                guard.push_interleaved_i16(&pcm);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                SampleFormat::I16 => {
+                    let ch = Arc::clone(&chunker);
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                            if let Ok(mut guard) = ch.lock() {
+                                guard.push_interleaved_i16(data);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                SampleFormat::U16 => {
+                    let ch = Arc::clone(&chunker);
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                            let pcm: Vec<i16> =
+                                data.iter().map(|&s| (s as i32 - 32768) as i16).collect();
+                            if let Ok(mut guard) = ch.lock() {
+                                guard.push_interleaved_i16(&pcm);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                SampleFormat::I32 => {
+                    let ch = Arc::clone(&chunker);
+                    device.build_input_stream(
+                        &config,
+                        move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                            let pcm: Vec<i16> = data.iter().map(|&s| (s >> 16) as i16).collect();
+                            if let Ok(mut guard) = ch.lock() {
+                                guard.push_interleaved_i16(&pcm);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                other => {
+                    let _ = init_tx.send(Err(anyhow!("unsupported capture format: {other:?}")));
+                    return;
+                }
+            };
+
+            let stream = match stream_res {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = init_tx.send(Err(anyhow!("failed to build capture stream: {err}")));
+                    return;
+                }
+            };
+
+            if let Err(err) = stream.play() {
+                let _ = init_tx.send(Err(anyhow!("failed to start capture stream: {err}")));
+                return;
+            }
+
+            info!(
+                source = source_kind,
+                sample_rate,
+                channels,
+                "audio capture started"
+            );
+            let _ = init_tx.send(Ok(sample_rate));
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            drop(stream);
+            info!("audio capture stopped");
+        })
+        .context("failed to spawn audio capture thread")?;
+
+    let sample_rate = init_rx
+        .recv()
+        .context("audio capture thread exited unexpectedly")??;
+    Ok((sample_rate, pkt_rx))
+}
+
+/// 在独立 OS 线程中启动本地音频播放（确保 `!Send` 的 `cpal::Stream` 永不跨线程），
+/// 返回可用于写入远端音频样本的 `AudioRingBuffer`。
+pub fn spawn_audio_playback_thread(
+    stop_flag: Arc<AtomicBool>,
+    muted_flag: Arc<AtomicBool>,
+) -> Result<Arc<AudioRingBuffer>> {
+    let (init_tx, init_rx) = mpsc::channel::<Result<Arc<AudioRingBuffer>>>();
+
+    std::thread::Builder::new()
+        .name("drift-audio-playback".to_string())
+        .spawn(move || {
+            let host = cpal::default_host();
+            let Some(device) = host.default_output_device() else {
+                let _ = init_tx.send(Err(anyhow!("no audio output device available")));
+                return;
+            };
+            let supported = match device.default_output_config() {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = init_tx.send(Err(anyhow!("failed to query output audio config: {err}")));
+                    return;
+                }
+            };
+
+            let sample_format = supported.sample_format();
+            let config: StreamConfig = supported.into();
+            let out_rate = config.sample_rate.0;
+            let channels = (config.channels as usize).max(1);
+            let ring = AudioRingBuffer::shared(out_rate);
+            let err_fn = |err| warn!(%err, "audio playback stream error");
+
+            let stream_res = match sample_format {
+                SampleFormat::F32 => {
+                    let rb = Arc::clone(&ring);
+                    let muted = Arc::clone(&muted_flag);
+                    device.build_output_stream(
+                        &config,
+                        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                            let is_muted = muted.load(Ordering::Relaxed);
+                            for frame in data.chunks_mut(channels) {
+                                let s = rb.pop_sample();
+                                let v = if is_muted { 0.0 } else { (s as f32) / 32768.0 };
+                                for ch in frame.iter_mut() {
+                                    *ch = v;
+                                }
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                SampleFormat::I16 => {
+                    let rb = Arc::clone(&ring);
+                    let muted = Arc::clone(&muted_flag);
+                    device.build_output_stream(
+                        &config,
+                        move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                            let is_muted = muted.load(Ordering::Relaxed);
+                            for frame in data.chunks_mut(channels) {
+                                let s = rb.pop_sample();
+                                let v = if is_muted { 0 } else { s };
+                                for ch in frame.iter_mut() {
+                                    *ch = v;
+                                }
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                SampleFormat::U16 => {
+                    let rb = Arc::clone(&ring);
+                    let muted = Arc::clone(&muted_flag);
+                    device.build_output_stream(
+                        &config,
+                        move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                            let is_muted = muted.load(Ordering::Relaxed);
+                            for frame in data.chunks_mut(channels) {
+                                let s = rb.pop_sample();
+                                let v = if is_muted {
+                                    32768u16
+                                } else {
+                                    (s as i32 + 32768) as u16
+                                };
+                                for ch in frame.iter_mut() {
+                                    *ch = v;
+                                }
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                SampleFormat::I32 => {
+                    let rb = Arc::clone(&ring);
+                    let muted = Arc::clone(&muted_flag);
+                    device.build_output_stream(
+                        &config,
+                        move |data: &mut [i32], _: &cpal::OutputCallbackInfo| {
+                            let is_muted = muted.load(Ordering::Relaxed);
+                            for frame in data.chunks_mut(channels) {
+                                let s = rb.pop_sample();
+                                let v = if is_muted { 0 } else { (s as i32) << 16 };
+                                for ch in frame.iter_mut() {
+                                    *ch = v;
+                                }
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                }
+                other => {
+                    let _ = init_tx.send(Err(anyhow!("unsupported playback format: {other:?}")));
+                    return;
+                }
+            };
+
+            let stream = match stream_res {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = init_tx.send(Err(anyhow!("failed to build playback stream: {err}")));
+                    return;
+                }
+            };
+
+            if let Err(err) = stream.play() {
+                let _ = init_tx.send(Err(anyhow!("failed to start playback stream: {err}")));
+                return;
+            }
+
+            info!(sample_rate = out_rate, channels, "audio playback started");
+            let _ = init_tx.send(Ok(ring));
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            drop(stream);
+            info!("audio playback stopped");
+        })
+        .context("failed to spawn audio playback thread")?;
+
+    init_rx
+        .recv()
+        .context("audio playback thread exited unexpectedly")?
+}

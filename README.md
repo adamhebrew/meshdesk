@@ -3,7 +3,7 @@
 `drift` 是基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的自研低延迟远程桌面工具。
 
 - **流量路径**：打洞成功后视频流与键鼠控制直接走点对点 QUIC（`DIRECT`），**不消耗中继 VPS 带宽**；仅在公司防火墙封禁 UDP 或双对称 NAT 下自动回退至自建 443 TLS 中继（`RELAY`）。
-- **核心特性**：每帧独立 QUIC 单向流（无队头阻塞）、有界新鲜度帧队列（丢弃过期帧不堆积延迟）、桌面锐度优化 H.264、ABR 自适应码率/帧率、多显示器热键切换、双向剪贴板同步、独立 QUIC 通道高速文件传输（CRC32 校验）、会话访问口令认证、本地一键截图与实时观控切换、`drift.toml` 免参数配置与断线自动重连。
+- **核心特性**：每帧独立 QUIC 单向流（无队头阻塞）、有界新鲜度帧队列（丢弃过期帧不堆积延迟）、桌面锐度优化 H.264、ABR 自适应码率/帧率、独立 QUIC 通道实时音频采集与回传（IMA ADPCM + 静音热键）、多显示器热键切换、双向剪贴板同步、独立 QUIC 通道高速文件传输（CRC32 校验）、会话访问口令认证、本地一键截图与实时观控切换、`drift.toml` 免参数配置、断线自动重连，以及 Windows/macOS 后台自启脚本。
 
 ---
 
@@ -18,6 +18,7 @@ GitHub Releases 中提供以下独立下载项（均无需本地编译）：
 | **被控端（Host）** | macOS Apple Silicon（M 系列） | `drift-host-macos-arm64` |
 | **主控端（Client）** | Windows（`x86_64`） | `drift-client-windows-x86_64.exe` |
 | **主控端（Client）** | macOS Apple Silicon（M 系列） | `drift-client-macos-arm64` |
+| **后台自启脚本包** | Windows & macOS Apple Silicon | `drift-service-scripts.tar.gz`（含计划任务脚本、`LaunchAgent` 脚本与 `drift.toml.example`） |
 
 ---
 
@@ -88,6 +89,7 @@ docker compose logs drift-relay
 - `--no-file-transfer`：禁用独立文件传输服务；
 - `--no-input`：只读观看模式，禁止远端控制键鼠；
 - `--no-clipboard`：关闭双向剪贴板同步；
+- `--no-audio`：关闭实时音频采集与回传（Windows 默认通过 WASAPI Loopback 零配置采集系统声音；macOS 采集默认输入设备，如需采集系统声音可将 BlackHole 等虚拟音频设备设为默认输入）；
 - `--config <路径>`：指定配置文件（不传时自动加载同目录 `drift.toml`）。
 
 ### 3. 使用 `drift.toml` 免参数启动（推荐）
@@ -128,17 +130,19 @@ xattr -d com.apple.quarantine ./drift-client-macos-arm64
 - `--monitor <编号>`：初始连接的被控端显示器编号（默认 `0`）；
 - `--view-only`：仅观看，不发送键鼠事件（运行中可按 `右 Ctrl + V` 随时切换）；
 - `--no-clipboard`：关闭双向剪贴板同步；
+- `--no-audio`：关闭远控实时音频播放（运行中可按 `右 Ctrl + M` 随时静音/取消静音）；
 - `--no-reconnect`：关闭断线自动重连（默认开启，Wi-Fi 波动或休眠唤醒会自动重连）。
 
 ### 4. 窗口标题栏与快捷键
 窗口标题栏每秒刷新实时状态：
 `drift (1280x720) | DIRECT | mon#0/2 | rtt=8.4ms | fps=30 | drop=0`
-- `DIRECT`：已打洞直连，流量不经 VPS；`RELAY`：当前走自建中继兜底；`[VIEW]`：当前处于仅观看模式。
+- `DIRECT`：已打洞直连，流量不经 VPS；`RELAY`：当前走自建中继兜底；`[VIEW]`：当前处于仅观看模式；`[MUTE]`：远控音频已静音。
 
 内置快捷键（均以**右 Ctrl** 为前缀，避免与远端系统快捷键冲突）：
 - **`右 Ctrl + 1 / 2 / 3 / 4`**：实时切换被控端第 1–4 块显示器；
 - **`右 Ctrl + S`**：将当前远控画面无损截图保存至本地（`drift-shot-<时间戳>.bmp`）；
 - **`右 Ctrl + V`**：实时切换“操控模式 / 仅观看模式（VIEW-ONLY）”，切入仅观看时自动释放已按下的键鼠防止卡键；
+- **`右 Ctrl + M`**：实时切换远控音频“静音 / 恢复播放”；
 - **`右 Ctrl + R`**：立即向被控端请求一个关键帧（IDR）刷新画面；
 - **`右 Ctrl + Esc`**：关闭主控端窗口并退出。
 
@@ -170,7 +174,44 @@ xattr -d com.apple.quarantine ./drift-client-macos-arm64
 
 ---
 
-## 四、上线安全加固（强烈建议）
+## 四、Windows / macOS 被控端后台开机自启
+
+> 远程桌面采图与键鼠注入必须运行在交互式图形桌面会话中（Windows Session 0 服务与 macOS root Daemon 均会被系统隔离），因此使用下方提供的会话级后台自启脚本（位于仓库 `deploy/service/` 或 Release 中的 `drift-service-scripts.tar.gz`）。
+
+### 1. Windows 被控端（任务计划程序高权限静默自启）
+先在可执行文件同目录准备好 `drift.toml`，然后以**管理员身份**打开 PowerShell 运行：
+
+```powershell
+# 安装并立即后台启动（无黑框窗口，崩溃自动拉起，支持点击 UAC 窗口）
+Set-ExecutionPolicy -Scope Process Bypass
+.\deploy\service\windows\install-host-service.ps1 `
+  -ExePath "C:\drift\drift-host-windows-x86_64.exe" `
+  -WorkDir "C:\drift"
+
+# 卸载后台自启任务
+.\deploy\service\windows\uninstall-host-service.ps1
+```
+
+日志自动写入 `<WorkDir>\logs\drift-host.log`。
+
+### 2. macOS Apple Silicon 被控端（用户级 LaunchAgent）
+先在可执行文件同目录准备好 `drift.toml`，在终端运行：
+
+```bash
+chmod +x ./deploy/service/macos/*.sh
+
+# 安装并立即启动（登录后自动拉起，异常退出自动重启）
+./deploy/service/macos/install-host-launchagent.sh /path/to/drift-host-macos-arm64
+
+# 卸载后台自启
+./deploy/service/macos/uninstall-host-launchagent.sh
+```
+
+日志位于 `~/Library/Logs/drift/drift-host.out.log` 与 `drift-host.err.log`。
+
+---
+
+## 五、上线安全加固（强烈建议）
 
 首次在两端各运行一次并拿到固定 `Endpoint ID` 后，建议执行三层安全锁定：
 1. **锁定 Linux 中继白名单**：在 VPS 的 `.env` 里设置 `RELAY_ALLOWLIST=<HOST_ID>,<CLIENT1_ID>,<CLIENT2_ID>`，然后执行 `docker compose up -d --force-recreate`，防止第三方蹭用你的 VPS 中继带宽。
@@ -179,7 +220,7 @@ xattr -d com.apple.quarantine ./drift-client-macos-arm64
 
 ---
 
-## 五、常见问题排查
+## 六、常见问题排查
 
 - **窗口标题一直显示 `RELAY` 未升级 `DIRECT`**：说明至少一端处于严格对称 NAT 或公司防火墙完全屏蔽了出站 UDP；此时会自动走 443 TLS 中继保底，ABR 会自动控制码率以维持低延迟。
 - **macOS 作为被控端时无法采集画面或注入键鼠**：需在 **系统设置 → 隐私与安全性** 中为终端/可执行文件开启 **屏幕录制** 与 **辅助功能** 权限。

@@ -9,8 +9,21 @@ pub const ALPN: &[u8] = b"/drift/v1";
 /// 独立文件传输协议 ALPN（与画面/输入彻底隔离，避免大文件阻塞桌面帧）。
 pub const ALPN_FILE: &[u8] = b"/drift/file/v1";
 
+/// 独立实时音频流协议 ALPN（与视频/文件彻底隔离，避免关键帧或大文件引起音频卡顿）。
+pub const ALPN_AUDIO: &[u8] = b"/drift/audio/v1";
+
 /// 文件传输流分块大小（64 KiB）。
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
+
+/// 单包音频数据最大长度（64 KiB）。
+const MAX_AUDIO_FRAME_LEN: usize = 64 * 1024;
+
+/// 音频帧头固定字节长度：
+/// seq(8) + pts_us(8) + sample_rate(4) + channels(1) + codec(1) + payload_len(2) = 24 bytes
+pub const AUDIO_HEADER_LEN: usize = 24;
+
+pub const AUDIO_CODEC_PCM_I16: u8 = 1;
+pub const AUDIO_CODEC_ADPCM_IMA: u8 = 2;
 
 /// 单条控制消息最大长度（1 MiB）。
 const MAX_CONTROL_FRAME_LEN: usize = 1024 * 1024;
@@ -242,6 +255,110 @@ pub enum FileResponse {
     },
     /// 权限拒绝或 I/O 错误
     Error { message: String },
+}
+
+/// 独立音频协议（`ALPN_AUDIO`）握手请求。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioStartRequest {
+    #[serde(default)]
+    pub access_token: Option<String>,
+}
+
+/// 独立音频协议（`ALPN_AUDIO`）握手响应。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AudioStartResponse {
+    Ready {
+        sample_rate: u32,
+        channels: u8,
+        codec: u8,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// QUIC 单向音频流上每包（20ms）的前置二进制帧头。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFrameHeader {
+    pub seq: u64,
+    pub pts_us: u64,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub codec: u8,
+    pub payload_len: u16,
+}
+
+impl AudioFrameHeader {
+    pub fn encode(&self) -> [u8; AUDIO_HEADER_LEN] {
+        let mut buf = [0u8; AUDIO_HEADER_LEN];
+        buf[0..8].copy_from_slice(&self.seq.to_be_bytes());
+        buf[8..16].copy_from_slice(&self.pts_us.to_be_bytes());
+        buf[16..20].copy_from_slice(&self.sample_rate.to_be_bytes());
+        buf[20] = self.channels;
+        buf[21] = self.codec;
+        buf[22..24].copy_from_slice(&self.payload_len.to_be_bytes());
+        buf
+    }
+
+    pub fn decode(buf: &[u8; AUDIO_HEADER_LEN]) -> Self {
+        Self {
+            seq: u64::from_be_bytes(buf[0..8].try_into().unwrap()),
+            pts_us: u64::from_be_bytes(buf[8..16].try_into().unwrap()),
+            sample_rate: u32::from_be_bytes(buf[16..20].try_into().unwrap()),
+            channels: buf[20],
+            codec: buf[21],
+            payload_len: u16::from_be_bytes(buf[22..24].try_into().unwrap()),
+        }
+    }
+}
+
+/// 写入一包完整的二进制音频数据（帧头 + 编码音频负载）。
+pub async fn write_audio_frame<W>(
+    writer: &mut W,
+    header: &AudioFrameHeader,
+    payload: &[u8],
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    if payload.len() > MAX_AUDIO_FRAME_LEN || payload.len() > u16::MAX as usize {
+        bail!("audio frame too large: {} bytes", payload.len());
+    }
+    let mut hdr = *header;
+    hdr.payload_len = payload.len() as u16;
+    writer
+        .write_all(&hdr.encode())
+        .await
+        .context("write audio header")?;
+    writer
+        .write_all(payload)
+        .await
+        .context("write audio payload")?;
+    Ok(())
+}
+
+/// 从 QUIC 单向流读取一包完整的二进制音频数据。
+pub async fn read_audio_frame<R>(reader: &mut R) -> Result<(AudioFrameHeader, Bytes)>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut hdr_buf = [0u8; AUDIO_HEADER_LEN];
+    reader
+        .read_exact(&mut hdr_buf)
+        .await
+        .context("read audio header")?;
+    let header = AudioFrameHeader::decode(&hdr_buf);
+    let len = header.payload_len as usize;
+    if len > MAX_AUDIO_FRAME_LEN {
+        bail!("incoming audio frame exceeds limit: {len} bytes");
+    }
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .context("read audio payload")?;
+    Ok((header, Bytes::from(payload)))
 }
 
 /// QUIC 单向视频流上每帧的前置二进制帧头。

@@ -10,6 +10,7 @@ use bytes::Bytes;
 use clap::Parser;
 use drift_media::{
     abr::AdaptiveController,
+    audio::{EncodedAudioPacket, spawn_audio_capture_thread},
     capture::ScreenCapturer,
     clipboard::ClipboardState,
     codec::H264Encoder,
@@ -18,9 +19,10 @@ use drift_media::{
     input::InputInjector,
 };
 use drift_proto::{
-    ALPN, ALPN_FILE, CODEC_H264, ControlMessage, Crc32, FILE_CHUNK_SIZE, FLAG_KEYFRAME,
+    ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
+    AudioStartResponse, CODEC_H264, ControlMessage, Crc32, FILE_CHUNK_SIZE, FLAG_KEYFRAME,
     FileRequest, FileResponse, InputEvent, RemoteFileEntry, VideoFrameHeader, constant_time_eq,
-    read_frame, write_frame, write_video_frame,
+    read_frame, write_audio_frame, write_frame, write_video_frame,
 };
 use drift_transport::{
     TransportConfig, bind_endpoint,
@@ -93,6 +95,10 @@ struct Args {
     /// 禁用双向剪贴板同步
     #[arg(long, default_value_t = false)]
     no_clipboard: bool,
+
+    /// 禁用实时音频采集与回传
+    #[arg(long, default_value_t = false)]
+    no_audio: bool,
 }
 
 struct OutgoingVideoFrame {
@@ -987,6 +993,150 @@ impl ProtocolHandler for FileTransferHandler {
     }
 }
 
+/// 独立 QUIC 实时音频流协议处理器（ALPN = `/drift/audio/v1`）。
+#[derive(Debug, Clone)]
+struct AudioHandler {
+    allow_peers: Arc<HashSet<EndpointId>>,
+    access_token: Option<Arc<String>>,
+    enabled: bool,
+}
+
+impl ProtocolHandler for AudioHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let peer_id = connection.remote_id();
+        if !self.allow_peers.is_empty() && !self.allow_peers.contains(&peer_id) {
+            warn!(%peer_id, "rejected unauthorized audio peer");
+            return Err(AcceptError::from_err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "peer not in allowlist",
+            )));
+        }
+
+        let (mut send, mut recv) = connection.accept_bi().await?;
+        let req = match read_frame::<_, AudioStartRequest>(&mut recv).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                warn!(%peer_id, %err, "invalid audio start request");
+                return Ok(());
+            }
+        };
+
+        if !self.enabled {
+            let _ = write_frame(
+                &mut send,
+                &AudioStartResponse::Error {
+                    message: "audio streaming is disabled on host (--no-audio)".to_string(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+            return Ok(());
+        }
+
+        if !verify_access_token(
+            self.access_token.as_deref().map(String::as_str),
+            req.access_token.as_deref(),
+        ) {
+            warn!(%peer_id, "rejected audio stream: invalid access token");
+            let _ = write_frame(
+                &mut send,
+                &AudioStartResponse::Error {
+                    message: "invalid or missing access token".to_string(),
+                },
+            )
+            .await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+            return Ok(());
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (sample_rate, pkt_rx) = match spawn_audio_capture_thread(Arc::clone(&stop_flag)) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(%peer_id, %err, "host audio capture unavailable");
+                let _ = write_frame(
+                    &mut send,
+                    &AudioStartResponse::Error {
+                        message: format!("host audio capture unavailable: {err}"),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                return Ok(());
+            }
+        };
+
+        if write_frame(
+            &mut send,
+            &AudioStartResponse::Ready {
+                sample_rate,
+                channels: 1,
+                codec: AUDIO_CODEC_ADPCM_IMA,
+            },
+        )
+        .await
+        .is_err()
+        {
+            stop_flag.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        let _ = send.finish();
+
+        let (async_tx, mut async_rx) = tokio_mpsc::channel::<EncodedAudioPacket>(32);
+        let pump_stop = Arc::clone(&stop_flag);
+        tokio::task::spawn_blocking(move || {
+            while !pump_stop.load(Ordering::Relaxed) {
+                match pkt_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(pkt) => {
+                        if async_tx.try_send(pkt).is_err() && async_tx.is_closed() {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
+        info!(%peer_id, sample_rate, "streaming live audio to client");
+        let mut seq = 1u64;
+        loop {
+            tokio::select! {
+                _ = connection.closed() => break,
+                maybe_pkt = async_rx.recv() => {
+                    let Some(pkt) = maybe_pkt else { break; };
+                    let header = AudioFrameHeader {
+                        seq,
+                        pts_us: now_us(),
+                        sample_rate: pkt.sample_rate,
+                        channels: pkt.channels,
+                        codec: pkt.codec,
+                        payload_len: pkt.payload.len() as u16,
+                    };
+                    match connection.open_uni().await {
+                        Ok(mut uni) => {
+                            if write_audio_frame(&mut uni, &header, &pkt.payload).await.is_err() {
+                                break;
+                            }
+                            let _ = uni.finish();
+                            seq += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        stop_flag.store(true, Ordering::Relaxed);
+        info!(%peer_id, "audio stream session ended");
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1047,6 +1197,7 @@ async fn main() -> Result<()> {
 
     let allow_input = !args.no_input && hp.allow_input.unwrap_or(true);
     let enable_clipboard = !args.no_clipboard && hp.clipboard.unwrap_or(true);
+    let enable_audio = !args.no_audio && hp.audio.unwrap_or(true);
     let default_monitor = args.monitor.or(hp.monitor).unwrap_or(0);
     let default_bitrate_kbps = args.bitrate_kbps.or(hp.bitrate_kbps).unwrap_or(4000);
 
@@ -1054,7 +1205,7 @@ async fn main() -> Result<()> {
         key_path: Some(key_path),
         relay_url: relay_url.clone(),
         enable_n0_discovery: args.enable_n0_discovery,
-        alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec()],
+        alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()],
     };
 
     let endpoint = bind_endpoint(&cfg).await?;
@@ -1098,8 +1249,8 @@ async fn main() -> Result<()> {
         transfer_dir.display()
     );
     println!(
-        "Features    : input={} | clipboard={} | monitor={} | max_bitrate={}kbps",
-        allow_input, enable_clipboard, default_monitor, default_bitrate_kbps
+        "Features    : input={} | clipboard={} | audio={} | monitor={} | max_bitrate={}kbps",
+        allow_input, enable_clipboard, enable_audio, default_monitor, default_bitrate_kbps
     );
     println!("Ticket      : {ticket}");
     println!("============================================================");
@@ -1114,14 +1265,20 @@ async fn main() -> Result<()> {
         default_bitrate_kbps,
     };
     let file_handler = FileTransferHandler {
-        allow_peers,
-        access_token,
+        allow_peers: Arc::clone(&allow_peers),
+        access_token: access_token.clone(),
         transfer_dir,
         enabled: enable_file_transfer,
+    };
+    let audio_handler = AudioHandler {
+        allow_peers,
+        access_token,
+        enabled: enable_audio,
     };
     let router = Router::builder(endpoint)
         .accept(ALPN, handler)
         .accept(ALPN_FILE, file_handler)
+        .accept(ALPN_AUDIO, audio_handler)
         .spawn();
 
     tokio::signal::ctrl_c().await?;

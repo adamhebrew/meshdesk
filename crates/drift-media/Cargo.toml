@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 arboard.workspace = true
 bytes.workspace = true
+cpal.workspace = true
 drift-proto.workspace = true
 enigo.workspace = true
 openh264.workspace = true
