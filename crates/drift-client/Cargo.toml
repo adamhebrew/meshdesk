@@ -1,0 +1,15 @@
+[package]
+name = "drift-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+drift-proto.workspace = true
+drift-transport.workspace = true
+iroh.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

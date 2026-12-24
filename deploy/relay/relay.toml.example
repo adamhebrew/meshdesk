@@ -1,0 +1,35 @@
+# iroh-relay 生产配置模板
+# 使用前请复制为 relay.toml，并替换域名、邮箱与节点白名单：
+#   cp relay.toml.example relay.toml
+
+enable_relay = true
+enable_quic_addr_discovery = true
+
+# HTTP 端口（用于 Let's Encrypt 自动签发/续期证书）
+http_bind_addr = "[::]:80"
+
+# 启用 Prometheus 指标（仅监听容器内或按需关闭）
+enable_metrics = false
+
+[tls]
+# 替换为指向你 VPS 公网 IP 的域名
+hostname = "relay.example.com"
+cert_mode = "LetsEncrypt"
+cert_dir = "/app/certs"
+contact = "admin@example.com"
+prod_tls = true
+https_bind_addr = "[::]:443"
+quic_bind_addr = "[::]:7842"
+
+# 访问控制：强烈建议上线后改为白名单，避免 VPS 带宽被第三方蹭用
+# 先在 Windows 被控端和 Mac 主控端各运行一次查看各自 EndpointId，然后填入下方：
+[access]
+allowlist = [
+    # "<windows-host-endpoint-id>",
+    # "<macos-client-endpoint-id>",
+]
+
+# 可选：单客户端中继限流（仅在打洞失败走中继时生效）
+[limits.client.rx]
+bytes_per_second = 10485760   # 10 MB/s
+max_burst_bytes = 20971520    # 20 MB

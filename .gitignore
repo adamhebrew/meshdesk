@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+*.key
+.env
+deploy/relay/relay.toml
+deploy/relay/certs/
