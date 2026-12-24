@@ -12,6 +12,9 @@ const MAX_CONTROL_FRAME_LEN: usize = 1024 * 1024;
 /// 单帧视频数据包最大长度（16 MiB），防止异常包导致 OOM。
 const MAX_VIDEO_FRAME_LEN: usize = 16 * 1024 * 1024;
 
+/// 剪贴板单次同步文本上限（256 KiB）。
+pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+
 /// 视频帧头固定字节长度：
 /// frame_id(8) + pts_us(8) + width(2) + height(2) + codec(1) + flags(1) + payload_len(4) = 26 bytes
 pub const VIDEO_HEADER_LEN: usize = 26;
@@ -68,6 +71,10 @@ pub enum InputEvent {
     Key { key: KeyCode, pressed: bool },
 }
 
+fn default_bitrate_kbps() -> u32 {
+    4000
+}
+
 /// 控制双向流上的消息类型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -91,6 +98,12 @@ pub enum ControlMessage {
         max_width: u16,
         /// 目标帧率（1..=60）
         fps: u8,
+        /// 初始目标码率（kbps）
+        #[serde(default = "default_bitrate_kbps")]
+        bitrate_kbps: u32,
+        /// 目标显示器序号（0 为主屏）
+        #[serde(default)]
+        monitor_index: usize,
     },
     /// 被控端返回实际协商后的画面参数
     StreamInfo {
@@ -100,9 +113,24 @@ pub enum ControlMessage {
         codec: String,
         screen_width: u16,
         screen_height: u16,
+        #[serde(default)]
+        monitor_index: usize,
+        #[serde(default)]
+        monitor_count: usize,
     },
+    /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
+    StreamFeedback {
+        rtt_ms: f32,
+        decoded_fps: u8,
+        dropped_frames: u64,
+        direct: bool,
+    },
+    /// 客户端请求切换被控端显示器（无需断线重连）
+    SwitchMonitor { monitor_index: usize },
     /// 客户端请求立即发送关键帧（IDR），用于丢帧或重连快速恢复
     RequestKeyframe,
+    /// 双向剪贴板纯文本同步
+    ClipboardText { text: String },
     /// 客户端发送键鼠输入事件
     Input(InputEvent),
 }

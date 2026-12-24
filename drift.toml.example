@@ -1,0 +1,29 @@
+# drift 配置文件模板（复制为 drift.toml 放到程序同目录即可免参数启动）
+# 命令行参数优先级高于本配置文件。
+
+[host]
+# 自建 Linux iroh-relay 地址，例如：
+# relay_url = "https://relay.example.com"
+key_path = "host.key"
+# 允许接入的主控端 EndpointId 白名单（可填多台 Windows / Mac）
+allow_peers = []
+# 默认采集显示器编号（0 为主屏，可用 --list-monitors 查看）
+monitor = 0
+# 初始码率上限（kbps，直连模式下可自动上调，中继模式自动限流保护 VPS 带宽）
+bitrate_kbps = 4000
+allow_input = true
+clipboard = true
+
+[client]
+# 自建 Linux iroh-relay 地址（与被控端保持一致）
+# relay_url = "https://relay.example.com"
+# 被控端固定 EndpointId
+# peer_id = "<HOST_ENDPOINT_ID>"
+key_path = "client.key"
+max_width = 1280
+fps = 30
+bitrate_kbps = 4000
+monitor = 0
+view_only = false
+clipboard = true
+auto_reconnect = true

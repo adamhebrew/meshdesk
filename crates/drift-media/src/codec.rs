@@ -1,7 +1,10 @@
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
+use openh264::OpenH264API;
 use openh264::decoder::Decoder;
-use openh264::encoder::Encoder;
+use openh264::encoder::{
+    BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode, UsageType,
+};
 use openh264::formats::{YUVBuffer, YUVSource};
 use openh264::nal_units;
 
@@ -26,21 +29,58 @@ pub struct DecodedDisplayFrame {
     pub xrgb: Vec<u32>,
 }
 
-/// Phase 2 跨平台 H.264 Annex-B 编码器（后续 Phase 3 可无缝替换为 NVENC / MediaFoundation）。
+/// 跨平台低延迟桌面 H.264 Annex-B 编码器：
+/// 使用 `UsageType::ScreenContentRealTime` 针对代码/文字/桌面 UI 锐度优化，
+/// 并支持运行时按 ABR 决策动态重配码率与帧率。
 pub struct H264Encoder {
     encoder: Encoder,
     max_width: usize,
+    bitrate_kbps: u32,
+    fps: u8,
     encoded_frames: u64,
 }
 
 impl H264Encoder {
     pub fn new(max_width: usize) -> Result<Self> {
-        let encoder = Encoder::new().map_err(|e| anyhow!("failed to init openh264 encoder: {e}"))?;
+        Self::with_settings(max_width, 4000, 30)
+    }
+
+    pub fn with_settings(max_width: usize, bitrate_kbps: u32, fps: u8) -> Result<Self> {
+        let encoder = Self::build_encoder(bitrate_kbps, fps)?;
         Ok(Self {
             encoder,
             max_width,
+            bitrate_kbps,
+            fps,
             encoded_frames: 0,
         })
+    }
+
+    fn build_encoder(bitrate_kbps: u32, fps: u8) -> Result<Encoder> {
+        let bps = bitrate_kbps.clamp(400, 20_000) * 1000;
+        let hz = fps.clamp(5, 60) as f32;
+        let config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(bps))
+            .max_frame_rate(FrameRate::from_hz(hz))
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .skip_frames(true)
+            .num_threads(0);
+
+        Encoder::with_api_config(OpenH264API::from_source(), config)
+            .map_err(|e| anyhow!("failed to init openh264 encoder: {e}"))
+    }
+
+    /// 运行时动态调整码率与帧率（ABR 触发时调用），并立即强制输出 IDR 关键帧。
+    pub fn reconfigure(&mut self, bitrate_kbps: u32, fps: u8) -> Result<()> {
+        if bitrate_kbps == self.bitrate_kbps && fps == self.fps {
+            return Ok(());
+        }
+        self.encoder = Self::build_encoder(bitrate_kbps, fps)?;
+        self.bitrate_kbps = bitrate_kbps;
+        self.fps = fps;
+        self.encoder.force_intra_frame();
+        Ok(())
     }
 
     /// 强制下一帧编码为 IDR 关键帧。
@@ -83,7 +123,7 @@ impl H264Encoder {
     }
 }
 
-/// Phase 2 跨平台 H.264 Annex-B 解码器（后续 Phase 3 可无缝替换为 VideoToolbox / D3D11VA）。
+/// 跨平台 H.264 Annex-B 解码器。
 pub struct H264Decoder {
     decoder: Decoder,
     rgba_scratch: Vec<u8>,

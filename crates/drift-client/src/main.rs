@@ -1,13 +1,15 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use arboard::Clipboard;
 use bytes::Bytes;
 use clap::Parser;
 use drift_media::{
+    clipboard::ClipboardState,
     codec::{DecodedDisplayFrame, H264Decoder},
     freshness::FreshnessSlot,
 };
@@ -17,6 +19,7 @@ use drift_proto::{
 };
 use drift_transport::{
     TransportConfig, bind_endpoint,
+    config::load_app_config,
     path::{ActivePathKind, inspect_active_path},
     resolve_target_addr,
 };
@@ -27,10 +30,14 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 /// 主控端程序（Windows / macOS Apple Silicon）
-/// 默认进入实时远控桌面窗口；加 `--ping-only` 或 `--interactive` 可进行 Phase 1 网络与打洞诊断。
+/// 默认进入实时远控桌面窗口（支持 ABR 反馈、多屏热键切换、双向剪贴板与断线自动重连）。
 #[derive(Debug, Parser)]
 #[command(name = "drift-client", version)]
 struct Args {
+    /// 可选配置文件路径（不传时自动加载当前目录 ./drift.toml）
+    #[arg(long)]
+    config: Option<PathBuf>,
+
     /// 被控端启动时打印的完整 Ticket（与 --peer-id 二选一）
     #[arg(long, conflicts_with = "peer_id")]
     ticket: Option<String>,
@@ -44,24 +51,40 @@ struct Args {
     relay_url: Option<RelayUrl>,
 
     /// 客户端持久化私钥路径（固定 EndpointId，便于写入 relay 与 host 白名单）
-    #[arg(long, env = "DRIFT_CLIENT_KEY", default_value = "client.key")]
-    key_path: PathBuf,
+    #[arg(long, env = "DRIFT_CLIENT_KEY")]
+    key_path: Option<PathBuf>,
 
     /// 即使指定了自定义 relay，也同时开启 n0 公共发现服务
     #[arg(long, default_value_t = false)]
     enable_n0_discovery: bool,
 
     /// 远控画面最大编码宽度（默认 1280，传 0 使用被控端原生分辨率）
-    #[arg(long, default_value_t = 1280)]
-    max_width: u16,
+    #[arg(long)]
+    max_width: Option<u16>,
 
     /// 目标帧率（1..=60）
-    #[arg(long, default_value_t = 30)]
-    fps: u8,
+    #[arg(long)]
+    fps: Option<u8>,
+
+    /// 初始码率上限（kbps）
+    #[arg(long)]
+    bitrate_kbps: Option<u32>,
+
+    /// 目标被控端显示器编号（0 为主屏）
+    #[arg(long)]
+    monitor: Option<usize>,
 
     /// 仅观看模式（不向被控端发送键鼠事件）
     #[arg(long, default_value_t = false)]
     view_only: bool,
+
+    /// 禁用双向剪贴板同步
+    #[arg(long, default_value_t = false)]
+    no_clipboard: bool,
+
+    /// 禁用断线自动重连
+    #[arg(long, default_value_t = false)]
+    no_reconnect: bool,
 
     /// 仅执行 Phase 1 连通性与打洞延迟探测（不打开画面窗口）
     #[arg(long, default_value_t = false)]
@@ -80,6 +103,26 @@ struct Args {
     interactive: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedClientArgs {
+    ticket: Option<String>,
+    peer_id: Option<String>,
+    relay_url: Option<RelayUrl>,
+    key_path: PathBuf,
+    enable_n0_discovery: bool,
+    max_width: u16,
+    fps: u8,
+    bitrate_kbps: u32,
+    monitor: usize,
+    view_only: bool,
+    enable_clipboard: bool,
+    auto_reconnect: bool,
+    ping_only: bool,
+    count: u64,
+    interval_ms: u64,
+    interactive: bool,
+}
+
 struct RawEncodedVideo {
     header: VideoFrameHeader,
     payload: Bytes,
@@ -92,6 +135,44 @@ fn now_us() -> u64 {
         .as_micros() as u64
 }
 
+fn resolve_args(args: Args) -> Result<ResolvedClientArgs> {
+    let file_cfg = load_app_config(args.config.as_deref())?;
+    let cp = file_cfg.client;
+
+    let relay_url = match args.relay_url {
+        Some(url) => Some(url),
+        None => match cp.relay_url {
+            Some(raw) => Some(raw.parse()?),
+            None => None,
+        },
+    };
+
+    let peer_id = args.peer_id.or(cp.peer_id);
+    let key_path = args
+        .key_path
+        .or(cp.key_path)
+        .unwrap_or_else(|| PathBuf::from("client.key"));
+
+    Ok(ResolvedClientArgs {
+        ticket: args.ticket,
+        peer_id,
+        relay_url,
+        key_path,
+        enable_n0_discovery: args.enable_n0_discovery,
+        max_width: args.max_width.or(cp.max_width).unwrap_or(1280),
+        fps: args.fps.or(cp.fps).unwrap_or(30).clamp(5, 60),
+        bitrate_kbps: args.bitrate_kbps.or(cp.bitrate_kbps).unwrap_or(4000),
+        monitor: args.monitor.or(cp.monitor).unwrap_or(0),
+        view_only: args.view_only || cp.view_only.unwrap_or(false),
+        enable_clipboard: !args.no_clipboard && cp.clipboard.unwrap_or(true),
+        auto_reconnect: !args.no_reconnect && cp.auto_reconnect.unwrap_or(true),
+        ping_only: args.ping_only,
+        count: args.count,
+        interval_ms: args.interval_ms,
+        interactive: args.interactive,
+    })
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -100,29 +181,30 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let args = Args::parse();
+    let raw_args = Args::parse();
+    let cfg = resolve_args(raw_args)?;
 
-    if args.ping_only || args.interactive {
+    if cfg.ping_only || cfg.interactive {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        return rt.block_on(run_diagnostic_mode(args));
+        return rt.block_on(run_diagnostic_mode(cfg));
     }
 
     // macOS 要求 GUI 窗口事件循环必须在主线程执行，因此将 Tokio 网络运行时放在后台线程
-    run_remote_desktop_gui(args)
+    run_remote_desktop_gui(cfg)
 }
 
-fn run_remote_desktop_gui(args: Args) -> Result<()> {
+fn run_remote_desktop_gui(cfg: ResolvedClientArgs) -> Result<()> {
     let display_slot = FreshnessSlot::<DecodedDisplayFrame>::shared();
     let encoded_slot = FreshnessSlot::<RawEncodedVideo>::shared();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let status_text = Arc::new(Mutex::new("Connecting...".to_string()));
+    let live_fps = Arc::new(AtomicU32::new(0));
+    let clipboard_state = ClipboardState::shared();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
 
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u16, u16)>>(1);
-
-    // 1) 独立解码线程（从有界新鲜度槽位取最新 H.264 帧解码，避免阻塞 QUIC IO）
+    // 1) 独立解码线程
     let dec_stop = Arc::clone(&stop_flag);
     let dec_in = Arc::clone(&encoded_slot);
     let dec_out = Arc::clone(&display_slot);
@@ -156,13 +238,39 @@ fn run_remote_desktop_gui(args: Args) -> Result<()> {
         })
         .context("failed to spawn decoder thread")?;
 
-    // 2) 后台 Tokio 网络线程（iroh 建连 + 控制流 + 每帧 QUIC 单向视频流接收）
+    // 2) 本地剪贴板轮询线程（主控端复制 -> 发送给被控端）
+    if cfg.enable_clipboard {
+        let clip_stop = Arc::clone(&stop_flag);
+        let clip_state = Arc::clone(&clipboard_state);
+        let clip_tx = ctrl_tx.clone();
+        std::thread::Builder::new()
+            .name("drift-client-clipboard".to_string())
+            .spawn(move || {
+                let mut clipboard = match Clipboard::new() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        warn!(%err, "client clipboard unavailable");
+                        return;
+                    }
+                };
+                while !clip_stop.load(Ordering::Relaxed) {
+                    if let Some(text) = clip_state.poll_local_change(&mut clipboard) {
+                        let _ = clip_tx.try_send(ControlMessage::ClipboardText { text });
+                    }
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            })
+            .ok();
+    }
+
+    // 3) 后台 Tokio 网络线程（支持指数退避自动重连）
     let net_stop = Arc::clone(&stop_flag);
     let net_encoded = Arc::clone(&encoded_slot);
+    let net_display = Arc::clone(&display_slot);
     let net_status = Arc::clone(&status_text);
-    let view_only = args.view_only;
-    let max_width = args.max_width;
-    let target_fps = args.fps.clamp(1, 60);
+    let net_fps = Arc::clone(&live_fps);
+    let net_clip = Arc::clone(&clipboard_state);
+    let net_cfg = cfg.clone();
 
     std::thread::Builder::new()
         .name("drift-net-runtime".to_string())
@@ -173,23 +281,25 @@ fn run_remote_desktop_gui(args: Args) -> Result<()> {
             {
                 Ok(r) => r,
                 Err(err) => {
-                    let _ = ready_tx.send(Err(err.into()));
+                    warn!(%err, "failed to create tokio runtime");
+                    net_stop.store(true, Ordering::Relaxed);
                     return;
                 }
             };
 
             rt.block_on(async move {
-                let cfg = TransportConfig {
-                    key_path: Some(args.key_path.clone()),
-                    relay_url: args.relay_url.clone(),
-                    enable_n0_discovery: args.enable_n0_discovery,
+                let transport_cfg = TransportConfig {
+                    key_path: Some(net_cfg.key_path.clone()),
+                    relay_url: net_cfg.relay_url.clone(),
+                    enable_n0_discovery: net_cfg.enable_n0_discovery,
                     alpns: vec![],
                 };
 
-                let endpoint = match bind_endpoint(&cfg).await {
+                let endpoint = match bind_endpoint(&transport_cfg).await {
                     Ok(ep) => ep,
                     Err(err) => {
-                        let _ = ready_tx.send(Err(err));
+                        warn!(%err, "failed to bind iroh endpoint");
+                        net_stop.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
@@ -198,169 +308,224 @@ fn run_remote_desktop_gui(args: Args) -> Result<()> {
                 info!(%my_id, "drift-client online");
 
                 let target = match resolve_target_addr(
-                    args.ticket.as_deref(),
-                    args.peer_id.as_deref(),
-                    args.relay_url.as_ref(),
+                    net_cfg.ticket.as_deref(),
+                    net_cfg.peer_id.as_deref(),
+                    net_cfg.relay_url.as_ref(),
                 ) {
                     Ok(t) => t,
                     Err(err) => {
-                        let _ = ready_tx.send(Err(err));
+                        warn!(%err, "invalid target peer/ticket");
+                        net_stop.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
 
-                let conn = match endpoint.connect(target, ALPN).await {
-                    Ok(c) => c,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err.into()));
-                        return;
+                let mut backoff_secs = 1u64;
+
+                while !net_stop.load(Ordering::Relaxed) {
+                    if let Ok(mut s) = net_status.lock() {
+                        *s = "Connecting...".to_string();
                     }
-                };
 
-                let initial_path = inspect_active_path(&conn);
-                info!(path = %initial_path, "connected to drift-host");
-
-                let (mut ctrl_send, mut ctrl_recv) = match conn.open_bi().await {
-                    Ok(bi) => bi,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err.into()));
-                        return;
-                    }
-                };
-
-                if let Err(err) = write_frame(
-                    &mut ctrl_send,
-                    &ControlMessage::StartStream {
-                        max_width,
-                        fps: target_fps,
-                    },
-                )
-                .await
-                {
-                    let _ = ready_tx.send(Err(err));
-                    return;
-                }
-
-                let (init_w, init_h) = match read_frame::<_, ControlMessage>(&mut ctrl_recv).await {
-                    Ok(Some(ControlMessage::StreamInfo {
-                        width,
-                        height,
-                        fps,
-                        codec,
-                        screen_width,
-                        screen_height,
-                    })) => {
-                        info!(
-                            width,
-                            height,
-                            fps,
-                            %codec,
-                            screen_width,
-                            screen_height,
-                            "remote stream negotiated"
-                        );
-                        (width, height)
-                    }
-                    Ok(other) => {
-                        let _ = ready_tx.send(Err(anyhow::anyhow!(
-                            "unexpected handshake reply from host: {other:?}"
-                        )));
-                        return;
-                    }
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                        return;
-                    }
-                };
-
-                let _ = ready_tx.send(Ok((init_w, init_h)));
-
-                // 路径监控任务：实时更新窗口标题中的 DIRECT / RELAY 与 RTT
-                let path_conn = conn.clone();
-                let path_stop = Arc::clone(&net_stop);
-                let path_status = Arc::clone(&net_status);
-                tokio::spawn(async move {
-                    let mut last_kind = initial_path.kind;
-                    while !path_stop.load(Ordering::Relaxed) {
-                        let snap = inspect_active_path(&path_conn);
-                        if snap.kind != last_kind {
-                            if snap.kind == ActivePathKind::Direct {
-                                info!(path = %snap, ">>> HOLE PUNCH UPGRADE: DIRECT P2P active");
-                            } else {
-                                info!(from = %last_kind, to = %snap.kind, "transport path changed");
+                    let conn = match endpoint.connect(target.clone(), ALPN).await {
+                        Ok(c) => {
+                            backoff_secs = 1;
+                            c
+                        }
+                        Err(err) => {
+                            warn!(%err, "connect failed");
+                            if !net_cfg.auto_reconnect {
+                                net_stop.store(true, Ordering::Relaxed);
+                                break;
                             }
-                            last_kind = snap.kind;
+                            if let Ok(mut s) = net_status.lock() {
+                                *s = format!("Reconnecting in {backoff_secs}s...");
+                            }
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(10);
+                            continue;
                         }
-                        if let Ok(mut s) = path_status.lock() {
-                            let rtt_str = snap
-                                .rtt
-                                .map(|d| format!("{:.1}ms", d.as_secs_f64() * 1000.0))
-                                .unwrap_or_else(|| "-".to_string());
-                            *s = format!("{} | rtt={rtt_str}", snap.kind);
-                        }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                });
+                    };
 
-                // 视频流接收任务：并发接收每帧独立 QUIC 单向流，自动丢弃乱序旧帧
-                let rx_conn = conn.clone();
-                let rx_stop = Arc::clone(&net_stop);
-                let latest_frame_id = Arc::new(AtomicU64::new(0));
-                tokio::spawn(async move {
-                    while !rx_stop.load(Ordering::Relaxed) {
-                        let Ok(mut uni) = rx_conn.accept_uni().await else {
-                            break;
-                        };
-                        let slot_ref = Arc::clone(&net_encoded);
-                        let latest_ref = Arc::clone(&latest_frame_id);
-                        tokio::spawn(async move {
-                            match read_video_frame(&mut uni).await {
-                                Ok((header, payload)) => {
-                                    let prev = latest_ref.fetch_max(header.frame_id, Ordering::Relaxed);
-                                    if header.frame_id > prev {
-                                        slot_ref.push(RawEncodedVideo { header, payload });
+                    let initial_path = inspect_active_path(&conn);
+                    info!(path = %initial_path, "connected to drift-host");
+
+                    let Ok((mut ctrl_send, mut ctrl_recv)) = conn.open_bi().await else {
+                        continue;
+                    };
+
+                    if write_frame(
+                        &mut ctrl_send,
+                        &ControlMessage::StartStream {
+                            max_width: net_cfg.max_width,
+                            fps: net_cfg.fps,
+                            bitrate_kbps: net_cfg.bitrate_kbps,
+                            monitor_index: net_cfg.monitor,
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        continue;
+                    }
+
+                    let session_ended = Arc::new(AtomicBool::new(false));
+                    let monitor_label = Arc::new(Mutex::new(format!("mon#{}", net_cfg.monitor)));
+
+                    // 控制流接收任务（StreamInfo + ClipboardText）
+                    let recv_ended = Arc::clone(&session_ended);
+                    let recv_clip = Arc::clone(&net_clip);
+                    let recv_mon = Arc::clone(&monitor_label);
+                    let clip_enabled = net_cfg.enable_clipboard;
+                    let ctrl_recv_task = tokio::spawn(async move {
+                        while let Ok(Some(msg)) =
+                            read_frame::<_, ControlMessage>(&mut ctrl_recv).await
+                        {
+                            match msg {
+                                ControlMessage::StreamInfo {
+                                    width,
+                                    height,
+                                    fps,
+                                    codec,
+                                    monitor_index,
+                                    monitor_count,
+                                    ..
+                                } => {
+                                    info!(
+                                        width,
+                                        height,
+                                        fps,
+                                        %codec,
+                                        monitor_index,
+                                        monitor_count,
+                                        "stream info updated"
+                                    );
+                                    if let Ok(mut m) = recv_mon.lock() {
+                                        *m = format!("mon#{}/{}", monitor_index, monitor_count.max(1));
                                     }
                                 }
-                                Err(err) => {
-                                    debug!(%err, "failed to read incoming video frame");
+                                ControlMessage::ClipboardText { text } => {
+                                    if clip_enabled {
+                                        if let Err(err) = recv_clip.apply_remote_text(text) {
+                                            debug!(%err, "failed to apply host clipboard");
+                                        }
+                                    }
                                 }
-                            }
-                        });
-                    }
-                    rx_stop.store(true, Ordering::Relaxed);
-                });
-
-                // 控制流发送循环（转发键鼠事件与关键帧请求）
-                while !net_stop.load(Ordering::Relaxed) {
-                    tokio::select! {
-                        maybe_msg = ctrl_rx.recv() => {
-                            let Some(msg) = maybe_msg else {
-                                break;
-                            };
-                            if let Err(err) = write_frame(&mut ctrl_send, &msg).await {
-                                warn!(%err, "control stream write failed");
-                                break;
+                                _ => {}
                             }
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                        recv_ended.store(true, Ordering::Relaxed);
+                    });
+
+                    // 视频单向流并发接收任务
+                    let rx_conn = conn.clone();
+                    let rx_ended = Arc::clone(&session_ended);
+                    let rx_stop = Arc::clone(&net_stop);
+                    let rx_encoded = Arc::clone(&net_encoded);
+                    let latest_frame_id = Arc::new(AtomicU64::new(0));
+                    let video_rx_task = tokio::spawn(async move {
+                        while !rx_stop.load(Ordering::Relaxed) && !rx_ended.load(Ordering::Relaxed)
+                        {
+                            let Ok(mut uni) = rx_conn.accept_uni().await else {
+                                break;
+                            };
+                            let slot_ref = Arc::clone(&rx_encoded);
+                            let latest_ref = Arc::clone(&latest_frame_id);
+                            tokio::spawn(async move {
+                                match read_video_frame(&mut uni).await {
+                                    Ok((header, payload)) => {
+                                        let prev =
+                                            latest_ref.fetch_max(header.frame_id, Ordering::Relaxed);
+                                        if header.frame_id > prev {
+                                            slot_ref.push(RawEncodedVideo { header, payload });
+                                        }
+                                    }
+                                    Err(err) => {
+                                        debug!(%err, "failed to read incoming video frame");
+                                    }
+                                }
+                            });
+                        }
+                        rx_ended.store(true, Ordering::Relaxed);
+                    });
+
+                    // 控制发送 + 每秒 ABR 反馈循环
+                    let mut last_kind = initial_path.kind;
+                    let mut feedback_tick = tokio::time::interval(Duration::from_secs(1));
+
+                    while !net_stop.load(Ordering::Relaxed)
+                        && !session_ended.load(Ordering::Relaxed)
+                    {
+                        tokio::select! {
+                            maybe_msg = ctrl_rx.recv() => {
+                                let Some(msg) = maybe_msg else {
+                                    net_stop.store(true, Ordering::Relaxed);
+                                    break;
+                                };
+                                if let Err(err) = write_frame(&mut ctrl_send, &msg).await {
+                                    warn!(%err, "control stream write failed");
+                                    break;
+                                }
+                            }
+                            _ = feedback_tick.tick() => {
+                                let snap = inspect_active_path(&conn);
+                                if snap.kind != last_kind {
+                                    if snap.kind == ActivePathKind::Direct {
+                                        info!(path = %snap, ">>> HOLE PUNCH UPGRADE: DIRECT P2P active");
+                                    } else {
+                                        info!(from = %last_kind, to = %snap.kind, "transport path changed");
+                                    }
+                                    last_kind = snap.kind;
+                                }
+                                let rtt_ms = snap
+                                    .rtt
+                                    .map(|d| (d.as_secs_f64() * 1000.0) as f32)
+                                    .unwrap_or(50.0);
+                                let mon = monitor_label
+                                    .lock()
+                                    .map(|m| m.clone())
+                                    .unwrap_or_default();
+                                if let Ok(mut s) = net_status.lock() {
+                                    *s = format!("{} | {mon} | rtt={rtt_ms:.1}ms", snap.kind);
+                                }
+                                let fb = ControlMessage::StreamFeedback {
+                                    rtt_ms,
+                                    decoded_fps: net_fps.load(Ordering::Relaxed).min(255) as u8,
+                                    dropped_frames: net_encoded.dropped_count() + net_display.dropped_count(),
+                                    direct: snap.kind == ActivePathKind::Direct,
+                                };
+                                if write_frame(&mut ctrl_send, &fb).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    session_ended.store(true, Ordering::Relaxed);
+                    let _ = ctrl_send.finish();
+                    conn.close(0u32.into(), b"session ended");
+                    ctrl_recv_task.abort();
+                    video_rx_task.abort();
+
+                    if !net_cfg.auto_reconnect {
+                        net_stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    if !net_stop.load(Ordering::Relaxed) {
+                        warn!("session disconnected, reconnecting...");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
 
-                let _ = ctrl_send.finish();
-                conn.close(0u32.into(), b"client closed");
                 endpoint.close().await;
             });
         })
         .context("failed to spawn network runtime thread")?;
 
-    // 等待建连与流协商完成
-    let (init_w, init_h) = ready_rx
-        .recv()
-        .context("network thread exited before stream handshake")??;
-
-    let mut width = (init_w as usize).max(320);
-    let mut height = (init_h as usize).max(240);
-    let mut framebuffer = vec![0u32; width * height];
+    // 主线程立即打开原生窗口（无需阻塞等待握手，断线重连期间窗口也保持不关闭）
+    let mut width = (cfg.max_width as usize).clamp(640, 1920);
+    let mut height = (width * 9 / 16).max(360);
+    let mut framebuffer = vec![0x0018_1A1Fu32; width * height];
 
     let mut window = Window::new(
         "drift - connecting...",
@@ -378,15 +543,38 @@ fn run_remote_desktop_gui(args: Args) -> Result<()> {
     let mut last_mouse: Option<(f32, f32)> = None;
     let mut last_buttons = [false; 3];
     let mut last_keys: HashSet<Key> = HashSet::new();
+    let mut last_hotkey_time = Instant::now() - Duration::from_secs(1);
 
     let mut fps_frames = 0u32;
     let mut fps_timer = Instant::now();
-    let mut current_fps = 0u32;
 
     while window.is_open() && !stop_flag.load(Ordering::Relaxed) {
-        // Right Ctrl + Esc 退出客户端（保留普通 Esc 发给远端主机）
-        if window.is_key_down(Key::RightCtrl) && window.is_key_down(Key::Escape) {
-            break;
+        // 客户端本地热键（均以 Right Ctrl 为前缀，不干扰远端普通快捷键）
+        if window.is_key_down(Key::RightCtrl) {
+            if window.is_key_down(Key::Escape) {
+                break;
+            }
+            if last_hotkey_time.elapsed() >= Duration::from_millis(350) {
+                let switch_mon = if window.is_key_down(Key::Key1) {
+                    Some(0)
+                } else if window.is_key_down(Key::Key2) {
+                    Some(1)
+                } else if window.is_key_down(Key::Key3) {
+                    Some(2)
+                } else if window.is_key_down(Key::Key4) {
+                    Some(3)
+                } else {
+                    None
+                };
+
+                if let Some(idx) = switch_mon {
+                    let _ = ctrl_tx.try_send(ControlMessage::SwitchMonitor { monitor_index: idx });
+                    last_hotkey_time = Instant::now();
+                } else if window.is_key_down(Key::R) {
+                    let _ = ctrl_tx.try_send(ControlMessage::RequestKeyframe);
+                    last_hotkey_time = Instant::now();
+                }
+            }
         }
 
         if let Some(frame) = display_slot.try_take() {
@@ -397,7 +585,8 @@ fn run_remote_desktop_gui(args: Args) -> Result<()> {
         }
 
         if fps_timer.elapsed() >= Duration::from_secs(1) {
-            current_fps = fps_frames;
+            live_fps.store(fps_frames, Ordering::Relaxed);
+            let current_fps = fps_frames;
             fps_frames = 0;
             fps_timer = Instant::now();
 
@@ -407,7 +596,7 @@ fn run_remote_desktop_gui(args: Args) -> Result<()> {
                 .unwrap_or_default();
             let dropped = encoded_slot.dropped_count() + display_slot.dropped_count();
             window.set_title(&format!(
-                "drift ({}x{}) | {net_info} | fps={current_fps} | drop={dropped} | RCtrl+Esc exit",
+                "drift ({}x{}) | {net_info} | fps={current_fps} | drop={dropped} | RCtrl+1..4 mon | RCtrl+Esc exit",
                 width, height
             ));
         }
@@ -416,7 +605,7 @@ fn run_remote_desktop_gui(args: Args) -> Result<()> {
             .update_with_buffer(&framebuffer, width, height)
             .context("failed to present framebuffer")?;
 
-        if !view_only {
+        if !cfg.view_only && !window.is_key_down(Key::RightCtrl) {
             forward_window_inputs(
                 &window,
                 width,
@@ -586,24 +775,24 @@ fn map_minifb_key(key: Key) -> Option<KeyCode> {
 }
 
 /// Phase 1 保留的网络连通性与打洞诊断模式（`--ping-only` / `--interactive`）。
-async fn run_diagnostic_mode(args: Args) -> Result<()> {
-    let cfg = TransportConfig {
-        key_path: Some(args.key_path.clone()),
-        relay_url: args.relay_url.clone(),
-        enable_n0_discovery: args.enable_n0_discovery,
+async fn run_diagnostic_mode(cfg: ResolvedClientArgs) -> Result<()> {
+    let transport_cfg = TransportConfig {
+        key_path: Some(cfg.key_path.clone()),
+        relay_url: cfg.relay_url.clone(),
+        enable_n0_discovery: cfg.enable_n0_discovery,
         alpns: vec![],
     };
 
-    let endpoint = bind_endpoint(&cfg).await?;
+    let endpoint = bind_endpoint(&transport_cfg).await?;
     endpoint.online().await;
 
     let my_id = endpoint.id();
     info!(%my_id, "drift-client online (diagnostic mode)");
 
     let target = resolve_target_addr(
-        args.ticket.as_deref(),
-        args.peer_id.as_deref(),
-        args.relay_url.as_ref(),
+        cfg.ticket.as_deref(),
+        cfg.peer_id.as_deref(),
+        cfg.relay_url.as_ref(),
     )?;
 
     let connect_start = Instant::now();
@@ -626,7 +815,7 @@ async fn run_diagnostic_mode(args: Args) -> Result<()> {
         .context("failed to open control bi-stream")?;
     let mut last_kind = initial_path.kind;
 
-    if args.interactive {
+    if cfg.interactive {
         println!("Interactive echo mode. Type a line and press Enter (Ctrl+D to quit):");
         let stdin = BufReader::new(tokio::io::stdin());
         let mut lines = stdin.lines();
@@ -667,7 +856,7 @@ async fn run_diagnostic_mode(args: Args) -> Result<()> {
             seq += 1;
         }
     } else {
-        let interval = Duration::from_millis(args.interval_ms);
+        let interval = Duration::from_millis(cfg.interval_ms);
         let mut seq = 1u64;
 
         loop {
@@ -706,7 +895,7 @@ async fn run_diagnostic_mode(args: Args) -> Result<()> {
                 None => break,
             }
 
-            if args.count > 0 && seq >= args.count {
+            if cfg.count > 0 && seq >= cfg.count {
                 break;
             }
             seq += 1;

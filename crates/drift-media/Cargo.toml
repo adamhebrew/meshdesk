@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arboard.workspace = true
 bytes.workspace = true
 drift-proto.workspace = true
 enigo.workspace = true

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+arboard.workspace = true
 bytes.workspace = true
 clap.workspace = true
 drift-media.workspace = true
