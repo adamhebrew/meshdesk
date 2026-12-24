@@ -244,16 +244,20 @@ impl ProtocolHandler for SessionHandler {
                         self.default_monitor
                     };
 
-                    let capturer = match ScreenCapturer::by_index(target_monitor) {
-                        Ok(c) => c,
+                    let monitors = match ScreenCapturer::list_monitors() {
+                        Ok(m) if !m.is_empty() => m,
+                        Ok(_) => {
+                            error!(%peer_id, "no monitors detected on host");
+                            break;
+                        }
                         Err(err) => {
-                            error!(%peer_id, %err, "failed to initialize screen capturer");
+                            error!(%peer_id, %err, "failed to enumerate monitors");
                             break;
                         }
                     };
-                    let (screen_w, screen_h) = capturer.screen_dimensions();
-                    let mon_idx = capturer.monitor_index();
-                    let mon_count = capturer.monitor_count();
+                    let mon_count = monitors.len();
+                    let mon_idx = target_monitor % mon_count;
+                    let (screen_w, screen_h) = (monitors[mon_idx].width, monitors[mon_idx].height);
                     let (enc_w, enc_h) =
                         compute_target_dims(screen_w as usize, screen_h as usize, max_width as usize);
                     active_max_width.store(max_width as usize, Ordering::Relaxed);
@@ -339,7 +343,13 @@ impl ProtocolHandler for SessionHandler {
                     std::thread::Builder::new()
                         .name("drift-capture-encode".to_string())
                         .spawn(move || {
-                            let mut capturer = capturer;
+                            let mut capturer = match ScreenCapturer::by_index(mon_idx) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    error!(%err, "failed to initialize screen capturer");
+                                    return;
+                                }
+                            };
                             let mut encoder =
                                 match H264Encoder::with_settings(max_width as usize, init_bitrate, fps)
                                 {
