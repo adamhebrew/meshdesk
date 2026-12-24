@@ -1,20 +1,27 @@
 services:
   drift-relay:
-    # 方式 A：直接拉取 GitHub Actions 自动构建推送到 GHCR 的镜像（推荐）
-    # 注意：若仓库为私有，请先在 VPS 执行 docker login ghcr.io
-    image: ghcr.io/adamhebrew/drift-relay:latest
-    # 方式 B：若希望在 Linux 服务器本地从 Dockerfile 构建，取消下面注释：
-    # build: .
+    # 默认直接基于当前目录 Dockerfile 在 Linux 服务器上构建并运行
+    build: .
+    image: drift-relay:local
     container_name: drift-relay
     restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # tls（推荐，需配置 RELAY_DOMAIN 自动签发 443 证书）或 dev（无域名时用公网 IP:3340 联调）
+      RELAY_MODE: ${RELAY_MODE:-tls}
+      RELAY_DOMAIN: ${RELAY_DOMAIN:-}
+      RELAY_EMAIL: ${RELAY_EMAIL:-admin@localhost}
+      RELAY_PUBLIC_IP: ${RELAY_PUBLIC_IP:-<YOUR_VPS_IP>}
+      # 逗号分隔的主/被控端 Endpoint ID 白名单，例如: id1,id2
+      RELAY_ALLOWLIST: ${RELAY_ALLOWLIST:-}
     ports:
-      # HTTP (80) 用于 Let's Encrypt ACME 证书校验
       - "80:80"
-      # HTTPS (443) 用于 TLS 中继与节点信令（伪装为标准 HTTPS 流量）
       - "443:443"
-      # QUIC 地址发现端口（可选，用于辅助 NAT 打洞）
       - "7842:7842/udp"
+      - "3340:3340"
     volumes:
-      - ./relay.toml:/app/relay.toml:ro
       - ./certs:/app/certs
-    command: ["--config-path", "/app/relay.toml"]
+      # 如需完全自定义配置，取消下面注释并准备 relay.toml：
+      # - ./relay.toml:/app/relay.toml:ro

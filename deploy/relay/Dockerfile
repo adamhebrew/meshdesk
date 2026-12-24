@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for self-hosted iroh-relay (Linux)
+# Multi-stage Dockerfile for self-hosted drift-relay (iroh-relay on Linux)
 FROM rust:1.91-bookworm AS builder
 
 RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /out
@@ -13,12 +13,13 @@ RUN apt-get update \
     && chown -R relay:relay /app
 
 COPY --from=builder /out/bin/iroh-relay /usr/local/bin/iroh-relay
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
 
 WORKDIR /app
 USER relay
 
-# HTTP (ACME challenge), HTTPS (TLS relay), UDP (QUIC addr discovery)
-EXPOSE 80 443 7842/udp
+# 80: ACME HTTP, 443: HTTPS TLS relay, 7842/udp: QUIC addr discovery, 3340: dev HTTP relay
+EXPOSE 80 443 7842/udp 3340
 
-ENTRYPOINT ["/usr/local/bin/iroh-relay"]
-CMD ["--config-path", "/app/relay.toml"]
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

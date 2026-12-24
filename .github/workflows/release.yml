@@ -138,7 +138,9 @@ jobs:
         run: |
           mkdir -p dist/drift-relay-deploy
           cp deploy/relay/Dockerfile dist/drift-relay-deploy/
+          cp deploy/relay/entrypoint.sh dist/drift-relay-deploy/
           cp deploy/relay/docker-compose.yml dist/drift-relay-deploy/
+          cp deploy/relay/.env.example dist/drift-relay-deploy/
           cp deploy/relay/relay.toml.example dist/drift-relay-deploy/
           cp deploy/relay/drift-relay.service dist/drift-relay-deploy/
           tar -C dist -czf drift-relay-deploy.tar.gz drift-relay-deploy
