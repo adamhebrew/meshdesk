@@ -1,103 +1,163 @@
-# drift
+# drift 用户手册
 
-基于 `iroh`（QUIC + NAT 穿透）与自建 `iroh-relay` 的自研低延迟远控工具。
+`drift` 是基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的自研低延迟远程桌面工具。
 
-当前处于 **Phase 1**：完成 Cargo workspace 脚手架、Linux VPS 自建 `iroh-relay` 部署模板，以及 Windows / macOS 双平台主控端与被控端的 P2P 打洞连通性、直连升级观测与延迟验证。
+- **流量路径**：打洞成功后视频流与键鼠控制直接走点对点 QUIC（`DIRECT`），**不消耗中继 VPS 带宽**；仅在公司防火墙封禁 UDP 或双对称 NAT 下自动回退至自建 443 TLS 中继（`RELAY`）。
+- **核心特性**：每帧独立 QUIC 单向流（无队头阻塞）、有界新鲜度帧队列（丢弃过期帧不堆积延迟）、桌面锐度优化 H.264、ABR 自适应码率/帧率、多显示器热键切换、双向剪贴板同步、`drift.toml` 免参数配置与断线自动重连。
 
-## 目标平台矩阵
+---
 
-| 组件 | 目标平台 | 职责与后续媒体后端 |
+## 目标平台与发布产物（`v0.1.0`）
+
+GitHub Releases 中提供以下独立下载项（均无需本地编译）：
+
+| 角色 | 支持平台 | 下载文件 / 镜像 |
 | :--- | :--- | :--- |
-| `iroh-relay` | **Linux**（VPS） | 443 TLS 信令协调 + UDP 受限时的加密中继兜底（支持 Docker Compose 与原生 systemd） |
-| `drift-host` | **Windows** | 被控端：Phase 2 接入 DXGI/WGC 采集 + NVENC / Media Foundation 硬件编码 |
-| `drift-client` | **Windows / macOS** | 主控端：Phase 2 按平台分别接入 D3D11VA/DXGI（Windows）与 VideoToolbox/Metal（macOS）零拷贝解码呈现 |
+| **中继服务器** | Linux（`x86_64`） | `drift-relay-deploy.tar.gz`（含 `Dockerfile`、`docker-compose.yml`、`.env.example`、`entrypoint.sh`） |
+| **被控端（Host）** | Windows（`x86_64`） | `drift-host-windows-x86_64.exe` |
+| **被控端（Host）** | macOS Apple Silicon（M 系列） | `drift-host-macos-arm64` |
+| **主控端（Client）** | Windows（`x86_64`） | `drift-client-windows-x86_64.exe` |
+| **主控端（Client）** | macOS Apple Silicon（M 系列） | `drift-client-macos-arm64` |
 
-## 目录结构
+---
 
-```text
-.
-├── Cargo.toml
-├── deploy/relay/
-│   ├── docker-compose.yml    # Linux VPS Docker 一键部署官方 iroh-relay
-│   ├── drift-relay.service   # Linux VPS 原生 systemd 部署单元（非 root 绑定 80/443）
-│   └── relay.toml.example    # 生产配置模板（443 TLS + 节点白名单 + 限流）
-└── crates/
-    ├── drift-proto/          # 共享 ALPN 与控制流帧编解码
-    ├── drift-transport/      # iroh Endpoint 封装、持久化私钥、路径状态观测（DIRECT/RELAY）
-    ├── drift-media/          # Windows / macOS 跨平台编解码与呈现 trait 边界（Phase 2 实现）
-    ├── drift-host/           # 被控端（Windows），支持客户端白名单校验
-    └── drift-client/         # 主控端（Windows / macOS），支持自动 Ping 与交互式 Echo
-```
+## 一、Linux 中继服务器部署（`drift-relay`）
 
-## 第一步：在 Linux VPS 部署自建 `iroh-relay`
+中继仅负责节点握手协调与打洞失败时的加密转发，不解密任何画面或输入数据。
 
-将域名解析到 Linux VPS 公网 IP，并在防火墙放行 **TCP 80 / 443** 与 **UDP 7842**。
+### 1. 准备端口
+- **生产 TLS 模式（推荐）**：将域名解析到 Linux VPS 公网 IP，放行 **TCP 80**（Let's Encrypt 证书校验）、**TCP 443**（HTTPS 中继）、**UDP 7842**（QUIC 地址发现）。
+- **无域名联调模式**：放行 **TCP 3340**。
 
-### 方式 A：Docker Compose（推荐）
+### 2. 一键构建并启动容器
+将仓库中的 `deploy/relay/` 目录（或解压 `drift-relay-deploy.tar.gz`）上传到 Linux 服务器：
 
 ```bash
-cd deploy/relay
-cp relay.toml.example relay.toml
-# 编辑 relay.toml，填入你的域名与邮箱
-docker compose up -d
+cd drift-relay-deploy   # 或 cd deploy/relay
+cp .env.example .env
 ```
 
-### 方式 B：Linux 原生 systemd
+编辑 `.env`：
+- **TLS 生产模式**：填 `RELAY_MODE=tls`、`RELAY_DOMAIN=<你的域名>`、`RELAY_EMAIL=<你的邮箱>`
+- **无域名联调模式**：填 `RELAY_MODE=dev`、`RELAY_PUBLIC_IP=<你的VPS公网IP>`
+
+启动构建并运行：
 
 ```bash
-# 将编译或下载好的 iroh-relay 放到 /usr/local/bin/iroh-relay
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin iroh-relay
-sudo mkdir -p /etc/drift-relay /var/lib/drift-relay
-sudo cp deploy/relay/relay.toml.example /etc/drift-relay/relay.toml
-sudo chown -R iroh-relay:iroh-relay /var/lib/drift-relay
-sudo cp deploy/relay/drift-relay.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now drift-relay
+docker compose up -d --build
 ```
 
-> 本地开发联调阶段若暂未部署 VPS，也可直接跑一个开发模式 relay：
-> `docker run --rm -p 3340:3340 n0computer/iroh-relay:v1.7.0 --dev`
+### 3. 查看中继应发布给主/被控端的连接信息
+运行下面命令，容器会自动打印可直接分发给被控端与主控端的 `relay_url`、`drift.toml` 配置段与命令行启动示例：
 
-## 第二步：编译并运行双端连通性验证（Windows / macOS）
+```bash
+docker compose logs drift-relay
+```
 
-需要 Rust 1.91+（`edition = "2024"`）。
+---
 
-### 1. 启动被控端（Windows）
+## 二、被控端使用方法（Windows / `drift-host`）
+
+### 1. 首次启动获取节点 ID 与 Ticket
+在被控端 Windows PowerShell 中运行（把 `<RELAY_URL>` 替换为上一步中继日志输出的发布地址）：
 
 ```powershell
-cargo run -p drift-host -- --relay-url <YOUR_RELAY_URL>
+.\drift-host-windows-x86_64.exe --relay-url <RELAY_URL>
 ```
 
-启动后会持久化私钥到 `host.key`，并打印固定 `Endpoint ID` 和 `Ticket`。
+首次运行会在同目录生成持久化私钥 `host.key`（切勿泄露），并打印固定不变的 **`Endpoint ID`** 和本次的 **`Ticket`**。
 
-### 2. 启动主控端（Windows 或 macOS）
+### 2. 多显示器查看与常用参数
 
-使用 `Ticket` 连接（适合首次验证）：
+```powershell
+# 查看所有显示器编号与分辨率
+.\drift-host-windows-x86_64.exe --list-monitors
+
+# 指定显示器、码率上限，并仅允许指定主控端接入
+.\drift-host-windows-x86_64.exe `
+  --relay-url <RELAY_URL> `
+  --monitor 0 `
+  --bitrate-kbps 6000 `
+  --allow-peer <CLIENT_ENDPOINT_ID>
+```
+
+常用开关：
+- `--allow-peer <ID>`：客户端白名单（可重复传多个），拒绝未授权节点连接；
+- `--no-input`：只读观看模式，禁止远端控制键鼠；
+- `--no-clipboard`：关闭双向剪贴板同步；
+- `--config <路径>`：指定配置文件（不传时自动加载同目录 `drift.toml`）。
+
+### 3. 使用 `drift.toml` 免参数启动（推荐）
+将 `drift.toml.example` 复制为同目录的 `drift.toml`，填写 `[host]` 段的 `relay_url` 与 `allow_peers` 后，直接双击或执行 `.\drift-host-windows-x86_64.exe` 即可启动。
+
+---
+
+## 三、主控端使用方法（Windows / Apple Silicon macOS / `drift-client`）
+
+### 1. 首次运行准备（仅 macOS Apple Silicon）
+M 系列 Mac 下载 `drift-client-macos-arm64` 后，首次运行前在终端执行一次：
 
 ```bash
-cargo run -p drift-client -- --relay-url <YOUR_RELAY_URL> --ticket <HOST_TICKET>
+chmod +x ./drift-client-macos-arm64
+xattr -d com.apple.quarantine ./drift-client-macos-arm64
 ```
 
-或使用固定 `Endpoint ID` + 自建 Relay（日常使用，无需每次复制 Ticket）：
+### 2. 启动远控桌面窗口
+- **首次联调（使用被控端打印的 Ticket）**：
+  ```bash
+  # macOS (Apple Silicon)
+  ./drift-client-macos-arm64 --relay-url <RELAY_URL> --ticket <HOST_TICKET>
+
+  # Windows PowerShell
+  .\drift-client-windows-x86_64.exe --relay-url <RELAY_URL> --ticket <HOST_TICKET>
+  ```
+- **日常使用（使用被控端固定 Endpoint ID）**：
+  ```bash
+  ./drift-client-macos-arm64 --relay-url <RELAY_URL> --peer-id <HOST_ENDPOINT_ID>
+  ```
+- **免参数启动（推荐）**：将 `drift.toml.example` 复制为同目录 `drift.toml`，填好 `[client]` 段的 `relay_url` 与 `peer_id`，之后直接运行程序即可自动连入并打开桌面窗口。
+
+### 3. 主控端常用参数
+- `--max-width <像素>`：最大编码宽度（默认 `1280`，传 `0` 使用被控端原生分辨率）；
+- `--fps <帧率>`：目标帧率（默认 `30`，范围 `5..=60`）；
+- `--bitrate-kbps <码率>`：直连码率上限（默认 `4000` kbps，中继模式下会自动限流保护 VPS 带宽）；
+- `--monitor <编号>`：初始连接的被控端显示器编号（默认 `0`）；
+- `--view-only`：仅观看，不发送键鼠事件；
+- `--no-clipboard`：关闭双向剪贴板同步；
+- `--no-reconnect`：关闭断线自动重连（默认开启，Wi-Fi 波动或休眠唤醒会自动重连）。
+
+### 4. 窗口标题栏与快捷键
+窗口标题栏每秒刷新实时状态：
+`drift (1280x720) | DIRECT | mon#0/2 | rtt=8.4ms | fps=30 | drop=0`
+- `DIRECT`：已打洞直连，流量不经 VPS；`RELAY`：当前走自建中继兜底。
+
+内置快捷键（均以**右 Ctrl** 为前缀，避免与远端系统快捷键冲突）：
+- **`右 Ctrl + 1 / 2 / 3 / 4`**：实时切换被控端第 1–4 块显示器；
+- **`右 Ctrl + R`**：立即向被控端请求一个关键帧（IDR）刷新画面；
+- **`右 Ctrl + Esc`**：关闭主控端窗口并退出。
+
+### 5. 纯网络与打洞诊断模式（不打开画面窗口）
 
 ```bash
-cargo run -p drift-client -- --relay-url <YOUR_RELAY_URL> --peer-id <HOST_ENDPOINT_ID>
+# 周期探测路径（DIRECT/RELAY）与延迟
+./drift-client-macos-arm64 --relay-url <RELAY_URL> --peer-id <HOST_ENDPOINT_ID> --ping-only --count 10
+
+# 交互式文本回显测试
+./drift-client-macos-arm64 --relay-url <RELAY_URL> --peer-id <HOST_ENDPOINT_ID> --interactive
 ```
 
-开启交互式文本回显模式（Windows 与 macOS 均兼容）：
+---
 
-```bash
-cargo run -p drift-client -- --relay-url <YOUR_RELAY_URL> --peer-id <HOST_ENDPOINT_ID> --interactive
-```
+## 四、上线安全加固（强烈建议）
 
-### 3. 观察打洞结果
+首次在两端各运行一次并拿到固定 `Endpoint ID` 后，执行两处白名单锁定：
+1. **锁定 Linux 中继白名单**：在 VPS 的 `.env` 里设置 `RELAY_ALLOWLIST=<HOST_ID>,<CLIENT1_ID>,<CLIENT2_ID>`，然后执行 `docker compose up -d --force-recreate`，防止第三方蹭用你的 VPS 中继带宽。
+2. **锁定被控端白名单**：在被控端 `drift.toml` 的 `[host].allow_peers` 中填入允许接入的主控端 `Endpoint ID`。
 
-客户端每次回显都会打印两端观测到的活跃传输路径：
-- `RELAY (...)`：当前通过自建 Linux VPS 中继转发（建连初期或 UDP 完全受限时的兜底路径）。
-- `DIRECT (...)`：NAT 打洞成功，后续视频/控制流量点对点直连，不再经过 VPS；切换时会输出 `>>> HOLE PUNCH UPGRADE`。
+---
 
-## 第三步：锁定白名单（上线必做）
+## 五、常见问题排查
 
-首次运行后，把 `drift-host` 和各台 `drift-client`（Windows / macOS）打印的 `Endpoint ID` 填入：
-1. Linux VPS 上 `relay.toml` 的 `[access].allowlist`，防止第三方蹭用你的中继带宽；
-2. `drift-host` 启动参数 `--allow-peer <CLIENT_ENDPOINT_ID>`（可重复传入多个主控端 ID），拒绝未授权节点接入。
+- **窗口标题一直显示 `RELAY` 未升级 `DIRECT`**：说明至少一端处于严格对称 NAT 或公司防火墙完全屏蔽了出站 UDP；此时会自动走 443 TLS 中继保底，ABR 会自动控制码率以维持低延迟。
+- **macOS 作为被控端时无法采集画面或注入键鼠**：需在 **系统设置 → 隐私与安全性** 中为终端/可执行文件开启 **屏幕录制** 与 **辅助功能** 权限。
+- **Windows 被控端画面无法点击管理员权限窗口（UAC）**：以管理员身份运行 `drift-host-windows-x86_64.exe` 即可向提权窗口注入键鼠事件。
