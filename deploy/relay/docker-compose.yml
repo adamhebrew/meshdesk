@@ -1,6 +1,10 @@
 services:
-  iroh-relay:
-    image: n0computer/iroh-relay:v1.7.0
+  drift-relay:
+    # 方式 A：直接拉取 GitHub Actions 自动构建推送到 GHCR 的镜像（推荐）
+    # 注意：若仓库为私有，请先在 VPS 执行 docker login ghcr.io
+    image: ghcr.io/adamhebrew/drift-relay:latest
+    # 方式 B：若希望在 Linux 服务器本地从 Dockerfile 构建，取消下面注释：
+    # build: .
     container_name: drift-relay
     restart: unless-stopped
     ports:

@@ -13,13 +13,14 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   build-windows:
-    name: Build Windows (host & client)
+    name: Build Windows EXEs (host & client)
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -36,42 +37,36 @@ jobs:
       - name: Build drift-host & drift-client
         run: cargo build --release --target x86_64-pc-windows-msvc -p drift-host -p drift-client
 
-      - name: Package Windows host & client separately
+      - name: Prepare standalone Windows executables
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "dist/drift-host-windows-x86_64" | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/drift-host.exe" "dist/drift-host-windows-x86_64/"
-          Copy-Item "README.md" "dist/drift-host-windows-x86_64/"
-          Compress-Archive -Path "dist/drift-host-windows-x86_64/*" -DestinationPath "drift-host-windows-x86_64.zip"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/drift-host.exe" "dist/drift-host-windows-x86_64.exe"
+          Copy-Item "target/x86_64-pc-windows-msvc/release/drift-client.exe" "dist/drift-client-windows-x86_64.exe"
 
-          New-Item -ItemType Directory -Force -Path "dist/drift-client-windows-x86_64" | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/drift-client.exe" "dist/drift-client-windows-x86_64/"
-          Copy-Item "README.md" "dist/drift-client-windows-x86_64/"
-          Compress-Archive -Path "dist/drift-client-windows-x86_64/*" -DestinationPath "drift-client-windows-x86_64.zip"
-
-      - name: Upload Windows host artifact
+      - name: Upload Windows host EXE
         uses: actions/upload-artifact@v7
         with:
-          name: drift-host-windows-x86_64
-          path: drift-host-windows-x86_64.zip
+          name: drift-host-windows-x86_64.exe
+          path: dist/drift-host-windows-x86_64.exe
 
-      - name: Upload Windows client artifact
+      - name: Upload Windows client EXE
         uses: actions/upload-artifact@v7
         with:
-          name: drift-client-windows-x86_64
-          path: drift-client-windows-x86_64.zip
+          name: drift-client-windows-x86_64.exe
+          path: dist/drift-client-windows-x86_64.exe
 
-  build-macos-client:
-    name: Build ${{ matrix.artifact }}
+  build-macos:
+    name: Build macOS executables (${{ matrix.arch }})
     runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
-            artifact: drift-client-macos-arm64
+            arch: arm64
           - target: x86_64-apple-darwin
-            artifact: drift-client-macos-x86_64
+            arch: x86_64
 
     steps:
       - name: Checkout
@@ -85,57 +80,87 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build drift-client
-        run: cargo build --release --target ${{ matrix.target }} -p drift-client
+      - name: Build drift-host & drift-client
+        run: cargo build --release --target ${{ matrix.target }} -p drift-host -p drift-client
 
-      - name: Package macOS client
+      - name: Prepare standalone macOS executables
         shell: bash
         run: |
-          mkdir -p dist/${{ matrix.artifact }}
-          cp target/${{ matrix.target }}/release/drift-client dist/${{ matrix.artifact }}/
-          cp README.md dist/${{ matrix.artifact }}/
-          tar -C dist -czf ${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/drift-host dist/drift-host-macos-${{ matrix.arch }}
+          cp target/${{ matrix.target }}/release/drift-client dist/drift-client-macos-${{ matrix.arch }}
+          chmod +x dist/drift-host-macos-${{ matrix.arch }} dist/drift-client-macos-${{ matrix.arch }}
 
-      - name: Upload macOS client artifact
+      - name: Upload macOS host executable
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}.tar.gz
+          name: drift-host-macos-${{ matrix.arch }}
+          path: dist/drift-host-macos-${{ matrix.arch }}
 
-  build-linux-relay:
-    name: Build Linux iroh-relay bundle
+      - name: Upload macOS client executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: drift-client-macos-${{ matrix.arch }}
+          path: dist/drift-client-macos-${{ matrix.arch }}
+
+  build-linux-relay-container:
+    name: Build & Push Linux Relay Container (GHCR)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build iroh-relay binary
-        run: cargo install --locked iroh-relay --version 1.7.0 --features server --root ./relay-staging
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/drift-relay
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable={{startsWith(github.ref, 'refs/tags/v')}}
+            type=sha,prefix=sha-
 
-      - name: Package Linux relay bundle
+      - name: Build and push Linux relay image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/relay
+          file: deploy/relay/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Package Linux relay deployment config
         run: |
-          mkdir -p dist/drift-relay-linux-x86_64
-          cp relay-staging/bin/iroh-relay dist/drift-relay-linux-x86_64/
-          cp deploy/relay/relay.toml.example dist/drift-relay-linux-x86_64/
-          cp deploy/relay/drift-relay.service dist/drift-relay-linux-x86_64/
-          cp deploy/relay/docker-compose.yml dist/drift-relay-linux-x86_64/
-          tar -C dist -czf drift-relay-linux-x86_64.tar.gz drift-relay-linux-x86_64
+          mkdir -p dist/drift-relay-deploy
+          cp deploy/relay/Dockerfile dist/drift-relay-deploy/
+          cp deploy/relay/docker-compose.yml dist/drift-relay-deploy/
+          cp deploy/relay/relay.toml.example dist/drift-relay-deploy/
+          cp deploy/relay/drift-relay.service dist/drift-relay-deploy/
+          tar -C dist -czf drift-relay-deploy.tar.gz drift-relay-deploy
 
-      - name: Upload relay artifact
+      - name: Upload Linux relay deploy config
         uses: actions/upload-artifact@v7
         with:
-          name: drift-relay-linux-x86_64
-          path: drift-relay-linux-x86_64.tar.gz
+          name: drift-relay-deploy.tar.gz
+          path: drift-relay-deploy.tar.gz
 
   release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos-client, build-linux-relay]
+    needs: [build-windows, build-macos, build-linux-relay-container]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
