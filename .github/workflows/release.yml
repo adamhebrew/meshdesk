@@ -93,7 +93,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build iroh-relay binary
-        run: cargo install --locked iroh-relay --version 1.7.0 --root ./relay-staging
+        run: cargo install --locked iroh-relay --version 1.7.0 --features server --root ./relay-staging
 
       - name: Package Linux relay bundle
         run: |
