@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Result;
 use arboard::Clipboard;
 use bytes::Bytes;
 use drift_media::{
@@ -23,7 +24,9 @@ use drift_proto::{
     read_frame, write_audio_frame, write_frame, write_video_frame,
 };
 use drift_transport::{
+    config::AppConfig,
     format_ticket,
+    identity::parse_endpoint_id,
     path::{ActivePathKind, inspect_active_path},
 };
 use iroh::{
@@ -35,7 +38,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
 
-/// 本机被控端服务运行参数（可独立运行，也可与主控端共享同一个 iroh Endpoint 同时运行）。
+/// 本机被控端服务运行参数（支持通过内置 Web 控制台实时热更新）。
 #[derive(Debug, Clone)]
 pub struct HostRuntimeConfig {
     pub allow_peers: Arc<HashSet<EndpointId>>,
@@ -49,27 +52,51 @@ pub struct HostRuntimeConfig {
     pub default_bitrate_kbps: u32,
 }
 
+impl HostRuntimeConfig {
+    /// 从 `AppConfig` 构造热重载用的 `HostRuntimeConfig`。
+    pub fn from_app_config(app: &AppConfig) -> Result<Self> {
+        let hp = &app.host;
+        let mut allow_peers = HashSet::new();
+        for raw in &hp.allow_peers {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                allow_peers.insert(parse_endpoint_id(trimmed)?);
+            }
+        }
+        let token = hp
+            .access_token
+            .clone()
+            .or_else(|| app.access_token.clone())
+            .filter(|s| !s.is_empty())
+            .map(Arc::new);
+
+        Ok(Self {
+            allow_peers: Arc::new(allow_peers),
+            access_token: token,
+            transfer_dir: Arc::new(
+                hp.transfer_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("drift-shared")),
+            ),
+            enable_file_transfer: hp.file_transfer.unwrap_or(true),
+            allow_input: hp.allow_input.unwrap_or(true),
+            enable_clipboard: hp.clipboard.unwrap_or(true),
+            enable_audio: hp.audio.unwrap_or(true),
+            default_monitor: hp.monitor.unwrap_or(0),
+            default_bitrate_kbps: hp.bitrate_kbps.unwrap_or(4000),
+        })
+    }
+}
+
 /// 在给定 `iroh::Endpoint` 上挂载全套被控服务（桌面视频/控制 + 独立文件传输 + 独立实时音频）。
-pub fn spawn_host_router(endpoint: Endpoint, cfg: HostRuntimeConfig) -> Router {
+pub fn spawn_host_router(endpoint: Endpoint, cfg: Arc<RwLock<HostRuntimeConfig>>) -> Router {
     let session_handler = SessionHandler {
-        allow_peers: Arc::clone(&cfg.allow_peers),
-        access_token: cfg.access_token.clone(),
-        allow_input: cfg.allow_input,
-        enable_clipboard: cfg.enable_clipboard,
-        default_monitor: cfg.default_monitor,
-        default_bitrate_kbps: cfg.default_bitrate_kbps,
+        cfg: Arc::clone(&cfg),
     };
     let file_handler = FileTransferHandler {
-        allow_peers: Arc::clone(&cfg.allow_peers),
-        access_token: cfg.access_token.clone(),
-        transfer_dir: Arc::clone(&cfg.transfer_dir),
-        enabled: cfg.enable_file_transfer,
+        cfg: Arc::clone(&cfg),
     };
-    let audio_handler = AudioHandler {
-        allow_peers: cfg.allow_peers,
-        access_token: cfg.access_token,
-        enabled: cfg.enable_audio,
-    };
+    let audio_handler = AudioHandler { cfg };
 
     Router::builder(endpoint)
         .accept(ALPN, session_handler)
@@ -78,12 +105,13 @@ pub fn spawn_host_router(endpoint: Endpoint, cfg: HostRuntimeConfig) -> Router {
         .spawn()
 }
 
-/// 打印本机被控服务就绪信息（包含固定 EndpointId 与 Ticket，方便其他主控端接入）。
+/// 打印本机被控服务就绪信息（包含固定 EndpointId、Web 控制台地址与 Ticket）。
 pub fn print_host_banner(
     endpoint: &Endpoint,
     relay_url: Option<&RelayUrl>,
     cfg: &HostRuntimeConfig,
     mode_label: &str,
+    ui_url: Option<&str>,
 ) {
     let endpoint_id = endpoint.id();
     let ticket = format_ticket(endpoint);
@@ -95,13 +123,16 @@ pub fn print_host_banner(
         std::env::consts::ARCH
     );
     println!("Endpoint ID : {endpoint_id}");
+    if let Some(url) = ui_url {
+        println!("Web Console : {url}");
+    }
     if let Some(relay) = relay_url {
         println!("Custom Relay: {relay}");
     } else {
         println!("Relay Mode  : default (n0 public)");
     }
     if cfg.allow_peers.is_empty() {
-        println!("Allowlist   : open (use --allow-peer <ID> to restrict)");
+        println!("Allowlist   : open (use --allow-peer <ID> or Web Console to restrict)");
     } else {
         println!("Allowlist   : {} peer(s)", cfg.allow_peers.len());
     }
@@ -110,7 +141,7 @@ pub fn print_host_banner(
         if cfg.access_token.is_some() {
             "enabled"
         } else {
-            "disabled (use --access-token to require passphrase)"
+            "disabled (use --access-token or Web Console to require passphrase)"
         }
     );
     println!(
@@ -186,18 +217,14 @@ fn sanitize_filename(raw: &str) -> Result<String, String> {
 
 #[derive(Debug, Clone)]
 struct SessionHandler {
-    allow_peers: Arc<HashSet<EndpointId>>,
-    access_token: Option<Arc<String>>,
-    allow_input: bool,
-    enable_clipboard: bool,
-    default_monitor: usize,
-    default_bitrate_kbps: u32,
+    cfg: Arc<RwLock<HostRuntimeConfig>>,
 }
 
 impl ProtocolHandler for SessionHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let snap = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
         let peer_id = connection.remote_id();
-        if !self.allow_peers.is_empty() && !self.allow_peers.contains(&peer_id) {
+        if !snap.allow_peers.is_empty() && !snap.allow_peers.contains(&peer_id) {
             warn!(%peer_id, "rejected unauthorized peer not in allowlist");
             return Err(AcceptError::from_err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -283,7 +310,7 @@ impl ProtocolHandler for SessionHandler {
                     access_token,
                 } => {
                     if !verify_access_token(
-                        self.access_token.as_deref().map(String::as_str),
+                        snap.access_token.as_deref().map(String::as_str),
                         access_token.as_deref(),
                     ) {
                         warn!(%peer_id, "rejected StartStream: invalid or missing access token");
@@ -300,7 +327,7 @@ impl ProtocolHandler for SessionHandler {
                         continue;
                     }
 
-                    if self.enable_clipboard && !clipboard_started {
+                    if snap.enable_clipboard && !clipboard_started {
                         clipboard_started = true;
                         let clip_stop = Arc::clone(&stop_flag);
                         let clip_state = Arc::clone(&clipboard_state);
@@ -331,12 +358,12 @@ impl ProtocolHandler for SessionHandler {
                     let init_bitrate = if bitrate_kbps > 0 {
                         bitrate_kbps
                     } else {
-                        self.default_bitrate_kbps
+                        snap.default_bitrate_kbps
                     };
                     let target_monitor = if monitor_index > 0 {
                         monitor_index
                     } else {
-                        self.default_monitor
+                        snap.default_monitor
                     };
 
                     let monitors = match ScreenCapturer::list_monitors() {
@@ -383,7 +410,7 @@ impl ProtocolHandler for SessionHandler {
                         })
                         .await;
 
-                    if self.allow_input {
+                    if snap.allow_input {
                         let (tx, rx) = mpsc::sync_channel::<InputCommand>(256);
                         input_tx = Some(tx);
                         std::thread::Builder::new()
@@ -637,7 +664,7 @@ impl ProtocolHandler for SessionHandler {
                     force_idr.store(true, Ordering::Relaxed);
                 }
                 ControlMessage::ClipboardText { text } => {
-                    if stream_started && self.enable_clipboard {
+                    if stream_started && snap.enable_clipboard {
                         if let Err(err) = clipboard_state.apply_remote_text(text) {
                             debug!(%err, "failed to apply remote clipboard text");
                         }
@@ -670,16 +697,14 @@ impl ProtocolHandler for SessionHandler {
 /// 独立 QUIC 文件传输协议处理器（ALPN = `/drift/file/v1`）。
 #[derive(Debug, Clone)]
 struct FileTransferHandler {
-    allow_peers: Arc<HashSet<EndpointId>>,
-    access_token: Option<Arc<String>>,
-    transfer_dir: Arc<PathBuf>,
-    enabled: bool,
+    cfg: Arc<RwLock<HostRuntimeConfig>>,
 }
 
 impl ProtocolHandler for FileTransferHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let snap = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
         let peer_id = connection.remote_id();
-        if !self.allow_peers.is_empty() && !self.allow_peers.contains(&peer_id) {
+        if !snap.allow_peers.is_empty() && !snap.allow_peers.contains(&peer_id) {
             warn!(%peer_id, "rejected unauthorized file transfer peer");
             return Err(AcceptError::from_err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -697,11 +722,11 @@ impl ProtocolHandler for FileTransferHandler {
             }
         };
 
-        if !self.enabled {
+        if !snap.enable_file_transfer {
             let _ = write_frame(
                 &mut send,
                 &FileResponse::Error {
-                    message: "file transfer is disabled on host (--no-file-transfer)".to_string(),
+                    message: "file transfer is disabled on host".to_string(),
                 },
             )
             .await;
@@ -716,7 +741,7 @@ impl ProtocolHandler for FileTransferHandler {
             | FileRequest::List { access_token } => access_token.as_deref(),
         };
         if !verify_access_token(
-            self.access_token.as_deref().map(String::as_str),
+            snap.access_token.as_deref().map(String::as_str),
             provided_token,
         ) {
             warn!(%peer_id, "rejected file transfer: invalid access token");
@@ -734,7 +759,7 @@ impl ProtocolHandler for FileTransferHandler {
 
         match req {
             FileRequest::List { .. } => {
-                if let Err(err) = tokio::fs::create_dir_all(self.transfer_dir.as_ref()).await {
+                if let Err(err) = tokio::fs::create_dir_all(snap.transfer_dir.as_ref()).await {
                     let _ = write_frame(
                         &mut send,
                         &FileResponse::Error {
@@ -744,7 +769,7 @@ impl ProtocolHandler for FileTransferHandler {
                     .await;
                 } else {
                     let mut files = Vec::new();
-                    match tokio::fs::read_dir(self.transfer_dir.as_ref()).await {
+                    match tokio::fs::read_dir(snap.transfer_dir.as_ref()).await {
                         Ok(mut rd) => {
                             while let Ok(Some(entry)) = rd.next_entry().await {
                                 if let Ok(meta) = entry.metadata().await {
@@ -763,7 +788,7 @@ impl ProtocolHandler for FileTransferHandler {
                             let _ = write_frame(
                                 &mut send,
                                 &FileResponse::ListResult {
-                                    dir: self.transfer_dir.display().to_string(),
+                                    dir: snap.transfer_dir.display().to_string(),
                                     files,
                                 },
                             )
@@ -792,7 +817,7 @@ impl ProtocolHandler for FileTransferHandler {
                         return Ok(());
                     }
                 };
-                if let Err(err) = tokio::fs::create_dir_all(self.transfer_dir.as_ref()).await {
+                if let Err(err) = tokio::fs::create_dir_all(snap.transfer_dir.as_ref()).await {
                     let _ = write_frame(
                         &mut send,
                         &FileResponse::Error {
@@ -805,8 +830,8 @@ impl ProtocolHandler for FileTransferHandler {
                     return Ok(());
                 }
 
-                let final_path = self.transfer_dir.join(&safe_name);
-                let part_path = self.transfer_dir.join(format!("{safe_name}.drift.part"));
+                let final_path = snap.transfer_dir.join(&safe_name);
+                let part_path = snap.transfer_dir.join(format!("{safe_name}.drift.part"));
 
                 let mut file = match tokio::fs::File::create(&part_path).await {
                     Ok(f) => f,
@@ -911,7 +936,7 @@ impl ProtocolHandler for FileTransferHandler {
                         return Ok(());
                     }
                 };
-                let target_path = self.transfer_dir.join(&safe_name);
+                let target_path = snap.transfer_dir.join(&safe_name);
                 let mut file = match tokio::fs::File::open(&target_path).await {
                     Ok(f) => f,
                     Err(err) => {
@@ -1022,15 +1047,14 @@ impl ProtocolHandler for FileTransferHandler {
 /// 独立 QUIC 实时音频流协议处理器（ALPN = `/drift/audio/v1`）。
 #[derive(Debug, Clone)]
 struct AudioHandler {
-    allow_peers: Arc<HashSet<EndpointId>>,
-    access_token: Option<Arc<String>>,
-    enabled: bool,
+    cfg: Arc<RwLock<HostRuntimeConfig>>,
 }
 
 impl ProtocolHandler for AudioHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let snap = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
         let peer_id = connection.remote_id();
-        if !self.allow_peers.is_empty() && !self.allow_peers.contains(&peer_id) {
+        if !snap.allow_peers.is_empty() && !snap.allow_peers.contains(&peer_id) {
             warn!(%peer_id, "rejected unauthorized audio peer");
             return Err(AcceptError::from_err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -1048,11 +1072,11 @@ impl ProtocolHandler for AudioHandler {
             }
         };
 
-        if !self.enabled {
+        if !snap.enable_audio {
             let _ = write_frame(
                 &mut send,
                 &AudioStartResponse::Error {
-                    message: "audio streaming is disabled on host (--no-audio)".to_string(),
+                    message: "audio streaming is disabled on host".to_string(),
                 },
             )
             .await;
@@ -1062,7 +1086,7 @@ impl ProtocolHandler for AudioHandler {
         }
 
         if !verify_access_token(
-            self.access_token.as_deref().map(String::as_str),
+            snap.access_token.as_deref().map(String::as_str),
             req.access_token.as_deref(),
         ) {
             warn!(%peer_id, "rejected audio stream: invalid access token");

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -312,8 +312,17 @@ pub fn run_remote_desktop_gui(
 
                 // 若启用双端模式，在同一 Endpoint 上同步启动本机被控服务
                 let host_router = if let Some(hcfg) = host_service {
-                    print_host_banner(&endpoint, net_cfg.relay_url.as_ref(), &hcfg, "HOST+CLIENT");
-                    Some(spawn_host_router(endpoint.clone(), hcfg))
+                    print_host_banner(
+                        &endpoint,
+                        net_cfg.relay_url.as_ref(),
+                        &hcfg,
+                        "HOST+CLIENT",
+                        None,
+                    );
+                    Some(spawn_host_router(
+                        endpoint.clone(),
+                        Arc::new(RwLock::new(hcfg)),
+                    ))
                 } else {
                     None
                 };

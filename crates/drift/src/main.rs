@@ -1,17 +1,20 @@
 mod autostart;
 mod client_app;
 mod host_service;
+mod web_ui;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use clap::Parser;
 use drift_media::capture::ScreenCapturer;
 use drift_proto::{ALPN, ALPN_AUDIO, ALPN_FILE};
 use drift_transport::{
-    TransportConfig, bind_endpoint, config::load_app_config, identity::parse_endpoint_id,
+    TransportConfig, bind_endpoint,
+    config::{load_app_config, resolve_config_path},
+    identity::parse_endpoint_id,
 };
 use iroh::RelayUrl;
 use tracing::info;
@@ -22,8 +25,9 @@ use crate::client_app::{
 use crate::host_service::{HostRuntimeConfig, print_host_banner, spawn_host_router};
 
 /// drift 统一远控应用（Windows / macOS Apple Silicon）
-/// 同一个程序可同时作为被控端与主控端：
-/// - 不传 --peer-id / --ticket 且配置文件未指定目标时：自动以【被控端守护模式】运行；
+/// 同一个程序可同时作为被控端、主控端与本地 Web 配置控制台：
+/// - 不传 --peer-id / --ticket 且配置文件未指定目标时：启动【本机被控服务 + 本地 Web 配置控制台】并自动打开浏览器；
+/// - 传 --host-only 时：以静默被控守护模式运行（同时提供本地 Web 控制台但不自动弹出浏览器，适合开机自启）；
 /// - 传入 --peer-id / --ticket（或在 drift.toml 中配置）时：默认以【被控+主控双端模式】运行，
 ///   在同一 EndpointId 上同时允许他人连接本机并打开远控窗口连接远端（传 --no-host 可仅作主控端）。
 #[derive(Debug, Parser)]
@@ -33,13 +37,25 @@ struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// 仅作为被控端运行（即使 drift.toml 中配置了 client.peer_id 也不打开主控窗口，适合开机后台自启）
+    /// 仅作为被控端运行（即使 drift.toml 中配置了 client.peer_id 也不打开主控窗口，且不自动弹出浏览器，适合开机后台自启）
     #[arg(long, default_value_t = false, conflicts_with = "no_host")]
     host_only: bool,
 
     /// 仅作为主控端运行（连接远端时不对外暴露本机桌面/文件/音频服务）
     #[arg(long, default_value_t = false, conflicts_with = "host_only")]
     no_host: bool,
+
+    /// 内置本地 Web 配置控制台端口（仅监听 127.0.0.1，默认 17600，占用时自动分配空闲端口）
+    #[arg(long, env = "DRIFT_UI_PORT", default_value_t = 17600)]
+    ui_port: u16,
+
+    /// 禁用内置本地 Web 配置控制台
+    #[arg(long, default_value_t = false)]
+    no_ui: bool,
+
+    /// 启动本地 Web 配置控制台时不自动打开系统默认浏览器
+    #[arg(long, default_value_t = false)]
+    no_browser: bool,
 
     /// 安装并启动本机开机后台自启（以 --host-only 在交互式桌面会话静默运行）
     #[arg(long, default_value_t = false, conflicts_with_all = ["uninstall_autostart", "autostart_status"])]
@@ -203,7 +219,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let config_path = resolve_config_path(args.config.as_deref());
     let file_cfg = load_app_config(args.config.as_deref())?;
+    let initial_app_cfg = file_cfg.clone();
     let hp = file_cfg.host;
     let cp = file_cfg.client;
 
@@ -300,15 +318,19 @@ fn main() -> Result<()> {
         return rt.block_on(run_diagnostic_mode(client_cfg));
     }
 
-    // 3) 纯被控端守护模式（指定 --host-only，或未提供任何远端连接目标）
+    // 3) 被控端守护 + 本地 Web 配置控制台模式（指定 --host-only，或未提供远端连接目标）
     let has_remote_target = client_cfg.ticket.is_some() || client_cfg.peer_id.is_some();
     if args.host_only || !has_remote_target {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
+        let explicit_config = args.config;
+        let ui_port = args.ui_port;
+        let no_ui = args.no_ui;
+        let auto_open_browser = !args.host_only && !args.no_browser && !no_ui;
         return rt.block_on(async move {
             let transport_cfg = TransportConfig {
-                key_path: Some(key_path),
+                key_path: Some(key_path.clone()),
                 relay_url: relay_url.clone(),
                 enable_n0_discovery: args.enable_n0_discovery,
                 alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()],
@@ -316,11 +338,44 @@ fn main() -> Result<()> {
             let endpoint = bind_endpoint(&transport_cfg).await?;
             endpoint.online().await;
 
-            print_host_banner(&endpoint, relay_url.as_ref(), &host_cfg, "HOST");
-            let router = spawn_host_router(endpoint, host_cfg);
+            let shared_host_cfg = Arc::new(RwLock::new(host_cfg.clone()));
+            let ui_info = if !no_ui {
+                match web_ui::spawn_web_ui_server(
+                    ui_port,
+                    endpoint.clone(),
+                    Arc::clone(&shared_host_cfg),
+                    initial_app_cfg,
+                    config_path,
+                    explicit_config,
+                    relay_url.clone(),
+                    key_path,
+                    "HOST".to_string(),
+                )
+                .await
+                {
+                    Ok((url, handle)) => Some((url, handle)),
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to start embedded Web Console; continuing without UI");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let ui_url_ref = ui_info.as_ref().map(|(u, _)| u.as_str());
+            print_host_banner(&endpoint, relay_url.as_ref(), &host_cfg, "HOST", ui_url_ref);
+            let router = spawn_host_router(endpoint, shared_host_cfg);
+
+            if auto_open_browser && let Some(url) = ui_url_ref {
+                web_ui::open_in_browser(url);
+            }
 
             tokio::signal::ctrl_c().await?;
             info!("shutting down drift...");
+            if let Some((_, handle)) = ui_info {
+                handle.abort();
+            }
             router.shutdown().await?;
             Ok(())
         });

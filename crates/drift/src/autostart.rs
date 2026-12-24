@@ -1,12 +1,23 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 
 #[cfg(target_os = "windows")]
 const WINDOWS_TASK_NAME: &str = "DriftHostAutoStart";
 
 #[cfg(target_os = "macos")]
 const MACOS_LABEL: &str = "com.drift.host";
+
+/// 结构化开机后台自启状态（供 CLI 与内置 Web 控制台共用）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AutostartStatusInfo {
+    pub supported: bool,
+    pub installed: bool,
+    pub running: bool,
+    pub state: String,
+    pub detail: String,
+}
 
 /// 安装并立即启动开机后台自启（以 `--host-only` 在交互式图形会话静默运行）。
 pub fn install_autostart(config_path: Option<&PathBuf>) -> Result<()> {
@@ -49,20 +60,36 @@ pub fn uninstall_autostart() -> Result<()> {
     }
 }
 
-/// 查询当前开机后台自启安装与运行状态。
-pub fn autostart_status() -> Result<()> {
+/// 查询结构化的开机后台自启状态。
+pub fn query_autostart_status() -> Result<AutostartStatusInfo> {
     #[cfg(target_os = "windows")]
     {
-        status_windows()
+        query_status_windows()
     }
     #[cfg(target_os = "macos")]
     {
-        status_macos()
+        query_status_macos()
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        bail!("built-in autostart is only supported on Windows and macOS");
+        Ok(AutostartStatusInfo {
+            supported: false,
+            installed: false,
+            running: false,
+            state: "不支持".to_string(),
+            detail: "内置自启仅支持 Windows 与 macOS".to_string(),
+        })
     }
+}
+
+/// 查询当前开机后台自启安装与运行状态（CLI 输出）。
+pub fn autostart_status() -> Result<()> {
+    let info = query_autostart_status()?;
+    println!("后台自启状态：{}", info.state);
+    if !info.detail.is_empty() {
+        println!("{}", info.detail);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -130,7 +157,7 @@ fn install_windows(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
-            "注册 Windows 后台自启任务失败（请确认以【管理员身份】运行终端）：\n{}",
+            "注册 Windows 后台自启任务失败（请确认以【管理员身份】运行）：\n{}",
             stderr.trim()
         );
     }
@@ -178,7 +205,7 @@ fn uninstall_windows() -> Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn status_windows() -> Result<()> {
+fn query_status_windows() -> Result<AutostartStatusInfo> {
     use std::process::Command;
 
     let script = format!(
@@ -194,12 +221,24 @@ fn status_windows() -> Result<()> {
 
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text == "NOT_INSTALLED" || text.is_empty() {
-        println!("Windows 后台自启状态：未安装（运行 --install-autostart 开启）");
+        Ok(AutostartStatusInfo {
+            supported: true,
+            installed: false,
+            running: false,
+            state: "未安装".to_string(),
+            detail: format!("计划任务 {WINDOWS_TASK_NAME} 尚未注册"),
+        })
     } else {
-        let state = text.strip_prefix("INSTALLED|").unwrap_or(&text);
-        println!("Windows 后台自启状态：已安装 | 任务名称={WINDOWS_TASK_NAME} | 状态={state}");
+        let raw_state = text.strip_prefix("INSTALLED|").unwrap_or(&text);
+        let running = raw_state.eq_ignore_ascii_case("Running");
+        Ok(AutostartStatusInfo {
+            supported: true,
+            installed: true,
+            running,
+            state: format!("已安装 ({raw_state})"),
+            detail: format!("Windows 计划任务：{WINDOWS_TASK_NAME}"),
+        })
     }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -360,13 +399,18 @@ fn uninstall_macos() -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn status_macos() -> Result<()> {
+fn query_status_macos() -> Result<AutostartStatusInfo> {
     use std::process::Command;
 
     let (plist_path, log_dir) = macos_paths()?;
     if !plist_path.exists() {
-        println!("macOS 后台自启状态：未安装（运行 --install-autostart 开启）");
-        return Ok(());
+        return Ok(AutostartStatusInfo {
+            supported: true,
+            installed: false,
+            running: false,
+            state: "未安装".to_string(),
+            detail: format!("LaunchAgent ({MACOS_LABEL}) 尚未安装"),
+        });
     }
 
     let uid = macos_uid()?;
@@ -376,14 +420,20 @@ fn status_macos() -> Result<()> {
         .output()
         .context("failed to run launchctl print")?;
 
-    let state = if out.status.success() {
-        "已加载运行中"
-    } else {
-        "已安装但未加载"
-    };
-    println!("macOS 后台自启状态：{state}");
-    println!("服务标签 : {MACOS_LABEL}");
-    println!("配置文件 : {}", plist_path.display());
-    println!("日志目录 : {}", log_dir.display());
-    Ok(())
+    let running = out.status.success();
+    Ok(AutostartStatusInfo {
+        supported: true,
+        installed: true,
+        running,
+        state: if running {
+            "已安装并运行中".to_string()
+        } else {
+            "已安装但未加载".to_string()
+        },
+        detail: format!(
+            "Plist: {} | 日志: {}",
+            plist_path.display(),
+            log_dir.display()
+        ),
+    })
 }

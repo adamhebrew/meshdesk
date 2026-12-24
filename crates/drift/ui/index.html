@@ -1,0 +1,1429 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>drift · 统一远控配置台</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-elev: #111827;
+      --bg-card: #151e2e;
+      --bg-input: #0e1522;
+      --border: #233047;
+      --border-focus: #3b82f6;
+      --text: #e5edf7;
+      --text-muted: #8ea0b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.15);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --radius: 12px;
+      --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 248px 1fr;
+      min-height: 100vh;
+    }
+
+    /* Sidebar */
+    .sidebar {
+      background: var(--bg-elev);
+      border-right: 1px solid var(--border);
+      padding: 22px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 4px 8px;
+    }
+
+    .brand-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #3b82f6 0%, #06b6d4 100%);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 18px;
+      color: #fff;
+      box-shadow: 0 4px 14px rgba(59, 130, 246, 0.35);
+    }
+
+    .brand-title {
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .nav {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .nav-btn {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid transparent;
+      border-radius: 9px;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: all 0.15s ease;
+    }
+
+    .nav-btn:hover {
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text);
+    }
+
+    .nav-btn.active {
+      background: rgba(59, 130, 246, 0.14);
+      border-color: rgba(59, 130, 246, 0.35);
+      color: #93c5fd;
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding: 12px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .status-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      margin-right: 6px;
+      box-shadow: 0 0 8px var(--green);
+    }
+
+    /* Main Content */
+    .main {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(11, 15, 23, 0.86);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .topbar-left h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+    }
+
+    .topbar-left p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .dirty-pill {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--amber-bg);
+      color: var(--amber);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .dirty-pill.show { display: inline-flex; }
+
+    .content {
+      padding: 24px 28px 60px;
+      max-width: 1040px;
+      width: 100%;
+    }
+
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .card-desc {
+      margin: 3px 0 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+
+    .field:last-child { margin-bottom: 0; }
+
+    .field label {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .field-hint {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    input[type="text"],
+    input[type="password"],
+    input[type="number"],
+    select,
+    textarea {
+      width: 100%;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      color: var(--text);
+      font-size: 13.5px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--border-focus);
+    }
+
+    .mono { font-family: var(--mono); font-size: 12.5px; }
+
+    .input-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .input-row > input, .input-row > select { flex: 1; }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.15s ease;
+    }
+
+    .btn:hover { background: #1d283a; border-color: #354764; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+
+    .btn-success {
+      background: var(--green);
+      border-color: var(--green);
+      color: #06281e;
+      font-weight: 600;
+    }
+    .btn-success:hover { filter: brightness(1.06); }
+
+    .btn-danger {
+      background: var(--red-bg);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }
+    .btn-danger:hover { background: rgba(239, 68, 68, 0.24); }
+
+    /* Switches */
+    .switch-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 11px 14px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      margin-bottom: 10px;
+    }
+
+    .switch-row:last-child { margin-bottom: 0; }
+    .switch-title { font-size: 13.5px; font-weight: 500; }
+    .switch-sub { font-size: 12px; color: var(--text-muted); }
+
+    .toggle {
+      position: relative;
+      display: inline-block;
+      width: 42px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+    .toggle input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute;
+      inset: 0;
+      background: #2b3952;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+    .slider:before {
+      content: "";
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      left: 3px;
+      bottom: 3px;
+      background: #fff;
+      border-radius: 50%;
+      transition: 0.2s;
+    }
+    .toggle input:checked + .slider { background: var(--accent); }
+    .toggle input:checked + .slider:before { transform: translateX(18px); }
+
+    /* Badges & Tags */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: rgba(59, 130, 246, 0.16);
+      color: #93c5fd;
+    }
+    .badge-green { background: var(--green-bg); color: #6ee7b7; }
+    .badge-amber { background: var(--amber-bg); color: #fcd34d; }
+    .badge-red { background: var(--red-bg); color: #fca5a5; }
+
+    .copy-box {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .copy-val {
+      flex: 1;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      word-break: break-all;
+      color: #cbd5e1;
+      max-height: 64px;
+      overflow-y: auto;
+    }
+
+    .peer-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .peer-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+
+    .peer-tag button {
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      font-size: 14px;
+      padding: 0 2px;
+    }
+    .peer-tag button:hover { color: var(--red); }
+
+    .range-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .range-wrap input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .range-val {
+      min-width: 82px;
+      text-align: right;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: #93c5fd;
+    }
+
+    .result-box {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: 9px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      display: none;
+    }
+    .result-box.show { display: block; }
+
+    .file-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+      font-size: 13px;
+    }
+    .file-table th, .file-table td {
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+    .file-table th { color: var(--text-muted); font-weight: 500; }
+
+    pre.toml-view {
+      margin: 0;
+      padding: 14px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      color: #cbd5e1;
+      max-height: 420px;
+    }
+
+    .toast {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      z-index: 100;
+      padding: 12px 16px;
+      border-radius: 10px;
+      background: #1e293b;
+      border: 1px solid var(--border);
+      color: var(--text);
+      box-shadow: var(--shadow);
+      max-width: 420px;
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: all 0.2s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.ok { border-color: rgba(16, 185, 129, 0.55); }
+    .toast.warn { border-color: rgba(245, 158, 11, 0.6); }
+    .toast.err { border-color: rgba(239, 68, 68, 0.6); }
+
+    @media (max-width: 860px) {
+      .layout { grid-template-columns: 1fr; }
+      .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">d</div>
+        <div>
+          <div class="brand-title">drift</div>
+          <div class="brand-sub" id="brandVersion">v0.1.0 · 统一远控配置台</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="overview">⚡ 概览与快捷连接</button>
+        <button class="nav-btn" data-tab="network">🌐 公共网络与安全</button>
+        <button class="nav-btn" data-tab="host">🖥️ 本机被控服务</button>
+        <button class="nav-btn" data-tab="client">🎮 主控画面与交互</button>
+        <button class="nav-btn" data-tab="system">⚙️ 开机自启与配置</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div><span class="status-dot"></span><strong id="sidebarMode">HOST</strong> 运行中</div>
+        <div style="margin-top:6px;" id="sidebarOs">检测中...</div>
+        <div style="margin-top:4px;word-break:break-all;" id="sidebarCfgPath">drift.toml</div>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="pageHeading">概览与快捷连接</h1>
+          <p id="pageSubheading">所有配置项均可在前端实时修改并持久化保存至 drift.toml</p>
+        </div>
+        <div class="topbar-actions">
+          <span class="dirty-pill" id="dirtyPill">● 有未保存修改</span>
+          <button class="btn" id="btnReload">刷新状态</button>
+          <button class="btn btn-primary" id="btnSave">保存配置</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- TAB 1: Overview & Quick Connect -->
+        <section class="tab-panel active" id="tab-overview">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">本机节点身份</h2>
+                <p class="card-desc">将 Endpoint ID 或 Ticket 提供给主控端即可连接本机</p>
+              </div>
+              <span class="badge badge-green" id="relayBadge">中继：加载中</span>
+            </div>
+
+            <div class="field">
+              <label>本机固定 Endpoint ID</label>
+              <div class="copy-box">
+                <div class="copy-val" id="valEndpointId">加载中...</div>
+                <button class="btn" onclick="copyText('valEndpointId', 'Endpoint ID')">复制 ID</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>完整连接 Ticket（含节点公钥与中继信息）</label>
+              <div class="copy-box">
+                <div class="copy-val" id="valTicket">加载中...</div>
+                <button class="btn" onclick="copyText('valTicket', 'Ticket')">复制 Ticket</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">发起远程控制 / 连通性探测</h2>
+                <p class="card-desc">输入远端 Endpoint ID 或 Ticket，直接拉起独立远控桌面窗口（本机被控服务不受影响）</p>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>远端目标（Endpoint ID 或完整 Ticket）</label>
+              <div class="input-row">
+                <input type="text" id="quickTarget" class="mono" placeholder="输入远端 Endpoint ID 或 Ticket（默认同步主控配置中的 peer_id）" />
+                <button class="btn btn-success" id="btnQuickConnect">🚀 连接远端桌面</button>
+              </div>
+            </div>
+
+            <div class="input-row" style="margin-top: 10px; flex-wrap: wrap;">
+              <button class="btn" id="btnQuickPing">📡 探测连通性与打洞延迟</button>
+              <button class="btn" id="btnQuickFiles">📁 查看远端共享文件</button>
+              <span class="field-hint">提示：远控窗口内按 <code class="mono">右Ctrl+1..4</code> 切屏、<code class="mono">右Ctrl+S</code> 截图、<code class="mono">右Ctrl+V</code> 仅观看、<code class="mono">右Ctrl+M</code> 静音</span>
+            </div>
+
+            <div class="result-box" id="quickResult"></div>
+          </div>
+        </section>
+
+        <!-- TAB 2: Common Network & Security -->
+        <section class="tab-panel" id="tab-network">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">公共网络与身份配置（顶层配置）</h2>
+                <p class="card-desc">同时作用于本机被控服务与主控连接；修改中继地址或私钥路径后需重启 drift 生效</p>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>自建中继地址（relay_url）</label>
+              <input type="text" id="cfgRelayUrl" class="mono" placeholder="留空则使用默认公共中继，或填写中继容器发布的 URL" />
+              <div class="field-hint">填写自建 Linux iroh-relay 地址后将自动启用严格私有模式（不外连公共发现服务）</div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label>节点私钥路径（key_path）</label>
+                <input type="text" id="cfgKeyPath" class="mono" placeholder="drift.key" />
+                <div class="field-hint">决定本机固定不变的 Endpoint ID，默认当前目录 drift.key</div>
+              </div>
+
+              <div class="field">
+                <label>全局会话访问口令（access_token）</label>
+                <div class="input-row">
+                  <input type="password" id="cfgAccessToken" class="mono" placeholder="留空表示不启用口令校验" />
+                  <button class="btn" type="button" onclick="toggleSecret('cfgAccessToken', this)">显示</button>
+                  <button class="btn" type="button" onclick="genSecret('cfgAccessToken')">随机生成</button>
+                </div>
+                <div class="field-hint">被控校验与主控连接默认共用；也可在各自页面单独覆盖</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: Host Config -->
+        <section class="tab-panel" id="tab-host">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">本机被控服务能力（[host]）</h2>
+                <p class="card-desc">保存后立即对新接入的远控连接热生效，无需重启进程</p>
+              </div>
+              <span class="badge badge-green">支持即时热重载</span>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">主控时同时开启本机被控服务（host.enabled）</div>
+                <div class="switch-sub">开启后在同一 Endpoint ID 上支持双向互控；关闭则启动主控窗口时不暴露本机桌面</div>
+              </div>
+              <label class="toggle"><input type="checkbox" id="hostEnabled" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">允许远端键鼠输入控制（host.allow_input）</div>
+                <div class="switch-sub">关闭后所有连入本机的客户端仅能观看画面，无法操作鼠标键盘</div>
+              </div>
+              <label class="toggle"><input type="checkbox" id="hostAllowInput" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">启用独立 QUIC 文件传输服务（host.file_transfer）</div>
+                <div class="switch-sub">允许远端在下方指定的共享目录内上传、下载与浏览文件（带 CRC32 校验）</div>
+              </div>
+              <label class="toggle"><input type="checkbox" id="hostFileTransfer" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">启用双向剪贴板同步（host.clipboard）</div>
+                <div class="switch-sub">自动同步本机与远端的文本剪贴板内容</div>
+              </div>
+              <label class="toggle"><input type="checkbox" id="hostClipboard" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">启用实时音频采集回传（host.audio）</div>
+                <div class="switch-sub">Windows 使用 WASAPI 回环零配置采集系统声音；macOS 采集默认音频输入</div>
+              </div>
+              <label class="toggle"><input type="checkbox" id="hostAudio" /><span class="slider"></span></label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">画面、目录与访问白名单</h2>
+              </div>
+              <button class="btn" id="btnRefreshMonitors">刷新本机显示器</button>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label>默认共享显示器（host.monitor）</label>
+                <select id="hostMonitor"></select>
+              </div>
+
+              <div class="field">
+                <label>文件传输共享目录（host.transfer_dir）</label>
+                <input type="text" id="hostTransferDir" class="mono" placeholder="drift-shared" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label>默认最大编码码率（host.bitrate_kbps）</label>
+              <div class="range-wrap">
+                <input type="range" id="hostBitrateRange" min="500" max="20000" step="250" />
+                <input type="number" id="hostBitrate" min="500" max="50000" step="100" style="width:110px;" />
+                <span class="range-val">kbps</span>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>被控端独立访问口令覆盖（host.access_token，可选）</label>
+              <div class="input-row">
+                <input type="password" id="hostAccessToken" class="mono" placeholder="留空则沿用公共配置中的 access_token" />
+                <button class="btn" type="button" onclick="toggleSecret('hostAccessToken', this)">显示</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>允许接入的 Endpoint ID 白名单（host.allow_peers）</label>
+              <div class="input-row">
+                <input type="text" id="newAllowPeer" class="mono" placeholder="粘贴允许连入本机的远端 Endpoint ID，点击添加" />
+                <button class="btn" type="button" id="btnAddPeer">添加白名单</button>
+              </div>
+              <div class="field-hint">白名单为空时表示不限制来源（建议配合 access_token 使用）</div>
+              <div class="peer-list" id="allowPeersList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: Client Config -->
+        <section class="tab-panel" id="tab-client">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">主控端连接与画面参数（[client]）</h2>
+                <p class="card-desc">配置默认连接的远端节点、编码分辨率、帧率与交互偏好</p>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label>默认远端 Endpoint ID（client.peer_id）</label>
+                <input type="text" id="clientPeerId" class="mono" placeholder="留空则启动 drift 时默认仅运行本机被控与控制台" />
+              </div>
+
+              <div class="field">
+                <label>主控端独立访问口令覆盖（client.access_token，可选）</label>
+                <div class="input-row">
+                  <input type="password" id="clientAccessToken" class="mono" placeholder="留空则沿用公共配置中的 access_token" />
+                  <button class="btn" type="button" onclick="toggleSecret('clientAccessToken', this)">显示</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label>最大编码宽度（client.max_width）</label>
+                <select id="clientMaxWidth">
+                  <option value="0">0（远端原生分辨率）</option>
+                  <option value="1280">1280 px（流畅均衡，推荐）</option>
+                  <option value="1600">1600 px（高清）</option>
+                  <option value="1920">1920 px（1080p 全高清）</option>
+                  <option value="2560">2560 px（2K 超清）</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label>远端目标显示器编号（client.monitor）</label>
+                <input type="number" id="clientMonitor" min="0" max="15" step="1" />
+                <div class="field-hint">0 表示远端主屏，远控窗口中可按 右Ctrl+1..4 实时切换</div>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>目标帧率（client.fps）</label>
+              <div class="range-wrap">
+                <input type="range" id="clientFpsRange" min="5" max="60" step="1" />
+                <input type="number" id="clientFps" min="5" max="60" step="1" style="width:90px;" />
+                <span class="range-val">FPS</span>
+              </div>
+            </div>
+
+            <div class="field">
+              <label>初始码率上限（client.bitrate_kbps）</label>
+              <div class="range-wrap">
+                <input type="range" id="clientBitrateRange" min="500" max="20000" step="250" />
+                <input type="number" id="clientBitrate" min="500" max="50000" step="100" style="width:110px;" />
+                <span class="range-val">kbps</span>
+              </div>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">主控默认仅观看模式（client.view_only）</div>
+                <div class="switch-sub">开启后不向远端发送鼠标与键盘事件（窗口内可按 右Ctrl+V 随时切换）</div>
+              </div>
+              <label class="toggle"><input type="checkbox" id="clientViewOnly" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">启用主控端双向剪贴板（client.clipboard）</div>
+                <div class="switch-sub">本地复制文本自动同步至远端，远端复制文本自动回传本机</div>
+              </div>
+              <label class="toggle"><input type="checkbox" id="clientClipboard" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">启用主控端远程音频播放（client.audio）</div>
+                <div class="switch-sub">接收并播放远端实时回传的声音（窗口内可按 右Ctrl+M 静音）</div>
+              </div>
+              <label class="toggle"><input type="checkbox" id="clientAudio" /><span class="slider"></span></label>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <div class="switch-title">断线自动重连（client.auto_reconnect）</div>
+                <div class="switch-sub">网络波动或远端短暂重启时自动指数退避重连</div>
+              </div>
+              <label class="toggle"><input type="checkbox" id="clientAutoReconnect" /><span class="slider"></span></label>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: System Autostart & TOML -->
+        <section class="tab-panel" id="tab-system">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">本机开机后台自启控制</h2>
+                <p class="card-desc">由 drift 内置管理，在用户交互式桌面会话中静默运行 --host-only 被控服务</p>
+              </div>
+              <span class="badge" id="autostartBadge">检测中</span>
+            </div>
+
+            <div class="field">
+              <div class="field-hint" id="autostartDetail">正在读取系统自启状态...</div>
+            </div>
+
+            <div class="input-row" style="margin-top: 12px;">
+              <button class="btn btn-primary" id="btnInstallAutostart">开启并立即启动后台自启</button>
+              <button class="btn btn-danger" id="btnUninstallAutostart">停止并卸载后台自启</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">drift.toml 配置文件预览</h2>
+                <p class="card-desc" id="tomlPathLabel">./drift.toml</p>
+              </div>
+              <div class="input-row">
+                <button class="btn" id="btnRefreshToml">刷新预览</button>
+                <button class="btn" onclick="copyText('tomlPreview', 'drift.toml')">复制 TOML</button>
+              </div>
+            </div>
+            <pre class="toml-view" id="tomlPreview">加载中...</pre>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const TAB_META = {
+      overview: ['概览与快捷连接', '查看本机节点身份、发起远程桌面连接或探测 NAT 打洞状态'],
+      network: ['公共网络与安全', '配置自建 iroh-relay 中继、持久化私钥与全局会话访问口令'],
+      host: ['本机被控服务', '自定义本机共享权限、默认显示器、码率与来源白名单（保存即热生效）'],
+      client: ['主控画面与交互', '配置主控连接的默认远端目标、分辨率、帧率、音频与剪贴板'],
+      system: ['开机自启与配置', '一键管理操作系统开机后台自启，并查看持久化 drift.toml'],
+    };
+
+    let state = null;
+    let allowPeers = [];
+    let isDirty = false;
+    let toastTimer = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg, type = 'ok') {
+      const el = $('toast');
+      el.textContent = msg;
+      el.className = `toast show ${type}`;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 4200);
+    }
+
+    function markDirty(dirty = true) {
+      isDirty = dirty;
+      $('dirtyPill').classList.toggle('show', dirty);
+    }
+
+    function copyText(elId, label) {
+      const txt = $(elId).textContent.trim();
+      if (!txt) return;
+      navigator.clipboard.writeText(txt)
+        .then(() => showToast(`已复制 ${label} 到剪贴板`))
+        .catch(() => showToast('复制失败，请手动选中复制', 'warn'));
+    }
+
+    function toggleSecret(inputId, btn) {
+      const el = $(inputId);
+      if (el.type === 'password') {
+        el.type = 'text';
+        btn.textContent = '隐藏';
+      } else {
+        el.type = 'password';
+        btn.textContent = '显示';
+      }
+    }
+
+    function genSecret(inputId) {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
+      const arr = new Uint32Array(24);
+      crypto.getRandomValues(arr);
+      let out = '';
+      for (const v of arr) out += chars[v % chars.length];
+      const el = $(inputId);
+      el.value = out;
+      el.type = 'text';
+      markDirty(true);
+      showToast('已生成 24 位随机强口令，记得点击右上角【保存配置】', 'warn');
+    }
+
+    function formatBytes(bytes) {
+      if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(2) + ' GiB';
+      if (bytes >= 1048576) return (bytes / 1048576).toFixed(2) + ' MiB';
+      if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB';
+      return bytes + ' B';
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function renderAllowPeers() {
+      const box = $('allowPeersList');
+      if (!allowPeers.length) {
+        box.innerHTML = '<span class="field-hint">当前未设置白名单（允许任意持有正确口令的节点连接）</span>';
+        return;
+      }
+      box.innerHTML = allowPeers.map((peer, idx) => `
+        <span class="peer-tag">
+          <span>${escapeHtml(peer)}</span>
+          <button type="button" title="移除" onclick="removePeer(${idx})">×</button>
+        </span>
+      `).join('');
+    }
+
+    window.removePeer = function(idx) {
+      allowPeers.splice(idx, 1);
+      renderAllowPeers();
+      markDirty(true);
+    };
+
+    function populateMonitors(monitors, selectedIdx) {
+      const sel = $('hostMonitor');
+      if (!monitors || !monitors.length) {
+        sel.innerHTML = '<option value="0">[0] 默认主显示器</option>';
+        return;
+      }
+      sel.innerHTML = monitors.map((m) =>
+        `<option value="${m.index}">[${m.index}] ${escapeHtml(m.name)} (${m.width}×${m.height})${m.is_primary ? ' · 主屏' : ''}</option>`
+      ).join('');
+      sel.value = String(selectedIdx ?? 0);
+      if (!sel.value && monitors.length) sel.value = String(monitors[0].index);
+    }
+
+    function renderAutostart(info) {
+      const badge = $('autostartBadge');
+      const detail = $('autostartDetail');
+      badge.textContent = info.state || '未知';
+      badge.className = 'badge ' + (info.running ? 'badge-green' : info.installed ? 'badge-amber' : '');
+      detail.textContent = info.detail || '';
+      $('btnInstallAutostart').disabled = !info.supported;
+      $('btnUninstallAutostart').disabled = !info.supported || !info.installed;
+    }
+
+    function applyStateToForm(data) {
+      state = data;
+      const cfg = data.config || {};
+      const host = cfg.host || {};
+      const client = cfg.client || {};
+
+      $('brandVersion').textContent = `v${data.version} · 统一远控配置台`;
+      $('sidebarMode').textContent = data.mode;
+      $('sidebarOs').textContent = `${data.os} / ${data.arch}`;
+      $('sidebarCfgPath').textContent = data.config_path;
+      $('tomlPathLabel').textContent = data.config_path;
+
+      $('valEndpointId').textContent = data.endpoint_id;
+      $('valTicket').textContent = data.ticket;
+
+      const relayBadge = $('relayBadge');
+      if (data.active_relay_url) {
+        relayBadge.textContent = `私有中继：${data.active_relay_url}`;
+        relayBadge.className = 'badge badge-green';
+      } else {
+        relayBadge.textContent = '中继：n0 公共中继';
+        relayBadge.className = 'badge';
+      }
+
+      // Common
+      $('cfgRelayUrl').value = cfg.relay_url || '';
+      $('cfgKeyPath').value = cfg.key_path || 'drift.key';
+      $('cfgAccessToken').value = cfg.access_token || '';
+
+      // Host
+      $('hostEnabled').checked = host.enabled ?? true;
+      $('hostAllowInput').checked = host.allow_input ?? true;
+      $('hostFileTransfer').checked = host.file_transfer ?? true;
+      $('hostClipboard').checked = host.clipboard ?? true;
+      $('hostAudio').checked = host.audio ?? true;
+      $('hostTransferDir').value = host.transfer_dir || 'drift-shared';
+      $('hostBitrate').value = host.bitrate_kbps ?? 4000;
+      $('hostBitrateRange').value = Math.min(20000, Math.max(500, host.bitrate_kbps ?? 4000));
+      $('hostAccessToken').value = host.access_token || '';
+      populateMonitors(data.monitors, host.monitor ?? 0);
+      allowPeers = Array.isArray(host.allow_peers) ? [...host.allow_peers] : [];
+      renderAllowPeers();
+
+      // Client
+      $('clientPeerId').value = client.peer_id || '';
+      if (!$('quickTarget').value && client.peer_id) {
+        $('quickTarget').value = client.peer_id;
+      }
+      $('clientAccessToken').value = client.access_token || '';
+      const mw = client.max_width ?? 1280;
+      const mwSel = $('clientMaxWidth');
+      if (![...mwSel.options].some((o) => Number(o.value) === mw)) {
+        const opt = document.createElement('option');
+        opt.value = String(mw);
+        opt.textContent = `${mw} px（自定义）`;
+        mwSel.appendChild(opt);
+      }
+      mwSel.value = String(mw);
+      $('clientMonitor').value = client.monitor ?? 0;
+      const fps = client.fps ?? 30;
+      $('clientFps').value = fps;
+      $('clientFpsRange').value = fps;
+      const cbr = client.bitrate_kbps ?? 4000;
+      $('clientBitrate').value = cbr;
+      $('clientBitrateRange').value = Math.min(20000, Math.max(500, cbr));
+      $('clientViewOnly').checked = client.view_only ?? false;
+      $('clientClipboard').checked = client.clipboard ?? true;
+      $('clientAudio').checked = client.audio ?? true;
+      $('clientAutoReconnect').checked = client.auto_reconnect ?? true;
+
+      renderAutostart(data.autostart);
+      markDirty(false);
+    }
+
+    function collectConfigFromForm() {
+      const optStr = (id) => {
+        const v = $(id).value.trim();
+        return v ? v : null;
+      };
+      const num = (id, fallback) => {
+        const v = parseInt($(id).value, 10);
+        return Number.isFinite(v) ? v : fallback;
+      };
+
+      return {
+        relay_url: optStr('cfgRelayUrl'),
+        key_path: optStr('cfgKeyPath') || 'drift.key',
+        access_token: optStr('cfgAccessToken'),
+        host: {
+          enabled: $('hostEnabled').checked,
+          relay_url: null,
+          key_path: null,
+          allow_peers: [...allowPeers],
+          access_token: optStr('hostAccessToken'),
+          transfer_dir: optStr('hostTransferDir') || 'drift-shared',
+          file_transfer: $('hostFileTransfer').checked,
+          monitor: num('hostMonitor', 0),
+          bitrate_kbps: num('hostBitrate', 4000),
+          allow_input: $('hostAllowInput').checked,
+          clipboard: $('hostClipboard').checked,
+          audio: $('hostAudio').checked,
+        },
+        client: {
+          relay_url: null,
+          peer_id: optStr('clientPeerId'),
+          key_path: null,
+          access_token: optStr('clientAccessToken'),
+          max_width: num('clientMaxWidth', 1280),
+          fps: Math.min(60, Math.max(5, num('clientFps', 30))),
+          bitrate_kbps: num('clientBitrate', 4000),
+          monitor: num('clientMonitor', 0),
+          view_only: $('clientViewOnly').checked,
+          clipboard: $('clientClipboard').checked,
+          audio: $('clientAudio').checked,
+          auto_reconnect: $('clientAutoReconnect').checked,
+        },
+      };
+    }
+
+    async function loadState() {
+      try {
+        const res = await fetch('/api/state');
+        const data = await res.json();
+        applyStateToForm(data);
+        await loadTomlPreview();
+      } catch (err) {
+        showToast('加载状态失败：' + err.message, 'err');
+      }
+    }
+
+    async function loadTomlPreview() {
+      try {
+        const res = await fetch('/api/config/toml');
+        const data = await res.json();
+        if (data.ok) $('tomlPreview').textContent = data.content || '# (空配置)';
+      } catch (_) {}
+    }
+
+    async function saveConfig() {
+      const btn = $('btnSave');
+      btn.disabled = true;
+      btn.textContent = '保存中...';
+      try {
+        const payload = collectConfigFromForm();
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '保存失败', 'err');
+          return;
+        }
+        $('tomlPreview').textContent = data.toml_preview;
+        if (data.config?.client?.peer_id) {
+          $('quickTarget').value = data.config.client.peer_id;
+        }
+        markDirty(false);
+        showToast(data.message, data.restart_required ? 'warn' : 'ok');
+      } catch (err) {
+        showToast('保存请求失败：' + err.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '保存配置';
+      }
+    }
+
+    // Navigation
+    document.querySelectorAll('.nav-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab;
+        document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
+        document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+        btn.classList.add('active');
+        $('tab-' + tab).classList.add('active');
+        const [h, sub] = TAB_META[tab];
+        $('pageHeading').textContent = h;
+        $('pageSubheading').textContent = sub;
+        if (tab === 'system') loadTomlPreview();
+      });
+    });
+
+    // Range <-> Number sync
+    function bindRange(rangeId, numId) {
+      $(rangeId).addEventListener('input', () => {
+        $(numId).value = $(rangeId).value;
+        markDirty(true);
+      });
+      $(numId).addEventListener('input', () => {
+        const v = parseInt($(numId).value, 10);
+        if (Number.isFinite(v)) {
+          $(rangeId).value = Math.min(Number($(rangeId).max), Math.max(Number($(rangeId).min), v));
+        }
+        markDirty(true);
+      });
+    }
+    bindRange('hostBitrateRange', 'hostBitrate');
+    bindRange('clientBitrateRange', 'clientBitrate');
+    bindRange('clientFpsRange', 'clientFps');
+
+    // Track dirty state across config inputs
+    document.querySelectorAll('#tab-network input, #tab-host input, #tab-host select, #tab-client input, #tab-client select').forEach((el) => {
+      if (el.id === 'newAllowPeer') return;
+      el.addEventListener('change', () => markDirty(true));
+      if (el.tagName === 'INPUT' && (el.type === 'text' || el.type === 'password' || el.type === 'number')) {
+        el.addEventListener('input', () => markDirty(true));
+      }
+    });
+
+    // Allowlist add
+    $('btnAddPeer').addEventListener('click', () => {
+      const raw = $('newAllowPeer').value.trim();
+      if (!raw) return;
+      if (!allowPeers.includes(raw)) {
+        allowPeers.push(raw);
+        renderAllowPeers();
+        markDirty(true);
+      }
+      $('newAllowPeer').value = '';
+    });
+
+    // Refresh monitors
+    $('btnRefreshMonitors').addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/monitors');
+        const list = await res.json();
+        populateMonitors(list, parseInt($('hostMonitor').value, 10) || 0);
+        showToast(`已检测到 ${list.length} 台显示器`);
+      } catch (err) {
+        showToast('刷新显示器失败：' + err.message, 'err');
+      }
+    });
+
+    // Quick Connect
+    $('btnQuickConnect').addEventListener('click', async () => {
+      const target = $('quickTarget').value.trim() || $('clientPeerId').value.trim();
+      if (!target) {
+        showToast('请先输入远端 Endpoint ID 或 Ticket', 'warn');
+        return;
+      }
+      const cfg = collectConfigFromForm();
+      const btn = $('btnQuickConnect');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target,
+            relay_url: cfg.relay_url,
+            access_token: cfg.client.access_token || cfg.access_token,
+            max_width: cfg.client.max_width,
+            fps: cfg.client.fps,
+            bitrate_kbps: cfg.client.bitrate_kbps,
+            monitor: cfg.client.monitor,
+            view_only: cfg.client.view_only,
+            clipboard: cfg.client.clipboard,
+            audio: cfg.client.audio,
+            auto_reconnect: cfg.client.auto_reconnect,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '启动连接失败', 'err');
+          return;
+        }
+        showToast(data.message, 'ok');
+      } catch (err) {
+        showToast('请求失败：' + err.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    // Quick Ping
+    $('btnQuickPing').addEventListener('click', async () => {
+      const target = $('quickTarget').value.trim() || $('clientPeerId').value.trim();
+      if (!target) {
+        showToast('请先输入远端 Endpoint ID 或 Ticket', 'warn');
+        return;
+      }
+      const box = $('quickResult');
+      box.className = 'result-box show';
+      box.innerHTML = '正在探测远端节点连通性与 NAT 打洞状态...';
+      try {
+        const res = await fetch('/api/ping', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target,
+            relay_url: $('cfgRelayUrl').value.trim() || null,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          box.innerHTML = `<span style="color:#fca5a5;">探测失败：${escapeHtml(data.error || '未知错误')}</span>`;
+          return;
+        }
+        const badgeCls = data.path_kind === 'DIRECT' ? 'badge-green' : 'badge-amber';
+        box.innerHTML = `
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span class="badge ${badgeCls}">${escapeHtml(data.path_kind)}</span>
+            <strong>RTT: ${data.rtt_ms} ms</strong>
+            <span class="mono" style="color:var(--text-muted);">${escapeHtml(data.path_detail)}</span>
+          </div>
+          ${data.host_note ? `<div class="mono" style="margin-top:6px;color:var(--text-muted);">${escapeHtml(data.host_note)}</div>` : ''}
+        `;
+      } catch (err) {
+        box.innerHTML = `<span style="color:#fca5a5;">探测请求异常：${escapeHtml(err.message)}</span>`;
+      }
+    });
+
+    // Quick List Remote Files
+    $('btnQuickFiles').addEventListener('click', async () => {
+      const target = $('quickTarget').value.trim() || $('clientPeerId').value.trim();
+      if (!target) {
+        showToast('请先输入远端 Endpoint ID 或 Ticket', 'warn');
+        return;
+      }
+      const cfg = collectConfigFromForm();
+      const box = $('quickResult');
+      box.className = 'result-box show';
+      box.innerHTML = '正在读取远端共享目录文件列表...';
+      try {
+        const res = await fetch('/api/files/list', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target,
+            relay_url: cfg.relay_url,
+            access_token: cfg.client.access_token || cfg.access_token,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          box.innerHTML = `<span style="color:#fca5a5;">读取失败：${escapeHtml(data.error || '未知错误')}</span>`;
+          return;
+        }
+        if (!data.files.length) {
+          box.innerHTML = `<div>远端共享目录：<code class="mono">${escapeHtml(data.dir)}</code>（当前为空）</div>`;
+          return;
+        }
+        const rows = data.files.map((f) =>
+          `<tr><td class="mono">${escapeHtml(f.name)}</td><td>${formatBytes(f.size)}</td></tr>`
+        ).join('');
+        box.innerHTML = `
+          <div>远端共享目录：<code class="mono">${escapeHtml(data.dir)}</code>（共 ${data.files.length} 个文件）</div>
+          <table class="file-table">
+            <thead><tr><th>文件名</th><th>大小</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        `;
+      } catch (err) {
+        box.innerHTML = `<span style="color:#fca5a5;">请求异常：${escapeHtml(err.message)}</span>`;
+      }
+    });
+
+    // Autostart actions
+    $('btnInstallAutostart').addEventListener('click', async () => {
+      const btn = $('btnInstallAutostart');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/autostart/install', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '开启自启失败', 'err');
+          return;
+        }
+        renderAutostart(data.autostart);
+        showToast(data.message, 'ok');
+      } catch (err) {
+        showToast('请求失败：' + err.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('btnUninstallAutostart').addEventListener('click', async () => {
+      const btn = $('btnUninstallAutostart');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/autostart/uninstall', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '卸载自启失败', 'err');
+          return;
+        }
+        renderAutostart(data.autostart);
+        showToast(data.message, 'ok');
+      } catch (err) {
+        showToast('请求失败：' + err.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('btnSave').addEventListener('click', saveConfig);
+    $('btnReload').addEventListener('click', loadState);
+    $('btnRefreshToml').addEventListener('click', loadTomlPreview);
+
+    // Ctrl+S / Cmd+S shortcut to save config
+    window.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        saveConfig();
+      }
+    });
+
+    loadState();
+  </script>
+</body>
+</html>
