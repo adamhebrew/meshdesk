@@ -16,11 +16,16 @@ services:
       RELAY_PUBLIC_IP: ${RELAY_PUBLIC_IP:-<YOUR_VPS_IP>}
       # 逗号分隔的主/被控端 Endpoint ID 白名单，例如: id1,id2
       RELAY_ALLOWLIST: ${RELAY_ALLOWLIST:-}
+      # 中继 B/S Web 管理台开关、端口与登录口令（留空将自动生成随机强口令并打印在启动日志中）
+      RELAY_ADMIN_ENABLE: ${RELAY_ADMIN_ENABLE:-true}
+      RELAY_ADMIN_PORT: ${RELAY_ADMIN_PORT:-8080}
+      RELAY_ADMIN_TOKEN: ${RELAY_ADMIN_TOKEN:-}
     ports:
       - "80:80"
       - "443:443"
       - "7842:7842/udp"
       - "3340:3340"
+      - "${RELAY_ADMIN_PORT:-8080}:8080"
     volumes:
       - ./certs:/app/certs
       # 如需完全自定义配置，取消下面注释并准备 relay.toml：

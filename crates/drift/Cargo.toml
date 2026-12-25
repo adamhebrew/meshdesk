@@ -16,6 +16,7 @@ clap.workspace = true
 drift-media.workspace = true
 drift-proto.workspace = true
 drift-transport.workspace = true
+eframe.workspace = true
 iroh.workspace = true
 minifb.workspace = true
 serde.workspace = true

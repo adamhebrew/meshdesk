@@ -149,9 +149,11 @@ jobs:
 
       - name: Package Linux relay deployment config
         run: |
-          mkdir -p dist/drift-relay-deploy
+          mkdir -p dist/drift-relay-deploy/admin_ui
           cp deploy/relay/Dockerfile dist/drift-relay-deploy/
           cp deploy/relay/entrypoint.sh dist/drift-relay-deploy/
+          cp deploy/relay/admin_server.py dist/drift-relay-deploy/
+          cp deploy/relay/admin_ui/index.html dist/drift-relay-deploy/admin_ui/
           cp deploy/relay/docker-compose.yml dist/drift-relay-deploy/
           cp deploy/relay/.env.example dist/drift-relay-deploy/
           cp deploy/relay/relay.toml.example dist/drift-relay-deploy/

@@ -320,7 +320,6 @@ pub fn run_remote_desktop_gui(
                         net_cfg.relay_url.as_ref(),
                         &hcfg,
                         "HOST+CLIENT",
-                        None,
                     );
                     Some(spawn_host_router(
                         endpoint.clone(),

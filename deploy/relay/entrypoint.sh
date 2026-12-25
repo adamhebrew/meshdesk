@@ -8,6 +8,14 @@ RELAY_EMAIL="${RELAY_EMAIL:-admin@localhost}"
 RELAY_ALLOWLIST="${RELAY_ALLOWLIST:-}"
 RELAY_DEV_PORT="${RELAY_DEV_PORT:-3340}"
 RELAY_PUBLIC_IP="${RELAY_PUBLIC_IP:-<YOUR_VPS_IP>}"
+RELAY_ADMIN_ENABLE="${RELAY_ADMIN_ENABLE:-true}"
+RELAY_ADMIN_PORT="${RELAY_ADMIN_PORT:-8080}"
+RELAY_ADMIN_TOKEN="${RELAY_ADMIN_TOKEN:-}"
+
+if [ "$RELAY_ADMIN_ENABLE" = "true" ] && [ -z "$RELAY_ADMIN_TOKEN" ]; then
+    RELAY_ADMIN_TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(18))")
+    export RELAY_ADMIN_TOKEN
+fi
 
 # 若未手动挂载 relay.toml，则按环境变量自动生成配置
 if [ ! -f "$CONFIG_PATH" ]; then
@@ -48,15 +56,17 @@ EOF
     fi
 fi
 
-# 计算需要发布给主控端与被控端的 Relay URL
+# 计算需要发布给主控端与被控端 C/S 客户端的 Relay URL
 if [ "$RELAY_MODE" = "tls" ] && [ -n "$RELAY_DOMAIN" ]; then
     SCHEME="https"
     PUBLISHED_URL="${SCHEME}://${RELAY_DOMAIN}"
+    ADMIN_HOST="${RELAY_DOMAIN}"
     MODE_DESC="TLS 生产模式 (443 HTTPS + 7842/udp QUIC 地址发现)"
     EXTRA_ARGS="--config-path ${CONFIG_PATH}"
 else
     SCHEME="http"
     PUBLISHED_URL="${SCHEME}://${RELAY_PUBLIC_IP}:${RELAY_DEV_PORT}"
+    ADMIN_HOST="${RELAY_PUBLIC_IP}"
     MODE_DESC="开发/无域名模式 (HTTP :${RELAY_DEV_PORT}，适合先用公网 IP 快速联调)"
     EXTRA_ARGS="--dev"
 fi
@@ -64,38 +74,41 @@ fi
 if [ -n "$RELAY_ALLOWLIST" ]; then
     ACCESS_DESC="已启用白名单 (${RELAY_ALLOWLIST})"
 else
-    ACCESS_DESC="未配置白名单（首次联调后请将主/被控端 Endpoint ID 填入 RELAY_ALLOWLIST 或 relay.toml）"
+    ACCESS_DESC="未配置白名单（首次联调后可在 B/S 管理台在线添加 Endpoint ID 白名单）"
 fi
+
+ADMIN_SCHEME="http"
 
 cat <<EOF
 ========================================================================
-drift-relay 中继容器已启动
+drift-relay 中继容器已启动（中继 B/S 管理 + 端侧 C/S 原生客户端）
 ========================================================================
 运行模式   : ${MODE_DESC}
 访问控制   : ${ACCESS_DESC}
 发布地址   : ${PUBLISHED_URL}
+EOF
+
+if [ "$RELAY_ADMIN_ENABLE" = "true" ]; then
+cat <<EOF
+B/S 管理台 : ${ADMIN_SCHEME}://${ADMIN_HOST}:${RELAY_ADMIN_PORT}
+管理口令   : ${RELAY_ADMIN_TOKEN}
+EOF
+fi
+
+cat <<EOF
 
 ------------------------------------------------------------------------
-[1] 统一配置 drift.toml（Windows / macOS arm64 同一个程序 drift）：
+[端侧接入] 在 Windows (.exe 安装版) / macOS (.dmg 安装版) Drift 客户端：
 ------------------------------------------------------------------------
-  顶层公共配置（同时作用于本机被控与主控）：
-    relay_url = "${PUBLISHED_URL}"
-
-------------------------------------------------------------------------
-[2] 作为被控端运行（等待连入并打印本机 Endpoint ID）：
-------------------------------------------------------------------------
-    Windows : drift-windows-x86_64.exe --relay-url ${PUBLISHED_URL}
-    macOS   : ./drift-macos-arm64 --relay-url ${PUBLISHED_URL}
-
-------------------------------------------------------------------------
-[3] 同时作为【被控端 + 主控端】连接远端（加 --no-host 可仅作主控）：
-------------------------------------------------------------------------
-    Windows : drift-windows-x86_64.exe --relay-url ${PUBLISHED_URL} --peer-id <REMOTE_ENDPOINT_ID>
-    macOS   : ./drift-macos-arm64 --relay-url ${PUBLISHED_URL} --peer-id <REMOTE_ENDPOINT_ID>
-    (首次联调也可直接用对端打印的 --ticket <REMOTE_TICKET>)
-
+  打开 Drift -> 「网络与安全」 -> 填入自建中继地址：
+    ${PUBLISHED_URL}
+  点击「保存配置」并重启应用即可启用私有中继。
 ========================================================================
 EOF
 
-# shellcheck disable=SC2086
-exec /usr/local/bin/iroh-relay ${EXTRA_ARGS}
+if [ "$RELAY_ADMIN_ENABLE" = "true" ]; then
+    exec python3 /usr/local/bin/admin_server.py
+else
+    # shellcheck disable=SC2086
+    exec /usr/local/bin/iroh-relay ${EXTRA_ARGS}
+fi

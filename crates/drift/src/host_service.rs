@@ -105,13 +105,12 @@ pub fn spawn_host_router(endpoint: Endpoint, cfg: Arc<RwLock<HostRuntimeConfig>>
         .spawn()
 }
 
-/// 打印本机被控服务就绪信息（包含固定 EndpointId、Web 控制台地址与 Ticket）。
+/// 打印本机被控服务就绪信息（包含固定 EndpointId 与 Ticket）。
 pub fn print_host_banner(
     endpoint: &Endpoint,
     relay_url: Option<&RelayUrl>,
     cfg: &HostRuntimeConfig,
     mode_label: &str,
-    ui_url: Option<&str>,
 ) {
     let endpoint_id = endpoint.id();
     let ticket = format_ticket(endpoint);
@@ -123,16 +122,13 @@ pub fn print_host_banner(
         std::env::consts::ARCH
     );
     println!("Endpoint ID : {endpoint_id}");
-    if let Some(url) = ui_url {
-        println!("Web Console : {url}");
-    }
     if let Some(relay) = relay_url {
         println!("Custom Relay: {relay}");
     } else {
         println!("Relay Mode  : default (n0 public)");
     }
     if cfg.allow_peers.is_empty() {
-        println!("Allowlist   : open (use --allow-peer <ID> or Web Console to restrict)");
+        println!("Allowlist   : open (use --allow-peer <ID> or Drift Desktop UI to restrict)");
     } else {
         println!("Allowlist   : {} peer(s)", cfg.allow_peers.len());
     }
@@ -141,7 +137,7 @@ pub fn print_host_banner(
         if cfg.access_token.is_some() {
             "enabled"
         } else {
-            "disabled (use --access-token or Web Console to require passphrase)"
+            "disabled (use --access-token or Drift Desktop UI to require passphrase)"
         }
     );
     println!(

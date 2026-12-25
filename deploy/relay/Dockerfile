@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for self-hosted drift-relay (iroh-relay on Linux)
+# Multi-stage Dockerfile for self-hosted drift-relay (iroh-relay + B/S Web Admin Console)
 FROM rust:1.91-bookworm AS builder
 
 RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /out
@@ -6,20 +6,23 @@ RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /
 FROM debian:bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --no-create-home --shell /usr/sbin/nologin relay \
-    && mkdir -p /app /app/certs \
+    && mkdir -p /app /app/certs /app/admin_ui \
     && chown -R relay:relay /app
 
 COPY --from=builder /out/bin/iroh-relay /usr/local/bin/iroh-relay
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+COPY admin_server.py /usr/local/bin/admin_server.py
+COPY admin_ui/index.html /app/admin_ui/index.html
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/admin_server.py \
+    && chown -R relay:relay /app/admin_ui
 
 WORKDIR /app
 USER relay
 
-# 80: ACME HTTP, 443: HTTPS TLS relay, 7842/udp: QUIC addr discovery, 3340: dev HTTP relay
-EXPOSE 80 443 7842/udp 3340
+# 80: ACME HTTP, 443: HTTPS TLS relay, 7842/udp: QUIC addr discovery, 3340: dev HTTP relay, 8080: B/S Web Admin Console
+EXPOSE 80 443 7842/udp 3340 8080
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
