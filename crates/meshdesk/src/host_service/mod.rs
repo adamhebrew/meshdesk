@@ -1,52 +1,41 @@
+mod access_gate;
+mod video_pipeline;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
 use arboard::Clipboard;
-use bytes::Bytes;
-use meshdesk_media::{
-    abr::AdaptiveController,
-    audio::{EncodedAudioPacket, spawn_audio_capture_thread},
-    capture::ScreenCapturer,
-    clipboard::ClipboardState,
-    codec::H264Encoder,
-    convert::compute_target_dims,
-    freshness::FreshnessSlot,
-    input::InputInjector,
-};
-use meshdesk_proto::{
-    ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
-    AudioStartResponse, CODEC_H264, ControlMessage, Crc32, FILE_CHUNK_SIZE, FLAG_KEYFRAME,
-    FileRequest, FileResponse, InputEvent, MAX_CLIPBOARD_BYTES, RemoteFileEntry, VideoFrameHeader,
-    constant_time_eq, read_frame, write_audio_frame, write_frame, write_video_frame,
-};
-use meshdesk_transport::{
-    config::{
-        AppConfig, DEFAULT_MAX_TRANSFER_DIR_MB, DEFAULT_MAX_UPLOAD_FILE_MB, dir_total_bytes,
-        resolve_data_path,
-    },
-    format_ticket,
-    identity::parse_endpoint_id,
-    path::{ActivePathKind, inspect_active_path},
-};
 use iroh::{
     Endpoint, EndpointId, RelayUrl,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler, Router},
 };
+use meshdesk_media::{
+    audio::{EncodedAudioPacket, spawn_audio_capture_thread},
+    clipboard::ClipboardState,
+    input::InputInjector,
+};
+use meshdesk_proto::{
+    ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
+    AudioStartResponse, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse,
+    MAX_CLIPBOARD_BYTES, RemoteFileEntry, read_frame, write_audio_frame, write_frame,
+};
+use meshdesk_transport::{
+    format_ticket,
+    path::{ActivePathKind, inspect_active_path},
+    storage::{StorageGovernance, StoragePolicy},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
-
-/// 严格限制同时推流的远控桌面会话数（防止多端并发采图编码打满 CPU 与内存）。
-const MAX_CONCURRENT_VIDEO_SESSIONS: usize = 1;
-/// 严格限制同时进行的文件传输连接数（防止并发写盘打满 I/O 与内存）。
-const MAX_CONCURRENT_FILE_SESSIONS: usize = 2;
+use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
 
-/// 本机被控端服务运行参数（支持通过内置 Web 控制台实时热更新）。
+use self::access_gate::{AccessDenial, AccessGate, VideoSessionPermit};
+use self::video_pipeline::{InputCommand, VideoPipeline, VideoPipelineParams};
+
+/// 本机被控端服务运行参数（支持通过桌面控制台实时热更新）。
 #[derive(Debug, Clone)]
 pub struct HostRuntimeConfig {
     pub allow_peers: Arc<HashSet<EndpointId>>,
@@ -62,61 +51,12 @@ pub struct HostRuntimeConfig {
     pub default_bitrate_kbps: u32,
 }
 
-impl HostRuntimeConfig {
-    /// 从 `AppConfig` 构造热重载用的 `HostRuntimeConfig`。
-    pub fn from_app_config(app: &AppConfig) -> Result<Self> {
-        let hp = &app.host;
-        let mut allow_peers = HashSet::new();
-        for raw in &hp.allow_peers {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                allow_peers.insert(parse_endpoint_id(trimmed)?);
-            }
-        }
-        let token = hp
-            .access_token
-            .clone()
-            .or_else(|| app.access_token.clone())
-            .filter(|s| !s.is_empty())
-            .map(Arc::new);
-
-        Ok(Self {
-            allow_peers: Arc::new(allow_peers),
-            access_token: token,
-            transfer_dir: Arc::new(resolve_data_path(
-                hp.transfer_dir
-                    .as_deref()
-                    .unwrap_or_else(|| std::path::Path::new("meshdesk-shared")),
-            )),
-            enable_file_transfer: hp.file_transfer.unwrap_or(true),
-            max_upload_file_mb: hp
-                .max_upload_file_mb
-                .unwrap_or(DEFAULT_MAX_UPLOAD_FILE_MB)
-                .clamp(1, 4096),
-            max_transfer_dir_mb: hp
-                .max_transfer_dir_mb
-                .unwrap_or(DEFAULT_MAX_TRANSFER_DIR_MB)
-                .clamp(16, 16384),
-            allow_input: hp.allow_input.unwrap_or(true),
-            enable_clipboard: hp.clipboard.unwrap_or(true),
-            enable_audio: hp.audio.unwrap_or(true),
-            default_monitor: hp.monitor.unwrap_or(0),
-            default_bitrate_kbps: hp.bitrate_kbps.unwrap_or(4000),
-        })
-    }
-}
-
 /// 在给定 `iroh::Endpoint` 上挂载全套被控服务（桌面视频/控制 + 独立文件传输 + 独立实时音频）。
 pub fn spawn_host_router(endpoint: Endpoint, cfg: Arc<RwLock<HostRuntimeConfig>>) -> Router {
-    let session_handler = SessionHandler {
-        cfg: Arc::clone(&cfg),
-        active_video_sessions: Arc::new(AtomicUsize::new(0)),
-    };
-    let file_handler = FileTransferHandler {
-        cfg: Arc::clone(&cfg),
-        transfer_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_SESSIONS)),
-    };
-    let audio_handler = AudioHandler { cfg };
+    let gate = AccessGate::new(cfg);
+    let session_handler = SessionHandler { gate: gate.clone() };
+    let file_handler = FileTransferHandler { gate: gate.clone() };
+    let audio_handler = AudioHandler { gate };
 
     Router::builder(endpoint)
         .accept(ALPN, session_handler)
@@ -181,24 +121,6 @@ pub fn print_host_banner(
     println!("============================================================");
 }
 
-struct OutgoingVideoFrame {
-    header: VideoFrameHeader,
-    payload: Bytes,
-}
-
-struct DynamicStreamSettings {
-    bitrate_kbps: u32,
-    fps: u8,
-    monitor_index: usize,
-    reconfigure_encoder: bool,
-    switch_monitor: bool,
-}
-
-enum InputCommand {
-    Event(InputEvent),
-    UpdateBounds(u16, u16),
-}
-
 fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -206,14 +128,11 @@ fn now_us() -> u64 {
         .as_micros() as u64
 }
 
-fn verify_access_token(expected: Option<&str>, provided: Option<&str>) -> bool {
-    let Some(exp) = expected.filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    let Some(got) = provided else {
-        return false;
-    };
-    constant_time_eq(exp.as_bytes(), got.as_bytes())
+fn permission_denied(denial: &AccessDenial) -> AcceptError {
+    AcceptError::from_err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        denial.message(),
+    ))
 }
 
 /// 严格校验文件名，防止路径穿越（仅允许单层文件名，禁止 `/`, `\`, `..`, 空字符）。
@@ -231,32 +150,17 @@ fn sanitize_filename(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-struct ActiveVideoGuard {
-    counter: Arc<AtomicUsize>,
-}
-
-impl Drop for ActiveVideoGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 #[derive(Debug, Clone)]
 struct SessionHandler {
-    cfg: Arc<RwLock<HostRuntimeConfig>>,
-    active_video_sessions: Arc<AtomicUsize>,
+    gate: AccessGate,
 }
 
 impl ProtocolHandler for SessionHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let snap = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
         let peer_id = connection.remote_id();
-        if !snap.allow_peers.is_empty() && !snap.allow_peers.contains(&peer_id) {
+        if let Err(denial) = self.gate.check_peer(peer_id) {
             warn!(%peer_id, "rejected unauthorized peer not in allowlist");
-            return Err(AcceptError::from_err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "peer not in allowlist",
-            )));
+            return Err(permission_denied(&denial));
         }
 
         let initial_path = inspect_active_path(&connection);
@@ -276,16 +180,13 @@ impl ProtocolHandler for SessionHandler {
             let _ = send.finish();
         });
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let force_idr = Arc::new(AtomicBool::new(false));
+        let clipboard_stop = Arc::new(AtomicBool::new(false));
         let clipboard_state = ClipboardState::shared();
-        let mut stream_started = false;
-        let mut _video_guard: Option<ActiveVideoGuard> = None;
-        let mut input_tx: Option<mpsc::SyncSender<InputCommand>> = None;
-        let mut abr: Option<AdaptiveController> = None;
-        let mut stream_settings: Option<Arc<Mutex<DynamicStreamSettings>>> = None;
-        let active_max_width = Arc::new(AtomicUsize::new(1280));
+        let mut clipboard_enabled = false;
         let mut clipboard_started = false;
+        let mut _video_permit: Option<VideoSessionPermit> = None;
+        let mut pipeline: Option<VideoPipeline> = None;
+        let mut input_tx: Option<mpsc::SyncSender<InputCommand>> = None;
 
         loop {
             let msg = match read_frame::<_, ControlMessage>(&mut recv).await {
@@ -337,44 +238,33 @@ impl ProtocolHandler for SessionHandler {
                     monitor_index,
                     access_token,
                 } => {
-                    if !verify_access_token(
-                        snap.access_token.as_deref().map(String::as_str),
-                        access_token.as_deref(),
-                    ) {
-                        warn!(%peer_id, "rejected StartStream: invalid or missing access token");
-                        let _ = ctrl_tx
-                            .send(ControlMessage::AuthFailed {
-                                reason: "invalid or missing access token".to_string(),
-                            })
-                            .await;
-                        break;
-                    }
-
-                    if stream_started {
-                        force_idr.store(true, Ordering::Relaxed);
+                    if let Some(active) = &pipeline {
+                        active.request_keyframe();
                         continue;
                     }
 
-                    let prev_sessions = self
-                        .active_video_sessions
-                        .fetch_add(1, Ordering::AcqRel);
-                    if prev_sessions >= MAX_CONCURRENT_VIDEO_SESSIONS {
-                        self.active_video_sessions.fetch_sub(1, Ordering::AcqRel);
-                        warn!(%peer_id, "rejected StartStream: active video session limit reached");
-                        let _ = ctrl_tx
-                            .send(ControlMessage::AuthFailed {
-                                reason: "被控端已有活跃远控会话（已限制最大并发为 1 以保护 CPU 与内存）".to_string(),
-                            })
-                            .await;
-                        break;
-                    }
-                    _video_guard = Some(ActiveVideoGuard {
-                        counter: Arc::clone(&self.active_video_sessions),
-                    });
+                    let permit = match self
+                        .gate
+                        .authorize_video_session(peer_id, access_token.as_deref())
+                    {
+                        Ok(p) => p,
+                        Err(denial) => {
+                            warn!(%peer_id, reason = denial.message(), "rejected StartStream");
+                            let _ = ctrl_tx
+                                .send(ControlMessage::AuthFailed {
+                                    reason: denial.message().to_string(),
+                                })
+                                .await;
+                            break;
+                        }
+                    };
+                    let snap = permit.config.clone();
+                    clipboard_enabled = snap.enable_clipboard;
+                    _video_permit = Some(permit);
 
                     if snap.enable_clipboard && !clipboard_started {
                         clipboard_started = true;
-                        let clip_stop = Arc::clone(&stop_flag);
+                        let clip_stop = Arc::clone(&clipboard_stop);
                         let clip_state = Arc::clone(&clipboard_state);
                         let clip_tx = ctrl_tx.clone();
                         std::thread::Builder::new()
@@ -399,69 +289,55 @@ impl ProtocolHandler for SessionHandler {
                             .ok();
                     }
 
-                    let fps = fps.clamp(5, 60);
-                    let init_bitrate = if bitrate_kbps > 0 {
-                        bitrate_kbps
-                    } else {
-                        snap.default_bitrate_kbps
-                    };
-                    let target_monitor = if monitor_index > 0 {
-                        monitor_index
-                    } else {
-                        snap.default_monitor
-                    };
-
-                    let monitors = match ScreenCapturer::list_monitors() {
-                        Ok(m) if !m.is_empty() => m,
-                        Ok(_) => {
-                            error!(%peer_id, "no monitors detected on host");
-                            break;
-                        }
+                    let layout = match VideoPipeline::probe_initial_layout(&VideoPipelineParams {
+                        max_width,
+                        fps,
+                        bitrate_kbps,
+                        monitor_index,
+                        default_monitor: snap.default_monitor,
+                        default_bitrate_kbps: snap.default_bitrate_kbps,
+                    }) {
+                        Ok(l) => l,
                         Err(err) => {
-                            error!(%peer_id, %err, "failed to enumerate monitors");
+                            error!(%peer_id, %err, "failed to prepare host monitor layout");
                             break;
                         }
                     };
-                    let mon_count = monitors.len();
-                    let mon_idx = target_monitor % mon_count;
-                    let (screen_w, screen_h) = (monitors[mon_idx].width, monitors[mon_idx].height);
-                    let (enc_w, enc_h) =
-                        compute_target_dims(screen_w as usize, screen_h as usize, max_width as usize);
-                    active_max_width.store(max_width as usize, Ordering::Relaxed);
 
                     info!(
                         %peer_id,
-                        monitor = mon_idx,
-                        mon_count,
-                        screen_w,
-                        screen_h,
-                        enc_w,
-                        enc_h,
-                        fps,
-                        bitrate_kbps = init_bitrate,
+                        monitor = layout.monitor_index,
+                        mon_count = layout.monitor_count,
+                        screen_w = layout.screen_width,
+                        screen_h = layout.screen_height,
+                        enc_w = layout.enc_width,
+                        enc_h = layout.enc_height,
+                        fps = layout.fps,
+                        bitrate_kbps = layout.bitrate_kbps,
                         "starting adaptive screen stream"
                     );
 
                     let _ = ctrl_tx
                         .send(ControlMessage::StreamInfo {
-                            width: enc_w as u16,
-                            height: enc_h as u16,
-                            fps,
+                            width: layout.enc_width,
+                            height: layout.enc_height,
+                            fps: layout.fps,
                             codec: "h264".to_string(),
-                            screen_width: screen_w,
-                            screen_height: screen_h,
-                            monitor_index: mon_idx,
-                            monitor_count: mon_count,
+                            screen_width: layout.screen_width,
+                            screen_height: layout.screen_height,
+                            monitor_index: layout.monitor_index,
+                            monitor_count: layout.monitor_count,
                         })
                         .await;
 
                     if snap.allow_input {
                         let (tx, rx) = mpsc::sync_channel::<InputCommand>(256);
                         input_tx = Some(tx);
+                        let (sw, sh) = (layout.screen_width, layout.screen_height);
                         std::thread::Builder::new()
                             .name("meshdesk-input-injector".to_string())
                             .spawn(move || {
-                                let mut injector = match InputInjector::new(screen_w, screen_h) {
+                                let mut injector = match InputInjector::new(sw, sh) {
                                     Ok(inj) => inj,
                                     Err(err) => {
                                         warn!(%err, "input injector unavailable (check OS accessibility permissions)");
@@ -484,215 +360,12 @@ impl ProtocolHandler for SessionHandler {
                             .ok();
                     }
 
-                    let settings = Arc::new(Mutex::new(DynamicStreamSettings {
-                        bitrate_kbps: init_bitrate,
-                        fps,
-                        monitor_index: mon_idx,
-                        reconfigure_encoder: false,
-                        switch_monitor: false,
-                    }));
-                    abr = Some(AdaptiveController::new(init_bitrate, fps));
-                    stream_settings = Some(Arc::clone(&settings));
-
-                    let slot = FreshnessSlot::<OutgoingVideoFrame>::shared();
-
-                    let cap_stop = Arc::clone(&stop_flag);
-                    let cap_idr = Arc::clone(&force_idr);
-                    let cap_slot = Arc::clone(&slot);
-                    let cap_settings = Arc::clone(&settings);
-                    let cap_ctrl_tx = ctrl_tx.clone();
-                    let cap_input_tx = input_tx.clone();
-                    let cap_max_w = Arc::clone(&active_max_width);
-
-                    std::thread::Builder::new()
-                        .name("meshdesk-capture-encode".to_string())
-                        .spawn(move || {
-                            let mut capturer = match ScreenCapturer::by_index(mon_idx) {
-                                Ok(c) => c,
-                                Err(err) => {
-                                    error!(%err, "failed to initialize screen capturer");
-                                    return;
-                                }
-                            };
-                            let mut encoder =
-                                match H264Encoder::with_settings(max_width as usize, init_bitrate, fps)
-                                {
-                                    Ok(e) => e,
-                                    Err(err) => {
-                                        error!(%err, "failed to create H.264 encoder");
-                                        return;
-                                    }
-                                };
-
-                            let mut cur_fps = fps;
-                            let mut frame_id = 1u64;
-                            let mut static_streak: u32 = 0;
-
-                            while !cap_stop.load(Ordering::Relaxed) {
-                                let tick = Instant::now();
-
-                                let (do_reconf, do_switch, target_br, target_fps, target_mon) = {
-                                    let mut guard =
-                                        cap_settings.lock().unwrap_or_else(|e| e.into_inner());
-                                    let reconf = guard.reconfigure_encoder;
-                                    let sw = guard.switch_monitor;
-                                    guard.reconfigure_encoder = false;
-                                    guard.switch_monitor = false;
-                                    (
-                                        reconf,
-                                        sw,
-                                        guard.bitrate_kbps,
-                                        guard.fps,
-                                        guard.monitor_index,
-                                    )
-                                };
-
-                                if do_switch {
-                                    match ScreenCapturer::by_index(target_mon) {
-                                        Ok(new_cap) => {
-                                            let (sw, sh) = new_cap.screen_dimensions();
-                                            let mw = cap_max_w.load(Ordering::Relaxed);
-                                            let (ew, eh) =
-                                                compute_target_dims(sw as usize, sh as usize, mw);
-                                            info!(
-                                                monitor = new_cap.monitor_index(),
-                                                sw, sh, ew, eh, "switched active monitor"
-                                            );
-                                            if let Some(tx) = &cap_input_tx {
-                                                let _ = tx.try_send(InputCommand::UpdateBounds(sw, sh));
-                                            }
-                                            let _ = cap_ctrl_tx.try_send(ControlMessage::StreamInfo {
-                                                width: ew as u16,
-                                                height: eh as u16,
-                                                fps: cur_fps,
-                                                codec: "h264".to_string(),
-                                                screen_width: sw,
-                                                screen_height: sh,
-                                                monitor_index: new_cap.monitor_index(),
-                                                monitor_count: new_cap.monitor_count(),
-                                            });
-                                            capturer = new_cap;
-                                            encoder.force_keyframe();
-                                        }
-                                        Err(err) => warn!(%err, "failed to switch monitor"),
-                                    }
-                                }
-
-                                if do_reconf {
-                                    if let Err(err) = encoder.reconfigure(target_br, target_fps) {
-                                        warn!(%err, "failed to reconfigure H.264 encoder");
-                                    } else {
-                                        cur_fps = target_fps.clamp(5, 60);
-                                        info!(
-                                            bitrate_kbps = target_br,
-                                            fps = cur_fps,
-                                            "ABR updated encoder settings"
-                                        );
-                                    }
-                                }
-
-                                let captured = match capturer.capture() {
-                                    Ok(f) => f,
-                                    Err(err) => {
-                                        warn!(%err, "screen capture error");
-                                        std::thread::sleep(Duration::from_millis(50));
-                                        continue;
-                                    }
-                                };
-
-                                let need_idr = cap_idr.swap(false, Ordering::Relaxed);
-                                match encoder.encode_rgba_if_changed(
-                                    &captured.rgba,
-                                    captured.width,
-                                    captured.height,
-                                    need_idr,
-                                ) {
-                                    Ok(Some(pkt)) if !pkt.data.is_empty() => {
-                                        static_streak = 0;
-                                        let flags = if pkt.keyframe { FLAG_KEYFRAME } else { 0 };
-                                        let header = VideoFrameHeader {
-                                            frame_id,
-                                            pts_us: now_us(),
-                                            width: pkt.width,
-                                            height: pkt.height,
-                                            codec: CODEC_H264,
-                                            flags,
-                                            payload_len: pkt.data.len() as u32,
-                                        };
-                                        cap_slot.push(OutgoingVideoFrame {
-                                            header,
-                                            payload: pkt.data,
-                                        });
-                                        frame_id += 1;
-                                    }
-                                    Ok(Some(_)) => {
-                                        static_streak = 0;
-                                    }
-                                    Ok(None) => {
-                                        // 静止画面跳过编码，累计静止超过 1 秒后平滑降频采样以严控空闲 CPU
-                                        static_streak = static_streak.saturating_add(1);
-                                    }
-                                    Err(err) => {
-                                        warn!(%err, "H.264 encode failed");
-                                    }
-                                }
-
-                                let base_interval =
-                                    Duration::from_secs_f64(1.0 / cur_fps.max(1) as f64);
-                                let target_interval = if static_streak > cur_fps as u32 {
-                                    base_interval.max(Duration::from_millis(150))
-                                } else {
-                                    base_interval
-                                };
-                                let elapsed = tick.elapsed();
-                                if elapsed < target_interval {
-                                    std::thread::sleep(target_interval - elapsed);
-                                }
-                            }
-                            info!(
-                                dropped = cap_slot.dropped_count(),
-                                "capture/encode loop stopped"
-                            );
-                        })
-                        .ok();
-
-                    let tx_conn = connection.clone();
-                    let tx_stop = Arc::clone(&stop_flag);
-                    let tx_slot = Arc::clone(&slot);
-                    tokio::spawn(async move {
-                        while !tx_stop.load(Ordering::Relaxed) {
-                            let slot_ref = Arc::clone(&tx_slot);
-                            let next = tokio::task::spawn_blocking(move || {
-                                slot_ref.wait_take_timeout(Duration::from_millis(100))
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-
-                            let Some(frame) = next else {
-                                continue;
-                            };
-
-                            match tx_conn.open_uni().await {
-                                Ok(mut uni) => {
-                                    if let Err(err) =
-                                        write_video_frame(&mut uni, &frame.header, &frame.payload)
-                                            .await
-                                    {
-                                        debug!(%err, "failed to write video uni-stream");
-                                        break;
-                                    }
-                                    let _ = uni.finish();
-                                }
-                                Err(err) => {
-                                    debug!(%err, "connection closed while opening video stream");
-                                    break;
-                                }
-                            }
-                        }
-                    });
-
-                    stream_started = true;
+                    pipeline = Some(VideoPipeline::start(
+                        layout,
+                        connection.clone(),
+                        ctrl_tx.clone(),
+                        input_tx.clone(),
+                    ));
                 }
                 ControlMessage::StreamFeedback {
                     rtt_ms,
@@ -700,39 +373,36 @@ impl ProtocolHandler for SessionHandler {
                     dropped_frames,
                     direct,
                 } => {
-                    if let (Some(ctrl), Some(settings)) = (abr.as_mut(), stream_settings.as_ref()) {
-                        let decision = ctrl.on_feedback(rtt_ms, decoded_fps, dropped_frames, direct);
-                        if decision.should_reconfigure {
-                            let mut guard = settings.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.bitrate_kbps = decision.bitrate_kbps;
-                            guard.fps = decision.fps;
-                            guard.reconfigure_encoder = true;
-                        }
+                    if let Some(active) = pipeline.as_mut() {
+                        active.on_feedback(rtt_ms, decoded_fps, dropped_frames, direct);
                     }
                 }
                 ControlMessage::SwitchMonitor { monitor_index } => {
-                    if let Some(settings) = &stream_settings {
-                        let mut guard = settings.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.monitor_index = monitor_index;
-                        guard.switch_monitor = true;
+                    if let Some(active) = &pipeline {
+                        active.switch_monitor(monitor_index);
                     }
                 }
                 ControlMessage::RequestKeyframe => {
                     debug!(%peer_id, "keyframe requested by client");
-                    force_idr.store(true, Ordering::Relaxed);
+                    if let Some(active) = &pipeline {
+                        active.request_keyframe();
+                    }
                 }
                 ControlMessage::ClipboardText { text } => {
-                    if stream_started && snap.enable_clipboard && text.len() <= MAX_CLIPBOARD_BYTES {
+                    if pipeline.is_some()
+                        && clipboard_enabled
+                        && text.len() <= MAX_CLIPBOARD_BYTES
+                    {
                         if let Err(err) = clipboard_state.apply_remote_text(text) {
                             debug!(%err, "failed to apply remote clipboard text");
                         }
                     }
                 }
                 ControlMessage::Input(ev) => {
-                    if stream_started {
-                        if let Some(tx) = &input_tx {
-                            let _ = tx.try_send(InputCommand::Event(ev));
-                        }
+                    if pipeline.is_some()
+                        && let Some(tx) = &input_tx
+                    {
+                        let _ = tx.try_send(InputCommand::Event(ev));
                     }
                 }
                 ControlMessage::Pong { .. }
@@ -743,7 +413,8 @@ impl ProtocolHandler for SessionHandler {
             }
         }
 
-        stop_flag.store(true, Ordering::Relaxed);
+        clipboard_stop.store(true, Ordering::Relaxed);
+        drop(pipeline);
         drop(input_tx);
         drop(ctrl_tx);
         let _ = send_task.await;
@@ -755,20 +426,15 @@ impl ProtocolHandler for SessionHandler {
 /// 独立 QUIC 文件传输协议处理器（ALPN = `/meshdesk/file/v1`）。
 #[derive(Debug, Clone)]
 struct FileTransferHandler {
-    cfg: Arc<RwLock<HostRuntimeConfig>>,
-    transfer_sem: Arc<Semaphore>,
+    gate: AccessGate,
 }
 
 impl ProtocolHandler for FileTransferHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let snap = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
         let peer_id = connection.remote_id();
-        if !snap.allow_peers.is_empty() && !snap.allow_peers.contains(&peer_id) {
+        if let Err(denial) = self.gate.check_peer(peer_id) {
             warn!(%peer_id, "rejected unauthorized file transfer peer");
-            return Err(AcceptError::from_err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "peer not in allowlist",
-            )));
+            return Err(permission_denied(&denial));
         }
 
         let (mut send, mut recv) = connection.accept_bi().await?;
@@ -781,40 +447,29 @@ impl ProtocolHandler for FileTransferHandler {
             }
         };
 
-        if !snap.enable_file_transfer {
-            let _ = write_frame(
-                &mut send,
-                &FileResponse::Error {
-                    message: "file transfer is disabled on host".to_string(),
-                },
-            )
-            .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
-            return Ok(());
-        }
-
-        let provided_token = match &req {
-            FileRequest::Push { access_token, .. }
-            | FileRequest::Pull { access_token, .. }
-            | FileRequest::List { access_token } => access_token.as_deref(),
+        let (provided_token, is_push) = match &req {
+            FileRequest::Push { access_token, .. } => (access_token.as_deref(), true),
+            FileRequest::Pull { access_token, .. } | FileRequest::List { access_token } => {
+                (access_token.as_deref(), false)
+            }
         };
-        if !verify_access_token(
-            snap.access_token.as_deref().map(String::as_str),
-            provided_token,
-        ) {
-            warn!(%peer_id, "rejected file transfer: invalid access token");
-            let _ = write_frame(
-                &mut send,
-                &FileResponse::Error {
-                    message: "invalid or missing access token".to_string(),
-                },
-            )
-            .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
-            return Ok(());
-        }
+        let permit = match self.gate.authorize_file_op(peer_id, provided_token, is_push) {
+            Ok(p) => p,
+            Err(denial) => {
+                warn!(%peer_id, reason = denial.message(), "rejected file transfer");
+                let _ = write_frame(
+                    &mut send,
+                    &FileResponse::Error {
+                        message: denial.message().to_string(),
+                    },
+                )
+                .await;
+                let _ = send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                return Ok(());
+            }
+        };
+        let snap = permit.config.clone();
 
         match req {
             FileRequest::List { .. } => {
@@ -831,15 +486,15 @@ impl ProtocolHandler for FileTransferHandler {
                     match tokio::fs::read_dir(snap.transfer_dir.as_ref()).await {
                         Ok(mut rd) => {
                             while let Ok(Some(entry)) = rd.next_entry().await {
-                                if let Ok(meta) = entry.metadata().await {
-                                    if meta.is_file() {
-                                        let name = entry.file_name().to_string_lossy().to_string();
-                                        if !name.ends_with(".meshdesk.part") {
-                                            files.push(RemoteFileEntry {
-                                                name,
-                                                size: meta.len(),
-                                            });
-                                        }
+                                if let Ok(meta) = entry.metadata().await
+                                    && meta.is_file()
+                                {
+                                    let name = entry.file_name().to_string_lossy().to_string();
+                                    if !name.ends_with(".meshdesk.part") {
+                                        files.push(RemoteFileEntry {
+                                            name,
+                                            size: meta.len(),
+                                        });
                                     }
                                 }
                             }
@@ -866,48 +521,13 @@ impl ProtocolHandler for FileTransferHandler {
                 }
             }
             FileRequest::Push { filename, size, .. } => {
-                let Ok(_permit) = self.transfer_sem.clone().try_acquire_owned() else {
-                    let _ = write_frame(
-                        &mut send,
-                        &FileResponse::Error {
-                            message: "并发文件传输数已达上限，请稍后重试".to_string(),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
-                    return Ok(());
-                };
-                let max_file_bytes = snap.max_upload_file_mb * 1024 * 1024;
-                if size > max_file_bytes {
-                    let _ = write_frame(
-                        &mut send,
-                        &FileResponse::Error {
-                            message: format!(
-                                "文件超过单文件上传上限（{} MiB）",
-                                snap.max_upload_file_mb
-                            ),
-                        },
-                    )
-                    .await;
-                    let _ = send.finish();
-                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
-                    return Ok(());
-                }
-                let max_dir_bytes = snap.max_transfer_dir_mb * 1024 * 1024;
-                let cur_dir_bytes = dir_total_bytes(snap.transfer_dir.as_ref());
-                if cur_dir_bytes.saturating_add(size) > max_dir_bytes {
-                    let _ = write_frame(
-                        &mut send,
-                        &FileResponse::Error {
-                            message: format!(
-                                "共享目录磁盘配额不足（配额 {} MiB，当前已用 {} MiB）",
-                                snap.max_transfer_dir_mb,
-                                cur_dir_bytes / (1024 * 1024)
-                            ),
-                        },
-                    )
-                    .await;
+                let storage = StorageGovernance::new(StoragePolicy::for_shared_dir(
+                    snap.transfer_dir.as_ref().clone(),
+                    snap.max_upload_file_mb,
+                    snap.max_transfer_dir_mb,
+                ));
+                if let Err(message) = storage.check_upload_quota(size) {
+                    let _ = write_frame(&mut send, &FileResponse::Error { message }).await;
                     let _ = send.finish();
                     let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
                     return Ok(());
@@ -1152,19 +772,15 @@ impl ProtocolHandler for FileTransferHandler {
 /// 独立 QUIC 实时音频流协议处理器（ALPN = `/meshdesk/audio/v1`）。
 #[derive(Debug, Clone)]
 struct AudioHandler {
-    cfg: Arc<RwLock<HostRuntimeConfig>>,
+    gate: AccessGate,
 }
 
 impl ProtocolHandler for AudioHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        let snap = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
         let peer_id = connection.remote_id();
-        if !snap.allow_peers.is_empty() && !snap.allow_peers.contains(&peer_id) {
+        if let Err(denial) = self.gate.check_peer(peer_id) {
             warn!(%peer_id, "rejected unauthorized audio peer");
-            return Err(AcceptError::from_err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "peer not in allowlist",
-            )));
+            return Err(permission_denied(&denial));
         }
 
         let (mut send, mut recv) = connection.accept_bi().await?;
@@ -1177,28 +793,15 @@ impl ProtocolHandler for AudioHandler {
             }
         };
 
-        if !snap.enable_audio {
+        if let Err(denial) = self
+            .gate
+            .authorize_audio_session(peer_id, req.access_token.as_deref())
+        {
+            warn!(%peer_id, reason = denial.message(), "rejected audio stream");
             let _ = write_frame(
                 &mut send,
                 &AudioStartResponse::Error {
-                    message: "audio streaming is disabled on host".to_string(),
-                },
-            )
-            .await;
-            let _ = send.finish();
-            let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
-            return Ok(());
-        }
-
-        if !verify_access_token(
-            snap.access_token.as_deref().map(String::as_str),
-            req.access_token.as_deref(),
-        ) {
-            warn!(%peer_id, "rejected audio stream: invalid access token");
-            let _ = write_frame(
-                &mut send,
-                &AudioStartResponse::Error {
-                    message: "invalid or missing access token".to_string(),
+                    message: denial.message().to_string(),
                 },
             )
             .await;

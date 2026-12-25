@@ -1,6 +1,7 @@
 pub mod config;
 pub mod identity;
 pub mod path;
+pub mod storage;
 
 use std::path::PathBuf;
 

@@ -8,22 +8,15 @@ use anyhow::{Context, Result, bail};
 use eframe::egui;
 use iroh::{Endpoint, RelayUrl};
 use meshdesk_media::capture::ScreenCapturer;
-use meshdesk_proto::{
-    ALPN, ALPN_FILE, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, read_frame,
-    write_frame,
-};
 use meshdesk_transport::{
     config::{
-        AppConfig, DEFAULT_MAX_LOG_FILE_BYTES, DEFAULT_MAX_SCREENSHOTS_MB,
-        DEFAULT_MAX_TRANSFER_DIR_MB, DEFAULT_MAX_UPLOAD_FILE_MB, MAX_SAVED_DEVICES, SavedDevice,
-        cleanup_stale_part_files, default_data_dir, dir_total_bytes, prune_dir_to_budget,
-        resolve_data_path, save_app_config, truncate_oversized_logs,
+        AppConfig, DEFAULT_MAX_SCREENSHOTS_MB, DEFAULT_MAX_TRANSFER_DIR_MB,
+        DEFAULT_MAX_UPLOAD_FILE_MB, MAX_SAVED_DEVICES, SavedDevice, default_data_dir,
+        resolve_data_path, save_app_config,
     },
-    format_ticket,
-    path::inspect_active_path,
-    resolve_target_addr,
+    format_ticket, resolve_target_addr,
+    storage::{HygieneMode, StorageGovernance, StoragePolicy},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Handle;
 use tracing::{info, warn};
 
@@ -32,6 +25,14 @@ use crate::autostart::{
     uninstall_and_clean_all, uninstall_autostart,
 };
 use crate::host_service::HostRuntimeConfig;
+use crate::remote_client::{
+    IrohRemoteClient, PeerTarget, PullDestination, RemoteClient, TransferProgress,
+};
+use crate::runtime_config::{
+    CliOverrides, DEFAULT_BITRATE_KBPS, DEFAULT_FPS, DEFAULT_KEY_FILE, DEFAULT_MAX_WIDTH,
+    DEFAULT_MONITOR, DEFAULT_TRANSFER_DIR, build_session_spec_from_app, clamp_fps,
+    clamp_screenshots_mb, clamp_transfer_dir_mb, clamp_upload_file_mb, resolve_host_config,
+};
 
 const MAX_TRANSFER_HISTORY: usize = 30;
 
@@ -183,6 +184,11 @@ enum RemoteFilesState {
 enum AsyncEvent {
     Probe(ProbeOutcome),
     RemoteFiles(RemoteFilesState),
+    TransferProgress {
+        transferred_bytes: u64,
+        total_bytes: u64,
+        status: String,
+    },
     TransferDone {
         record: TransferRecord,
         notice: (String, bool),
@@ -564,7 +570,7 @@ fn draw_brand_emblem(ui: &mut egui::Ui, p: UiPalette) {
 
 struct MeshDeskApp {
     rt_handle: Handle,
-    endpoint: Endpoint,
+    remote_client: Arc<dyn RemoteClient>,
     host_cfg: Arc<RwLock<HostRuntimeConfig>>,
     config_path: PathBuf,
     explicit_config: Option<PathBuf>,
@@ -608,6 +614,7 @@ struct MeshDeskApp {
     custom_upload_path: String,
     transfer_busy: bool,
     transfer_status: String,
+    transfer_progress: Option<(u64, u64)>,
     transfer_history: VecDeque<TransferRecord>,
 
     // Form fields - common
@@ -671,9 +678,10 @@ impl MeshDeskApp {
             65536,
         );
 
+        let remote_client: Arc<dyn RemoteClient> = Arc::new(IrohRemoteClient::new(init.endpoint));
         let mut app = Self {
             rt_handle: init.rt_handle,
-            endpoint: init.endpoint,
+            remote_client,
             host_cfg: init.host_cfg,
             config_path: init.config_path,
             explicit_config: init.explicit_config,
@@ -706,6 +714,7 @@ impl MeshDeskApp {
             custom_upload_path: String::new(),
             transfer_busy: false,
             transfer_status: String::new(),
+            transfer_progress: None,
             transfer_history: VecDeque::with_capacity(MAX_TRANSFER_HISTORY),
             relay_url_str: String::new(),
             key_path_str: String::new(),
@@ -766,7 +775,7 @@ impl MeshDeskApp {
             .key_path
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "meshdesk.key".to_string());
+            .unwrap_or_else(|| DEFAULT_KEY_FILE.to_string());
         self.access_token_str = cfg.access_token.clone().unwrap_or_default();
 
         let h = &cfg.host;
@@ -775,21 +784,17 @@ impl MeshDeskApp {
         self.host_file_transfer = h.file_transfer.unwrap_or(true);
         self.host_clipboard = h.clipboard.unwrap_or(true);
         self.host_audio = h.audio.unwrap_or(true);
-        self.host_monitor = h.monitor.unwrap_or(0);
+        self.host_monitor = h.monitor.unwrap_or(DEFAULT_MONITOR);
         self.host_transfer_dir = h
             .transfer_dir
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "meshdesk-shared".to_string());
-        self.host_max_upload_mb = h
-            .max_upload_file_mb
-            .unwrap_or(DEFAULT_MAX_UPLOAD_FILE_MB)
-            .clamp(1, 4096);
-        self.host_max_transfer_dir_mb = h
-            .max_transfer_dir_mb
-            .unwrap_or(DEFAULT_MAX_TRANSFER_DIR_MB)
-            .clamp(16, 16384);
-        self.host_bitrate_kbps = h.bitrate_kbps.unwrap_or(4000);
+            .unwrap_or_else(|| DEFAULT_TRANSFER_DIR.to_string());
+        self.host_max_upload_mb =
+            clamp_upload_file_mb(h.max_upload_file_mb.unwrap_or(DEFAULT_MAX_UPLOAD_FILE_MB));
+        self.host_max_transfer_dir_mb =
+            clamp_transfer_dir_mb(h.max_transfer_dir_mb.unwrap_or(DEFAULT_MAX_TRANSFER_DIR_MB));
+        self.host_bitrate_kbps = h.bitrate_kbps.unwrap_or(DEFAULT_BITRATE_KBPS);
         self.host_access_token = h.access_token.clone().unwrap_or_default();
         self.allow_peers = h.allow_peers.clone();
 
@@ -799,18 +804,16 @@ impl MeshDeskApp {
             self.quick_target = self.client_peer_id.clone();
         }
         self.client_access_token = c.access_token.clone().unwrap_or_default();
-        self.client_max_width = c.max_width.unwrap_or(1280);
-        self.client_fps = c.fps.unwrap_or(30).clamp(5, 60);
-        self.client_bitrate_kbps = c.bitrate_kbps.unwrap_or(4000);
-        self.client_monitor = c.monitor.unwrap_or(0);
+        self.client_max_width = c.max_width.unwrap_or(DEFAULT_MAX_WIDTH);
+        self.client_fps = clamp_fps(c.fps.unwrap_or(DEFAULT_FPS));
+        self.client_bitrate_kbps = c.bitrate_kbps.unwrap_or(DEFAULT_BITRATE_KBPS);
+        self.client_monitor = c.monitor.unwrap_or(DEFAULT_MONITOR);
         self.client_view_only = c.view_only.unwrap_or(false);
         self.client_clipboard = c.clipboard.unwrap_or(true);
         self.client_audio = c.audio.unwrap_or(true);
         self.client_auto_reconnect = c.auto_reconnect.unwrap_or(true);
-        self.client_max_screenshots_mb = c
-            .max_screenshots_mb
-            .unwrap_or(DEFAULT_MAX_SCREENSHOTS_MB)
-            .clamp(10, 4096);
+        self.client_max_screenshots_mb =
+            clamp_screenshots_mb(c.max_screenshots_mb.unwrap_or(DEFAULT_MAX_SCREENSHOTS_MB));
 
         self.devices = cfg.devices.iter().take(MAX_SAVED_DEVICES).cloned().collect();
         self.dirty = false;
@@ -832,7 +835,7 @@ impl MeshDeskApp {
 
         let mut cfg = AppConfig::default();
         cfg.relay_url = opt(&self.relay_url_str);
-        cfg.key_path = opt_path(&self.key_path_str, "meshdesk.key");
+        cfg.key_path = opt_path(&self.key_path_str, DEFAULT_KEY_FILE);
         cfg.access_token = opt(&self.access_token_str);
 
         cfg.host.enabled = Some(self.host_enabled);
@@ -843,10 +846,10 @@ impl MeshDeskApp {
             .filter(|s| !s.is_empty())
             .collect();
         cfg.host.access_token = opt(&self.host_access_token);
-        cfg.host.transfer_dir = opt_path(&self.host_transfer_dir, "meshdesk-shared");
+        cfg.host.transfer_dir = opt_path(&self.host_transfer_dir, DEFAULT_TRANSFER_DIR);
         cfg.host.file_transfer = Some(self.host_file_transfer);
-        cfg.host.max_upload_file_mb = Some(self.host_max_upload_mb.clamp(1, 4096));
-        cfg.host.max_transfer_dir_mb = Some(self.host_max_transfer_dir_mb.clamp(16, 16384));
+        cfg.host.max_upload_file_mb = Some(clamp_upload_file_mb(self.host_max_upload_mb));
+        cfg.host.max_transfer_dir_mb = Some(clamp_transfer_dir_mb(self.host_max_transfer_dir_mb));
         cfg.host.monitor = Some(self.host_monitor);
         cfg.host.bitrate_kbps = Some(self.host_bitrate_kbps);
         cfg.host.allow_input = Some(self.host_allow_input);
@@ -856,14 +859,14 @@ impl MeshDeskApp {
         cfg.client.peer_id = opt(&self.client_peer_id);
         cfg.client.access_token = opt(&self.client_access_token);
         cfg.client.max_width = Some(self.client_max_width);
-        cfg.client.fps = Some(self.client_fps.clamp(5, 60));
+        cfg.client.fps = Some(clamp_fps(self.client_fps));
         cfg.client.bitrate_kbps = Some(self.client_bitrate_kbps);
         cfg.client.monitor = Some(self.client_monitor);
         cfg.client.view_only = Some(self.client_view_only);
         cfg.client.clipboard = Some(self.client_clipboard);
         cfg.client.audio = Some(self.client_audio);
         cfg.client.auto_reconnect = Some(self.client_auto_reconnect);
-        cfg.client.max_screenshots_mb = Some(self.client_max_screenshots_mb.clamp(10, 4096));
+        cfg.client.max_screenshots_mb = Some(clamp_screenshots_mb(self.client_max_screenshots_mb));
 
         cfg.devices = self
             .devices
@@ -884,14 +887,26 @@ impl MeshDeskApp {
         resolve_data_path(Path::new(rel))
     }
 
+    fn storage_governance(&self) -> StorageGovernance {
+        StorageGovernance::new(StoragePolicy::from_mb(
+            self.resolved_transfer_dir(),
+            self.host_max_upload_mb,
+            self.host_max_transfer_dir_mb,
+            self.client_max_screenshots_mb,
+        ))
+    }
+
     fn resolved_screenshots_dir(&self) -> PathBuf {
-        default_data_dir().join("screenshots")
+        self.storage_governance().screenshots_dir().to_path_buf()
     }
 
     fn refresh_local_storage_stats(&mut self) {
-        let shared_dir = self.resolved_transfer_dir();
+        let gov = self.storage_governance();
+        let shared_dir = gov.shared_dir().to_path_buf();
         let _ = std::fs::create_dir_all(&shared_dir);
-        self.local_shared_bytes = dir_total_bytes(&shared_dir);
+        let usage = gov.usage();
+        self.local_shared_bytes = usage.shared_dir_bytes;
+        self.screenshots_bytes = usage.screenshots_bytes;
 
         let mut rows = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&shared_dir) {
@@ -912,34 +927,25 @@ impl MeshDeskApp {
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         self.local_files = rows;
-
-        let shots_dir = self.resolved_screenshots_dir();
-        self.screenshots_bytes = dir_total_bytes(&shots_dir);
     }
 
     fn run_manual_cleanup(&mut self) {
-        let shared_dir = self.resolved_transfer_dir();
-        cleanup_stale_part_files(&shared_dir, Duration::from_secs(0));
-
-        let shots_dir = self.resolved_screenshots_dir();
-        prune_dir_to_budget(
-            &shots_dir,
-            ".bmp",
-            self.client_max_screenshots_mb.max(10) * 1024 * 1024,
-            30,
-        );
-
-        #[cfg(target_os = "macos")]
-        if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
-        {
-            let log_dir = PathBuf::from(home).join("Library/Logs/meshdesk");
-            truncate_oversized_logs(&log_dir, DEFAULT_MAX_LOG_FILE_BYTES);
-        }
-        truncate_oversized_logs(&default_data_dir().join("logs"), DEFAULT_MAX_LOG_FILE_BYTES);
-
+        let report = self.storage_governance().run_hygiene(HygieneMode::Manual);
         self.refresh_local_storage_stats();
-        self.set_notice("已清理残留分片临时文件、超限截图与超大日志", false);
+        if report.total_actions() == 0 {
+            self.set_notice("检查完成，当前没有可清理的残留分片、超限截图或超大日志", false);
+        } else {
+            self.set_notice(
+                format!(
+                    "清理完成：移除 {} 个残留分片、裁剪 {} 张旧截图、截断 {} 个超大日志，共释放 {}",
+                    report.removed_part_files,
+                    report.pruned_screenshots,
+                    report.truncated_logs,
+                    format_bytes(report.reclaimed_bytes)
+                ),
+                false,
+            );
+        }
     }
 
     fn set_notice(&mut self, msg: impl Into<String>, is_err: bool) {
@@ -955,7 +961,7 @@ impl MeshDeskApp {
             return;
         }
 
-        let next_host_runtime = match HostRuntimeConfig::from_app_config(&next_cfg) {
+        let next_host_runtime = match resolve_host_config(&next_cfg, &CliOverrides::default()) {
             Ok(h) => h,
             Err(err) => {
                 self.set_notice(format!("被控端配置校验失败：{err}"), true);
@@ -1199,75 +1205,26 @@ impl MeshDeskApp {
             Some(t) if !t.trim().is_empty() => t.trim().to_string(),
             _ => self.active_target_str(),
         };
-        if target.is_empty() {
-            self.set_notice("请先输入远端节点 ID 或连接凭证", true);
-            return;
-        }
-
-        let relay_parsed = match self.effective_relay_url() {
-            Ok(r) => r,
+        let draft_cfg = self.collect_config();
+        let spec = match build_session_spec_from_app(
+            &draft_cfg,
+            &target,
+            force_view_only,
+            self.active_relay_url.as_ref(),
+            Some(&self.active_key_path),
+        ) {
+            Ok(s) => s,
             Err(err) => {
                 self.set_notice(format!("{err}"), true);
                 return;
             }
         };
 
-        let is_ticket = match parse_target_auto(&target, relay_parsed.as_ref()) {
-            Ok((is_t, _)) => is_t,
-            Err(err) => {
-                self.set_notice(format!("目标地址无效：{err}"), true);
-                return;
-            }
-        };
-
-        let exe = match std::env::current_exe() {
-            Ok(e) => e,
-            Err(err) => {
-                self.set_notice(format!("无法定位 meshdesk 可执行文件：{err}"), true);
-                return;
-            }
-        };
-
-        let mut cmd = Command::new(exe);
-        cmd.arg("--no-host");
-        if let Some(cfg_path) = &self.explicit_config {
-            cmd.arg("--config").arg(cfg_path);
-        }
-        if is_ticket {
-            cmd.arg("--ticket").arg(&target);
-        } else {
-            cmd.arg("--peer-id").arg(&target);
-        }
-        if let Some(relay) = relay_parsed {
-            cmd.arg("--relay-url").arg(relay.to_string());
-        }
-        if let Some(tok) = self.effective_client_token() {
-            cmd.arg("--access-token").arg(tok);
-        }
-        cmd.arg("--max-width").arg(self.client_max_width.to_string());
-        cmd.arg("--fps").arg(self.client_fps.clamp(5, 60).to_string());
-        cmd.arg("--bitrate-kbps")
-            .arg(self.client_bitrate_kbps.to_string());
-        cmd.arg("--monitor").arg(self.client_monitor.to_string());
-        if force_view_only || self.client_view_only {
-            cmd.arg("--view-only");
-        }
-        if !self.client_clipboard {
-            cmd.arg("--no-clipboard");
-        }
-        if !self.client_audio {
-            cmd.arg("--no-audio");
-        }
-        if !self.client_auto_reconnect {
-            cmd.arg("--no-reconnect");
-        }
-
-        match cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id();
-                info!(pid, %target, "launched native remote desktop window");
+        match spec.spawn_child_window() {
+            Ok(pid) => {
+                info!(pid, %target, "launched native remote desktop window via session spec");
                 self.touch_device_connected(&target);
-                let mode_tag = if force_view_only || self.client_view_only {
+                let mode_tag = if spec.view_only {
                     "仅观看"
                 } else {
                     "操控模式"
@@ -1283,78 +1240,63 @@ impl MeshDeskApp {
         }
     }
 
-    fn trigger_ping_probe(&mut self, ctx: &egui::Context, override_target: Option<&str>) {
+    fn resolve_peer_target(
+        &mut self,
+        override_target: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Option<PeerTarget> {
         let target = match override_target {
             Some(t) if !t.trim().is_empty() => t.trim().to_string(),
             _ => self.active_target_str(),
         };
         if target.is_empty() {
             self.set_notice("请先输入远端节点 ID 或连接凭证", true);
-            return;
+            return None;
         }
         let relay = match self.effective_relay_url() {
             Ok(r) => r,
             Err(err) => {
                 self.set_notice(format!("{err}"), true);
-                return;
+                return None;
             }
         };
-        let target_addr = match parse_target_auto(&target, relay.as_ref()) {
+        let addr = match parse_target_auto(&target, relay.as_ref()) {
             Ok((_, addr)) => addr,
             Err(err) => {
                 self.set_notice(format!("目标地址无效：{err}"), true);
-                return;
+                return None;
             }
+        };
+        Some(PeerTarget {
+            addr,
+            access_token: self.effective_client_token(),
+            timeout,
+        })
+    }
+
+    fn trigger_ping_probe(&mut self, ctx: &egui::Context, override_target: Option<&str>) {
+        let Some(target) = self.resolve_peer_target(override_target, Some(Duration::from_secs(12)))
+        else {
+            return;
         };
 
         self.probe = ProbeOutcome::Loading("正在探测远端节点连通性与 NAT 打洞状态...".to_string());
-        let ep = self.endpoint.clone();
+        let client = Arc::clone(&self.remote_client);
         let tx = self.ev_tx.clone();
         let repaint = ctx.clone();
 
         self.rt_handle.spawn(async move {
-            let res = tokio::time::timeout(Duration::from_secs(12), async move {
-                let conn = ep
-                    .connect(target_addr, ALPN)
-                    .await
-                    .context("连接远端节点失败")?;
-                let (mut send, mut recv) = conn.open_bi().await.context("打开控制流失败")?;
-                let t0 = Instant::now();
-                let now_us = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_micros() as u64;
-                write_frame(
-                    &mut send,
-                    &ControlMessage::Ping {
-                        seq: 1,
-                        sent_at_us: now_us,
-                        payload: "desktop-probe".to_string(),
-                    },
-                )
-                .await?;
-                let reply = read_frame::<_, ControlMessage>(&mut recv).await?;
-                let rtt_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                let snap = inspect_active_path(&conn);
-                let _ = send.finish();
-                conn.close(0u32.into(), b"probe done");
-                let host_note = match reply {
-                    Some(ControlMessage::Pong { host_note, .. }) => host_note,
-                    _ => String::new(),
-                };
-                Ok::<_, anyhow::Error>(ProbeOutcome::PingOk {
-                    path_kind: snap.kind.to_string(),
-                    path_detail: snap.to_string(),
-                    rtt_ms,
-                    host_note,
-                })
-            })
-            .await;
-
-            let outcome = match res {
-                Ok(Ok(ok)) => ok,
-                Ok(Err(err)) => ProbeOutcome::Err(format!("探测失败：{err}")),
-                Err(_) => ProbeOutcome::Err("探测超时（12 秒内未收到回应）".to_string()),
+            let outcome = match client.ping_once(&target, "desktop-probe").await {
+                Ok(sample) => {
+                    let rtt_ms = (sample.rtt.as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                    ProbeOutcome::PingOk {
+                        path_kind: sample.path.kind.to_string(),
+                        path_detail: sample.path.to_string(),
+                        rtt_ms,
+                        host_note: sample.host_note,
+                    }
+                }
+                Err(err) => ProbeOutcome::Err(format!("探测失败：{err}")),
             };
             let _ = tx.send(AsyncEvent::Probe(outcome));
             repaint.request_repaint();
@@ -1362,68 +1304,31 @@ impl MeshDeskApp {
     }
 
     fn trigger_list_files(&mut self, ctx: &egui::Context, override_target: Option<&str>) {
-        let target = match override_target {
-            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
-            _ => self.active_target_str(),
-        };
-        if target.is_empty() {
-            self.set_notice("请先输入远端节点 ID 或连接凭证", true);
+        let Some(target) = self.resolve_peer_target(override_target, Some(Duration::from_secs(12)))
+        else {
             return;
-        }
-        let relay = match self.effective_relay_url() {
-            Ok(r) => r,
-            Err(err) => {
-                self.set_notice(format!("{err}"), true);
-                return;
-            }
-        };
-        let target_addr = match parse_target_auto(&target, relay.as_ref()) {
-            Ok((_, addr)) => addr,
-            Err(err) => {
-                self.set_notice(format!("目标地址无效：{err}"), true);
-                return;
-            }
         };
 
         self.remote_files = RemoteFilesState::Loading("正在读取远端共享目录...".to_string());
         self.remote_file_filter.clear();
-        let ep = self.endpoint.clone();
-        let token = self.effective_client_token();
+        let client = Arc::clone(&self.remote_client);
         let tx = self.ev_tx.clone();
         let repaint = ctx.clone();
 
         self.rt_handle.spawn(async move {
-            let res = tokio::time::timeout(Duration::from_secs(12), async move {
-                let conn = ep
-                    .connect(target_addr, ALPN_FILE)
-                    .await
-                    .context("连接远端文件服务失败")?;
-                let (mut send, mut recv) = conn.open_bi().await.context("打开文件通道失败")?;
-                write_frame(&mut send, &FileRequest::List { access_token: token }).await?;
-                let _ = send.finish();
-                let resp = read_frame::<_, FileResponse>(&mut recv).await?;
-                conn.close(0u32.into(), b"list done");
-                match resp {
-                    Some(FileResponse::ListResult { dir, files }) => Ok(RemoteFilesState::Loaded {
-                        dir,
-                        files: files
-                            .into_iter()
-                            .map(|f| FileRow {
-                                name: f.name,
-                                size: f.size,
-                            })
-                            .collect(),
-                    }),
-                    Some(FileResponse::Error { message }) => bail!("远端拒绝：{message}"),
-                    other => bail!("收到非预期响应：{other:?}"),
-                }
-            })
-            .await;
-
-            let state = match res {
-                Ok(Ok(ok)) => ok,
-                Ok(Err(err)) => RemoteFilesState::Err(format!("读取失败：{err}")),
-                Err(_) => RemoteFilesState::Err("读取远端文件列表超时".to_string()),
+            let state = match client.list_files(&target).await {
+                Ok(listing) => RemoteFilesState::Loaded {
+                    dir: listing.dir,
+                    files: listing
+                        .files
+                        .into_iter()
+                        .map(|f| FileRow {
+                            name: f.name,
+                            size: f.size,
+                        })
+                        .collect(),
+                },
+                Err(err) => RemoteFilesState::Err(format!("读取失败：{err}")),
             };
             let _ = tx.send(AsyncEvent::RemoteFiles(state));
             repaint.request_repaint();
@@ -1435,139 +1340,71 @@ impl MeshDeskApp {
             self.set_notice("当前已有文件传输任务正在进行，请稍候", true);
             return;
         }
-        let target = self.active_target_str();
-        if target.is_empty() {
-            self.set_notice("请先指定远端节点 ID", true);
+        let Some(target) = self.resolve_peer_target(None, None) else {
             return;
-        }
-        let relay = match self.effective_relay_url() {
-            Ok(r) => r,
-            Err(err) => {
-                self.set_notice(format!("{err}"), true);
-                return;
-            }
-        };
-        let target_addr = match parse_target_auto(&target, relay.as_ref()) {
-            Ok((_, addr)) => addr,
-            Err(err) => {
-                self.set_notice(format!("目标地址无效：{err}"), true);
-                return;
-            }
         };
 
         let dest_dir = self.resolved_transfer_dir();
         let _ = std::fs::create_dir_all(&dest_dir);
 
         self.transfer_busy = true;
+        self.transfer_progress = Some((0, 0));
         self.transfer_status = format!("正在下载：{remote_name} ...");
 
-        let ep = self.endpoint.clone();
-        let token = self.effective_client_token();
+        let client = Arc::clone(&self.remote_client);
         let tx = self.ev_tx.clone();
         let repaint = ctx.clone();
 
         self.rt_handle.spawn(async move {
             let start = Instant::now();
-            let res: Result<(u64, u32, PathBuf)> = async {
-                let conn = ep
-                    .connect(target_addr, ALPN_FILE)
-                    .await
-                    .context("连接远端文件服务失败")?;
-                let (mut send, mut recv) = conn.open_bi().await.context("打开文件通道失败")?;
-                write_frame(
-                    &mut send,
-                    &FileRequest::Pull {
-                        filename: remote_name.clone(),
-                        access_token: token,
-                    },
+            let prog_tx = tx.clone();
+            let prog_repaint = repaint.clone();
+            let prog_name = remote_name.clone();
+            let on_progress = Arc::new(move |p: TransferProgress| {
+                let mbps = (p.transferred_bytes as f64 / (1024.0 * 1024.0))
+                    / p.elapsed.as_secs_f64().max(0.001);
+                let _ = prog_tx.send(AsyncEvent::TransferProgress {
+                    transferred_bytes: p.transferred_bytes,
+                    total_bytes: p.total_bytes,
+                    status: format!(
+                        "正在下载：{}（{} / {} · {:.2} MiB/s）",
+                        prog_name,
+                        format_bytes(p.transferred_bytes),
+                        format_bytes(p.total_bytes),
+                        mbps
+                    ),
+                });
+                prog_repaint.request_repaint();
+            });
+
+            let res = client
+                .pull_file(
+                    &target,
+                    &remote_name,
+                    PullDestination::IntoDir(dest_dir),
+                    Some(on_progress),
                 )
-                .await?;
-                let _ = send.finish();
+                .await;
 
-                let (confirmed_name, total_size) = match read_frame::<_, FileResponse>(&mut recv).await? {
-                    Some(FileResponse::FileMeta { filename, size }) => (filename, size),
-                    Some(FileResponse::Error { message }) => bail!("远端拒绝下载：{message}"),
-                    other => bail!("收到非预期响应：{other:?}"),
-                };
-
-                let safe_name = Path::new(&confirmed_name)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("downloaded_file")
-                    .to_string();
-                let dest_path = dest_dir.join(&safe_name);
-                let part_path = PathBuf::from(format!("{}.meshdesk.part", dest_path.display()));
-
-                let mut file = tokio::fs::File::create(&part_path)
-                    .await
-                    .with_context(|| format!("无法创建临时文件 {}", part_path.display()))?;
-
-                let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-                let mut remaining = total_size;
-                let mut hasher = Crc32::new();
-                while remaining > 0 {
-                    let to_read = (remaining as usize).min(buf.len());
-                    match recv.read(&mut buf[..to_read]).await? {
-                        Some(n) if n > 0 => {
-                            file.write_all(&buf[..n]).await?;
-                            hasher.update(&buf[..n]);
-                            remaining -= n as u64;
-                        }
-                        _ => {
-                            drop(file);
-                            let _ = tokio::fs::remove_file(&part_path).await;
-                            bail!("传输中断：数据未接收完整");
-                        }
-                    }
-                }
-                file.flush().await?;
-                drop(file);
-                let local_crc = hasher.finalize();
-
-                let result = match read_frame::<_, FileResponse>(&mut recv).await? {
-                    Some(FileResponse::Done { bytes, crc32, .. }) => {
-                        if crc32 != local_crc {
-                            let _ = tokio::fs::remove_file(&part_path).await;
-                            bail!("CRC32 校验不一致");
-                        }
-                        tokio::fs::rename(&part_path, &dest_path).await?;
-                        Ok((bytes, crc32, dest_path))
-                    }
-                    Some(FileResponse::Error { message }) => {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                        bail!("远端错误：{message}");
-                    }
-                    other => {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                        bail!("非预期完成响应：{other:?}");
-                    }
-                };
-                conn.close(0u32.into(), b"pull done");
-                result
-            }
-            .await;
-
-            let elapsed = start.elapsed().as_secs_f64().max(0.001);
             let ev = match res {
-                Ok((bytes, crc32, dest)) => {
-                    let mbps = (bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                Ok(receipt) => {
+                    let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
+                    let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                    let saved = receipt
+                        .saved_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| receipt.filename.clone());
                     AsyncEvent::TransferDone {
                         record: TransferRecord {
                             is_upload: false,
                             filename: remote_name.clone(),
-                            bytes,
+                            bytes: receipt.bytes,
                             elapsed_secs: elapsed,
                             ok: true,
-                            detail: format!("{mbps:.2} MiB/s · CRC32 {:08x}", crc32),
+                            detail: format!("{mbps:.2} MiB/s · CRC32 {:08x}", receipt.crc32),
                         },
-                        notice: (
-                            format!(
-                                "下载完成：{}（已保存至 {}）",
-                                remote_name,
-                                dest.display()
-                            ),
-                            false,
-                        ),
+                        notice: (format!("下载完成：{}（已保存至 {}）", remote_name, saved), false),
                     }
                 }
                 Err(err) => AsyncEvent::TransferDone {
@@ -1575,7 +1412,7 @@ impl MeshDeskApp {
                         is_upload: false,
                         filename: remote_name.clone(),
                         bytes: 0,
-                        elapsed_secs: elapsed,
+                        elapsed_secs: start.elapsed().as_secs_f64().max(0.001),
                         ok: false,
                         detail: err.to_string(),
                     },
@@ -1592,24 +1429,8 @@ impl MeshDeskApp {
             self.set_notice("当前已有文件传输任务正在进行，请稍候", true);
             return;
         }
-        let target = self.active_target_str();
-        if target.is_empty() {
-            self.set_notice("请先指定远端节点 ID", true);
+        let Some(target) = self.resolve_peer_target(None, None) else {
             return;
-        }
-        let relay = match self.effective_relay_url() {
-            Ok(r) => r,
-            Err(err) => {
-                self.set_notice(format!("{err}"), true);
-                return;
-            }
-        };
-        let target_addr = match parse_target_auto(&target, relay.as_ref()) {
-            Ok((_, addr)) => addr,
-            Err(err) => {
-                self.set_notice(format!("目标地址无效：{err}"), true);
-                return;
-            }
         };
 
         let filename = match local_path.file_name().and_then(|n| n.to_str()) {
@@ -1621,89 +1442,54 @@ impl MeshDeskApp {
         };
 
         self.transfer_busy = true;
+        self.transfer_progress = Some((0, 0));
         self.transfer_status = format!("正在上传：{filename} ...");
 
-        let ep = self.endpoint.clone();
-        let token = self.effective_client_token();
+        let client = Arc::clone(&self.remote_client);
         let tx = self.ev_tx.clone();
         let repaint = ctx.clone();
 
         self.rt_handle.spawn(async move {
             let start = Instant::now();
-            let res: Result<(u64, u32)> = async {
-                let mut file = tokio::fs::File::open(&local_path)
-                    .await
-                    .with_context(|| format!("无法打开本地文件 {}", local_path.display()))?;
-                let meta = file.metadata().await?;
-                if !meta.is_file() {
-                    bail!("目标不是常规文件");
-                }
-                let total_size = meta.len();
+            let prog_tx = tx.clone();
+            let prog_repaint = repaint.clone();
+            let prog_name = filename.clone();
+            let on_progress = Arc::new(move |p: TransferProgress| {
+                let mbps = (p.transferred_bytes as f64 / (1024.0 * 1024.0))
+                    / p.elapsed.as_secs_f64().max(0.001);
+                let _ = prog_tx.send(AsyncEvent::TransferProgress {
+                    transferred_bytes: p.transferred_bytes,
+                    total_bytes: p.total_bytes,
+                    status: format!(
+                        "正在上传：{}（{} / {} · {:.2} MiB/s）",
+                        prog_name,
+                        format_bytes(p.transferred_bytes),
+                        format_bytes(p.total_bytes),
+                        mbps
+                    ),
+                });
+                prog_repaint.request_repaint();
+            });
 
-                let conn = ep
-                    .connect(target_addr, ALPN_FILE)
-                    .await
-                    .context("连接远端文件服务失败")?;
-                let (mut send, mut recv) = conn.open_bi().await.context("打开文件通道失败")?;
-                write_frame(
-                    &mut send,
-                    &FileRequest::Push {
-                        filename: filename.clone(),
-                        size: total_size,
-                        access_token: token,
-                    },
-                )
-                .await?;
+            let res = client
+                .push_file(&target, &local_path, None, Some(on_progress))
+                .await;
 
-                match read_frame::<_, FileResponse>(&mut recv).await? {
-                    Some(FileResponse::Ready) => {}
-                    Some(FileResponse::Error { message }) => bail!("远端拒绝上传：{message}"),
-                    other => bail!("非预期响应：{other:?}"),
-                }
-
-                let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-                let mut hasher = Crc32::new();
-                loop {
-                    let n = file.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    send.write_all(&buf[..n]).await?;
-                    hasher.update(&buf[..n]);
-                }
-                let _ = send.finish();
-                let local_crc = hasher.finalize();
-
-                let result = match read_frame::<_, FileResponse>(&mut recv).await? {
-                    Some(FileResponse::Done { bytes, crc32, .. }) => {
-                        if crc32 != local_crc {
-                            bail!("CRC32 校验不一致");
-                        }
-                        Ok((bytes, crc32))
-                    }
-                    Some(FileResponse::Error { message }) => bail!("远端写入失败：{message}"),
-                    other => bail!("非预期完成响应：{other:?}"),
-                };
-                conn.close(0u32.into(), b"push done");
-                result
-            }
-            .await;
-
-            let elapsed = start.elapsed().as_secs_f64().max(0.001);
             let ev = match res {
-                Ok((bytes, crc32)) => {
-                    let mbps = (bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                Ok(receipt) => {
+                    let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
+                    let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
                     AsyncEvent::TransferDone {
                         record: TransferRecord {
                             is_upload: true,
                             filename: filename.clone(),
-                            bytes,
+                            bytes: receipt.bytes,
                             elapsed_secs: elapsed,
                             ok: true,
-                            detail: format!("{mbps:.2} MiB/s · CRC32 {:08x}", crc32),
+                            detail: format!("{mbps:.2} MiB/s · CRC32 {:08x}", receipt.crc32),
                         },
                         notice: (
-                            format!("上传完成：{}（{}）", filename, format_bytes(bytes)),
+                            format!("上传完成：{}（{}）", filename, format_bytes(receipt.bytes)),
                             false,
                         ),
                     }
@@ -1713,7 +1499,7 @@ impl MeshDeskApp {
                         is_upload: true,
                         filename: filename.clone(),
                         bytes: 0,
-                        elapsed_secs: elapsed,
+                        elapsed_secs: start.elapsed().as_secs_f64().max(0.001),
                         ok: false,
                         detail: err.to_string(),
                     },
@@ -1730,8 +1516,17 @@ impl MeshDeskApp {
             match ev {
                 AsyncEvent::Probe(outcome) => self.probe = outcome,
                 AsyncEvent::RemoteFiles(state) => self.remote_files = state,
+                AsyncEvent::TransferProgress {
+                    transferred_bytes,
+                    total_bytes,
+                    status,
+                } => {
+                    self.transfer_progress = Some((transferred_bytes, total_bytes));
+                    self.transfer_status = status;
+                }
                 AsyncEvent::TransferDone { record, notice } => {
                     self.transfer_busy = false;
+                    self.transfer_progress = None;
                     self.transfer_status.clear();
                     if self.transfer_history.len() >= MAX_TRANSFER_HISTORY {
                         self.transfer_history.pop_back();
@@ -2847,10 +2642,22 @@ impl MeshDeskApp {
             if self.transfer_busy {
                 ui.add_space(8.0);
                 subtle_card_frame(ui, p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(egui::RichText::new(&self.transfer_status).strong());
                     });
+                    if let Some((done, total)) = self.transfer_progress
+                        && total > 0
+                    {
+                        ui.add_space(4.0);
+                        let ratio = (done as f32 / total as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(ratio)
+                                .show_percentage()
+                                .desired_height(14.0),
+                        );
+                    }
                 });
             }
         });

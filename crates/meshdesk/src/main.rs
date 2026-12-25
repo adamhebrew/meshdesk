@@ -4,33 +4,28 @@ mod autostart;
 mod client_app;
 mod desktop_ui;
 mod host_service;
+mod remote_client;
+mod runtime_config;
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use iroh::RelayUrl;
 use meshdesk_media::capture::ScreenCapturer;
 use meshdesk_proto::{ALPN, ALPN_AUDIO, ALPN_FILE};
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
-    config::{
-        DEFAULT_MAX_LOG_FILE_BYTES, DEFAULT_MAX_SCREENSHOTS_MB, DEFAULT_MAX_TRANSFER_DIR_MB,
-        DEFAULT_MAX_UPLOAD_FILE_MB, cleanup_stale_part_files, default_data_dir, load_app_config,
-        prune_dir_to_budget, resolve_config_path, resolve_data_path, truncate_oversized_logs,
-    },
-    identity::parse_endpoint_id,
+    config::{default_data_dir, load_app_config, resolve_config_path},
+    storage::{HygieneMode, StorageGovernance},
 };
-use iroh::RelayUrl;
 use tracing::info;
 
-use crate::client_app::{
-    ClientRuntimeConfig, run_diagnostic_mode, run_file_transfer_mode, run_remote_desktop_gui,
-};
+use crate::client_app::{run_diagnostic_mode, run_file_transfer_mode, run_remote_desktop_gui};
 use crate::desktop_ui::{DesktopUiInit, run_desktop_console};
-use crate::host_service::{HostRuntimeConfig, print_host_banner, spawn_host_router};
+use crate::host_service::{print_host_banner, spawn_host_router};
+use crate::runtime_config::{CliOverrides, RemoteSessionSpec, resolve_runtime};
 
 /// meshdesk 统一原生 C/S 远控应用（Windows / macOS Apple Silicon）
 /// 同一个桌面程序可同时作为被控端与主控端运行（纯原生 C/S 架构，不依赖浏览器）：
@@ -40,6 +35,10 @@ use crate::host_service::{HostRuntimeConfig, print_host_banner, spawn_host_route
 #[derive(Debug, Parser)]
 #[command(name = "meshdesk", version)]
 struct Args {
+    /// 内部参数：从标准输入读取序列化后的 RemoteSessionSpec JSON 并直接启动远控桌面窗口
+    #[arg(long, default_value_t = false, hide = true)]
+    session_stdin: bool,
+
     /// 可选配置文件路径（不传时默认读写系统应用数据目录中的 meshdesk.toml）
     #[arg(long)]
     config: Option<PathBuf>,
@@ -195,27 +194,6 @@ fn build_bounded_runtime(workers: usize) -> Result<tokio::runtime::Runtime> {
         .map_err(Into::into)
 }
 
-/// 启动时自动执行磁盘配额清理：清理过期分片、按配额裁剪截图目录、截断超限后台日志。
-fn run_startup_disk_hygiene(transfer_dir: &Path, max_screenshots_mb: u64) {
-    cleanup_stale_part_files(transfer_dir, Duration::from_secs(3600));
-    let shots_dir = default_data_dir().join("screenshots");
-    prune_dir_to_budget(
-        &shots_dir,
-        ".bmp",
-        max_screenshots_mb.max(10) * 1024 * 1024,
-        30,
-    );
-    truncate_oversized_logs(&default_data_dir().join("logs"), DEFAULT_MAX_LOG_FILE_BYTES);
-    #[cfg(target_os = "macos")]
-    if let Ok(home) = std::env::var("HOME") {
-        let mac_logs = PathBuf::from(home)
-            .join("Library")
-            .join("Logs")
-            .join("meshdesk");
-        truncate_oversized_logs(&mac_logs, DEFAULT_MAX_LOG_FILE_BYTES);
-    }
-}
-
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -225,6 +203,12 @@ fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+
+    if args.session_stdin {
+        let _ = std::fs::create_dir_all(default_data_dir());
+        let spec = RemoteSessionSpec::read_from_stdin()?;
+        return run_remote_desktop_gui(spec, None);
+    }
 
     if args.install_autostart {
         return autostart::install_autostart(args.config.as_ref());
@@ -258,126 +242,63 @@ fn main() -> Result<()> {
     let _ = std::fs::create_dir_all(default_data_dir());
     let config_path = resolve_config_path(args.config.as_deref());
     let file_cfg = load_app_config(args.config.as_deref())?;
-    let initial_app_cfg = file_cfg.clone();
-    let hp = file_cfg.host;
-    let cp = file_cfg.client;
-
-    let relay_url: Option<RelayUrl> = match args.relay_url {
-        Some(url) => Some(url),
-        None => match file_cfg.relay_url.or(hp.relay_url).or(cp.relay_url) {
-            Some(raw) => Some(raw.parse()?),
-            None => None,
-        },
-    };
-
-    let key_path = resolve_data_path(
-        args.key_path
-            .or(file_cfg.key_path)
-            .or(hp.key_path)
-            .or(cp.key_path)
-            .as_deref()
-            .unwrap_or_else(|| Path::new("meshdesk.key")),
-    );
-
-    let host_token = args
-        .access_token
-        .clone()
-        .or(hp.access_token)
-        .or(file_cfg.access_token.clone())
-        .filter(|s| !s.is_empty());
-    let client_token = args
-        .access_token
-        .or(cp.access_token)
-        .or(file_cfg.access_token)
-        .filter(|s| !s.is_empty());
-
-    let mut allow_peers = HashSet::new();
-    for raw in hp.allow_peers.iter().chain(args.allow_peers.iter()) {
-        allow_peers.insert(parse_endpoint_id(raw)?);
-    }
-
-    let transfer_dir_path = resolve_data_path(
-        args.transfer_dir
-            .or(hp.transfer_dir)
-            .as_deref()
-            .unwrap_or_else(|| Path::new("meshdesk-shared")),
-    );
-    let max_screenshots_mb = cp
-        .max_screenshots_mb
-        .unwrap_or(DEFAULT_MAX_SCREENSHOTS_MB)
-        .clamp(10, 2048);
-    run_startup_disk_hygiene(&transfer_dir_path, max_screenshots_mb);
-
-    let host_cfg = HostRuntimeConfig {
-        allow_peers: Arc::new(allow_peers),
-        access_token: host_token.map(Arc::new),
-        transfer_dir: Arc::new(transfer_dir_path),
-        enable_file_transfer: !args.no_file_transfer && hp.file_transfer.unwrap_or(true),
-        max_upload_file_mb: hp
-            .max_upload_file_mb
-            .unwrap_or(DEFAULT_MAX_UPLOAD_FILE_MB)
-            .clamp(1, 4096),
-        max_transfer_dir_mb: hp
-            .max_transfer_dir_mb
-            .unwrap_or(DEFAULT_MAX_TRANSFER_DIR_MB)
-            .clamp(16, 16384),
-        allow_input: !args.no_input && hp.allow_input.unwrap_or(true),
-        enable_clipboard: !args.no_clipboard && hp.clipboard.unwrap_or(true),
-        enable_audio: !args.no_audio && hp.audio.unwrap_or(true),
-        default_monitor: args.monitor.or(hp.monitor).unwrap_or(0),
-        default_bitrate_kbps: args.bitrate_kbps.or(hp.bitrate_kbps).unwrap_or(4000),
-    };
-
-    let peer_id = args.peer_id.or(cp.peer_id);
-    let client_cfg = ClientRuntimeConfig {
-        ticket: args.ticket,
-        peer_id,
-        relay_url: relay_url.clone(),
-        key_path: key_path.clone(),
-        access_token: client_token,
+    let cli_overrides = CliOverrides {
+        relay_url: args.relay_url,
+        key_path: args.key_path,
+        access_token: args.access_token,
         enable_n0_discovery: args.enable_n0_discovery,
+        allow_peers: args.allow_peers,
+        transfer_dir: args.transfer_dir,
+        no_file_transfer: args.no_file_transfer,
+        no_input: args.no_input,
+        no_clipboard: args.no_clipboard,
+        no_audio: args.no_audio,
+        no_host: args.no_host,
+        ticket: args.ticket,
+        peer_id: args.peer_id,
         send_file: args.send_file,
         remote_name: args.remote_name,
         pull_file: args.pull_file,
         out: args.out,
         list_remote_files: args.list_remote_files,
-        max_width: args.max_width.or(cp.max_width).unwrap_or(1280),
-        fps: args.fps.or(cp.fps).unwrap_or(30).clamp(5, 60),
-        bitrate_kbps: args.bitrate_kbps.or(cp.bitrate_kbps).unwrap_or(4000),
-        monitor: args.monitor.or(cp.monitor).unwrap_or(0),
-        view_only: args.view_only || cp.view_only.unwrap_or(false),
-        enable_clipboard: !args.no_clipboard && cp.clipboard.unwrap_or(true),
-        enable_audio: !args.no_audio && cp.audio.unwrap_or(true),
-        auto_reconnect: !args.no_reconnect && cp.auto_reconnect.unwrap_or(true),
-        max_screenshots_mb,
+        max_width: args.max_width,
+        fps: args.fps,
+        bitrate_kbps: args.bitrate_kbps,
+        monitor: args.monitor,
+        view_only: args.view_only,
+        no_reconnect: args.no_reconnect,
+        ping_only: args.ping_only,
         count: args.count,
         interval_ms: args.interval_ms,
         interactive: args.interactive,
     };
+    let resolved = resolve_runtime(&file_cfg, &cli_overrides)?;
+    StorageGovernance::new(resolved.storage_policy).run_hygiene(HygieneMode::Startup);
 
     // 1) 单次文件传输工具模式
-    if client_cfg.send_file.is_some()
-        || client_cfg.pull_file.is_some()
-        || client_cfg.list_remote_files
-    {
+    if let Some(job) = resolved.file_transfer {
         let rt = build_bounded_runtime(1)?;
-        return rt.block_on(run_file_transfer_mode(client_cfg));
+        return rt.block_on(run_file_transfer_mode(job));
     }
 
     // 2) 单次网络诊断模式
-    if args.ping_only || client_cfg.interactive {
+    if let Some(job) = resolved.diagnostic {
         let rt = build_bounded_runtime(1)?;
-        return rt.block_on(run_diagnostic_mode(client_cfg));
+        return rt.block_on(run_diagnostic_mode(job));
     }
 
     // 3) 静默无界面后台被控守护模式（--host-only，用于系统开机后台自启）
     if args.host_only {
         let rt = build_bounded_runtime(2)?;
+        let key_path = resolved.key_path;
+        let relay_url = resolved.relay_url;
+        let host_cfg = resolved.host;
+        let enable_n0 = args.enable_n0_discovery;
         return rt.block_on(async move {
             let transport_cfg = TransportConfig {
                 key_path: Some(key_path),
                 relay_url: relay_url.clone(),
-                enable_n0_discovery: args.enable_n0_discovery,
+                enable_n0_discovery: enable_n0,
                 alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()],
             };
             let endpoint = bind_endpoint(&transport_cfg).await?;
@@ -395,15 +316,18 @@ fn main() -> Result<()> {
     }
 
     // 4) 默认原生 C/S 桌面客户端模式（未指定远端目标时：同时运行本机被控服务 + 原生桌面控制台）
-    let has_remote_target = client_cfg.ticket.is_some() || client_cfg.peer_id.is_some();
-    if !has_remote_target {
+    if !resolved.session.has_target() {
         let rt = build_bounded_runtime(2)?;
+        let key_path = resolved.key_path;
+        let relay_url = resolved.relay_url;
+        let host_cfg = resolved.host;
+        let enable_n0 = args.enable_n0_discovery;
 
         let (endpoint, router, shared_host_cfg) = rt.block_on(async {
             let transport_cfg = TransportConfig {
                 key_path: Some(key_path.clone()),
                 relay_url: relay_url.clone(),
-                enable_n0_discovery: args.enable_n0_discovery,
+                enable_n0_discovery: enable_n0,
                 alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()],
             };
             let endpoint = bind_endpoint(&transport_cfg).await?;
@@ -418,7 +342,7 @@ fn main() -> Result<()> {
             rt_handle: rt.handle().clone(),
             endpoint,
             host_cfg: shared_host_cfg,
-            app_cfg: initial_app_cfg,
+            app_cfg: file_cfg,
             config_path,
             explicit_config: args.config,
             active_relay_url: relay_url,
@@ -431,6 +355,8 @@ fn main() -> Result<()> {
     }
 
     // 5) 直接远控桌面窗口模式（传入 --peer-id / --ticket 或配置了 client.peer_id）
-    let enable_local_host = !args.no_host && hp.enabled.unwrap_or(true);
-    run_remote_desktop_gui(client_cfg, enable_local_host.then_some(host_cfg))
+    run_remote_desktop_gui(
+        resolved.session,
+        resolved.host_enabled.then_some(resolved.host),
+    )
 }

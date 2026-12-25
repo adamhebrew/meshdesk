@@ -16,61 +16,31 @@ use meshdesk_media::{
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioStartRequest, AudioStartResponse,
-    ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, InputEvent, KeyCode,
-    MouseButtonKind, VideoFrameHeader, read_audio_frame, read_frame, read_video_frame, write_frame,
+    ControlMessage, InputEvent, KeyCode, MouseButtonKind, VideoFrameHeader, read_audio_frame,
+    read_frame, read_video_frame, write_frame,
 };
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
-    config::{default_data_dir, prune_dir_to_budget},
     path::{ActivePathKind, inspect_active_path},
     resolve_target_addr,
+    storage::{StorageGovernance, StoragePolicy},
 };
-use iroh::RelayUrl;
 use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::host_service::{HostRuntimeConfig, print_host_banner, spawn_host_router};
-
-/// 主控端运行参数（当 `host_service` 为 `Some` 时，与本机被控服务共享同一个 Endpoint 同时运行）。
-#[derive(Debug, Clone)]
-pub struct ClientRuntimeConfig {
-    pub ticket: Option<String>,
-    pub peer_id: Option<String>,
-    pub relay_url: Option<RelayUrl>,
-    pub key_path: PathBuf,
-    pub access_token: Option<String>,
-    pub enable_n0_discovery: bool,
-    pub send_file: Option<PathBuf>,
-    pub remote_name: Option<String>,
-    pub pull_file: Option<String>,
-    pub out: Option<PathBuf>,
-    pub list_remote_files: bool,
-    pub max_width: u16,
-    pub fps: u8,
-    pub bitrate_kbps: u32,
-    pub monitor: usize,
-    pub view_only: bool,
-    pub enable_clipboard: bool,
-    pub enable_audio: bool,
-    pub auto_reconnect: bool,
-    pub max_screenshots_mb: u64,
-    pub count: u64,
-    pub interval_ms: u64,
-    pub interactive: bool,
-}
+use crate::remote_client::{
+    IrohRemoteClient, PeerTarget, PullDestination, RemoteClient, TransferProgress,
+};
+use crate::runtime_config::{
+    DiagnosticJob, DiagnosticMode, FileTransferAction, FileTransferJob, RemoteSessionSpec,
+};
 
 struct RawEncodedVideo {
     header: VideoFrameHeader,
     payload: Bytes,
-}
-
-fn now_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64
 }
 
 fn now_secs() -> u64 {
@@ -106,8 +76,9 @@ fn save_screenshot_bmp(
     if width == 0 || height == 0 || framebuffer.len() < width * height {
         bail!("framebuffer is empty");
     }
-    let shots_dir = default_data_dir().join("screenshots");
-    let _ = std::fs::create_dir_all(&shots_dir);
+    let storage = StorageGovernance::new(StoragePolicy::for_screenshots(max_screenshots_mb));
+    let shots_dir = storage.screenshots_dir();
+    let _ = std::fs::create_dir_all(shots_dir);
     let filename = shots_dir.join(format!("meshdesk-shot-{}.bmp", now_secs()));
     let row_raw = width * 3;
     let row_stride = (row_raw + 3) & !3;
@@ -151,12 +122,7 @@ fn save_screenshot_bmp(
         .with_context(|| format!("failed to create screenshot {}", filename.display()))?;
     f.write_all(&out)?;
     drop(f);
-    prune_dir_to_budget(
-        &shots_dir,
-        ".bmp",
-        max_screenshots_mb.max(10) * 1024 * 1024,
-        30,
-    );
+    storage.prune_screenshots();
     Ok(filename)
 }
 
@@ -192,9 +158,10 @@ fn release_all_inputs(
 
 /// 启动实时远控桌面窗口；当 `host_service` 为 `Some` 时，同时在同一节点上提供本机被控服务（双向互控）。
 pub fn run_remote_desktop_gui(
-    cfg: ClientRuntimeConfig,
+    cfg: RemoteSessionSpec,
     host_service: Option<HostRuntimeConfig>,
 ) -> Result<()> {
+    let relay_url = cfg.parsed_relay_url()?;
     let display_slot = FreshnessSlot::<DecodedDisplayFrame>::shared();
     let encoded_slot = FreshnessSlot::<RawEncodedVideo>::shared();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -312,7 +279,7 @@ pub fn run_remote_desktop_gui(
                 };
                 let transport_cfg = TransportConfig {
                     key_path: Some(net_cfg.key_path.clone()),
-                    relay_url: net_cfg.relay_url.clone(),
+                    relay_url: relay_url.clone(),
                     enable_n0_discovery: net_cfg.enable_n0_discovery,
                     alpns,
                 };
@@ -333,7 +300,7 @@ pub fn run_remote_desktop_gui(
                 let host_router = if let Some(hcfg) = host_service {
                     print_host_banner(
                         &endpoint,
-                        net_cfg.relay_url.as_ref(),
+                        relay_url.as_ref(),
                         &hcfg,
                         "HOST+CLIENT",
                     );
@@ -348,7 +315,7 @@ pub fn run_remote_desktop_gui(
                 let target = match resolve_target_addr(
                     net_cfg.ticket.as_deref(),
                     net_cfg.peer_id.as_deref(),
-                    net_cfg.relay_url.as_ref(),
+                    relay_url.as_ref(),
                 ) {
                     Ok(t) => t,
                     Err(err) => {
@@ -818,265 +785,157 @@ pub fn run_remote_desktop_gui(
 }
 
 /// 独立 QUIC 文件传输模式（`--send-file` / `--pull-file` / `--list-remote-files`）。
-pub async fn run_file_transfer_mode(cfg: ClientRuntimeConfig) -> Result<()> {
+pub async fn run_file_transfer_mode(job: FileTransferJob) -> Result<()> {
     let transport_cfg = TransportConfig {
-        key_path: Some(cfg.key_path.clone()),
-        relay_url: cfg.relay_url.clone(),
-        enable_n0_discovery: cfg.enable_n0_discovery,
+        key_path: Some(job.key_path.clone()),
+        relay_url: job.relay_url.clone(),
+        enable_n0_discovery: job.enable_n0_discovery,
         alpns: vec![],
     };
 
     let endpoint = bind_endpoint(&transport_cfg).await?;
     endpoint.online().await;
 
-    let target = resolve_target_addr(
-        cfg.ticket.as_deref(),
-        cfg.peer_id.as_deref(),
-        cfg.relay_url.as_ref(),
+    let addr = resolve_target_addr(
+        job.ticket.as_deref(),
+        job.peer_id.as_deref(),
+        job.relay_url.as_ref(),
     )?;
+    let target = PeerTarget {
+        addr,
+        access_token: job.access_token.clone(),
+        timeout: None,
+    };
+    let client = IrohRemoteClient::new(endpoint.clone());
 
-    let conn = endpoint
-        .connect(target, ALPN_FILE)
-        .await
-        .context("failed to connect to remote meshdesk file service")?;
-    let path = inspect_active_path(&conn);
-    println!("Connected file channel | path={path}");
-
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .context("failed to open file transfer bi-stream")?;
-
-    if cfg.list_remote_files {
-        write_frame(
-            &mut send,
-            &FileRequest::List {
-                access_token: cfg.access_token.clone(),
-            },
-        )
-        .await?;
-        let _ = send.finish();
-
-        match read_frame::<_, FileResponse>(&mut recv).await? {
-            Some(FileResponse::ListResult { dir, files }) => {
-                println!("Remote shared directory: {dir}");
-                if files.is_empty() {
+    let outcome: Result<()> = async {
+        match job.action {
+            FileTransferAction::List => {
+                let listing = client.list_files(&target).await?;
+                println!("Connected file channel | path={}", listing.path);
+                println!("Remote shared directory: {}", listing.dir);
+                if listing.files.is_empty() {
                     println!("  (empty)");
                 } else {
-                    for f in files {
+                    for f in listing.files {
                         println!("  {:>12}  {}", format_bytes(f.size), f.name);
                     }
                 }
             }
-            Some(FileResponse::Error { message }) => bail!("host error: {message}"),
-            other => bail!("unexpected response: {other:?}"),
-        }
-    } else if let Some(local_path) = cfg.send_file {
-        let mut file = tokio::fs::File::open(&local_path)
-            .await
-            .with_context(|| format!("failed to open local file {}", local_path.display()))?;
-        let meta = file.metadata().await?;
-        if !meta.is_file() {
-            bail!("{} is not a regular file", local_path.display());
-        }
-        let total_size = meta.len();
-        let filename = match cfg.remote_name {
-            Some(name) => name,
-            None => local_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .context("invalid local filename")?
-                .to_string(),
-        };
+            FileTransferAction::Push {
+                local_path,
+                remote_name,
+            } => {
+                let label = remote_name
+                    .clone()
+                    .or_else(|| {
+                        local_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(String::from)
+                    })
+                    .unwrap_or_else(|| local_path.display().to_string());
+                let progress_cb = Arc::new(move |p: TransferProgress| {
+                    let pct = if p.total_bytes > 0 {
+                        (p.transferred_bytes as f64 / p.total_bytes as f64) * 100.0
+                    } else {
+                        100.0
+                    };
+                    let mbps = (p.transferred_bytes as f64 / (1024.0 * 1024.0))
+                        / p.elapsed.as_secs_f64().max(0.001);
+                    eprint!(
+                        "\rUploading {} : {}/{} ({:.1}%) @ {:.2} MiB/s",
+                        label,
+                        format_bytes(p.transferred_bytes),
+                        format_bytes(p.total_bytes),
+                        pct,
+                        mbps
+                    );
+                    let _ = std::io::stderr().flush();
+                });
 
-        write_frame(
-            &mut send,
-            &FileRequest::Push {
-                filename: filename.clone(),
-                size: total_size,
-                access_token: cfg.access_token.clone(),
-            },
-        )
-        .await?;
-
-        match read_frame::<_, FileResponse>(&mut recv).await? {
-            Some(FileResponse::Ready) => {}
-            Some(FileResponse::Error { message }) => bail!("host rejected upload: {message}"),
-            other => bail!("unexpected response before upload: {other:?}"),
-        }
-
-        let start = Instant::now();
-        let mut last_report = Instant::now();
-        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-        let mut sent = 0u64;
-        let mut hasher = Crc32::new();
-
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            send.write_all(&buf[..n]).await?;
-            hasher.update(&buf[..n]);
-            sent += n as u64;
-
-            if last_report.elapsed() >= Duration::from_millis(500) {
-                let pct = if total_size > 0 {
-                    (sent as f64 / total_size as f64) * 100.0
-                } else {
-                    100.0
-                };
-                let mbps = (sent as f64 / (1024.0 * 1024.0))
-                    / start.elapsed().as_secs_f64().max(0.001);
-                eprint!(
-                    "\rUploading {} : {}/{} ({:.1}%) @ {:.2} MiB/s",
-                    filename,
-                    format_bytes(sent),
-                    format_bytes(total_size),
-                    pct,
-                    mbps
-                );
-                let _ = std::io::stderr().flush();
-                last_report = Instant::now();
-            }
-        }
-        let _ = send.finish();
-        let local_crc = hasher.finalize();
-
-        match read_frame::<_, FileResponse>(&mut recv).await? {
-            Some(FileResponse::Done {
-                bytes,
-                crc32,
-                saved_name,
-            }) => {
-                let elapsed = start.elapsed().as_secs_f64().max(0.001);
-                let mbps = (bytes as f64 / (1024.0 * 1024.0)) / elapsed;
-                if crc32 != local_crc {
-                    bail!("CRC32 mismatch! local={local_crc:08x}, remote={crc32:08x}");
-                }
+                let receipt = client
+                    .push_file(
+                        &target,
+                        &local_path,
+                        remote_name.as_deref(),
+                        Some(progress_cb),
+                    )
+                    .await?;
+                let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
+                let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
                 eprintln!();
+                println!("Connected file channel | path={}", receipt.path);
                 println!(
                     "Upload complete: {} ({}) in {:.2}s ({:.2} MiB/s, crc32={:08x})",
-                    saved_name.unwrap_or(filename),
-                    format_bytes(bytes),
+                    receipt.filename,
+                    format_bytes(receipt.bytes),
                     elapsed,
                     mbps,
-                    crc32
+                    receipt.crc32
                 );
             }
-            Some(FileResponse::Error { message }) => bail!("host upload error: {message}"),
-            other => bail!("unexpected upload completion response: {other:?}"),
-        }
-    } else if let Some(remote_name) = cfg.pull_file {
-        write_frame(
-            &mut send,
-            &FileRequest::Pull {
-                filename: remote_name.clone(),
-                access_token: cfg.access_token.clone(),
-            },
-        )
-        .await?;
-        let _ = send.finish();
+            FileTransferAction::Pull { remote_name, out } => {
+                let dest = match out {
+                    Some(path) => PullDestination::ExactPath(path),
+                    None => PullDestination::IntoDir(PathBuf::from(".")),
+                };
+                let label = remote_name.clone();
+                let progress_cb = Arc::new(move |p: TransferProgress| {
+                    let pct = if p.total_bytes > 0 {
+                        (p.transferred_bytes as f64 / p.total_bytes as f64) * 100.0
+                    } else {
+                        100.0
+                    };
+                    let mbps = (p.transferred_bytes as f64 / (1024.0 * 1024.0))
+                        / p.elapsed.as_secs_f64().max(0.001);
+                    eprint!(
+                        "\rDownloading {} : {}/{} ({:.1}%) @ {:.2} MiB/s",
+                        label,
+                        format_bytes(p.transferred_bytes),
+                        format_bytes(p.total_bytes),
+                        pct,
+                        mbps
+                    );
+                    let _ = std::io::stderr().flush();
+                });
 
-        let (confirmed_name, total_size) = match read_frame::<_, FileResponse>(&mut recv).await? {
-            Some(FileResponse::FileMeta { filename, size }) => (filename, size),
-            Some(FileResponse::Error { message }) => bail!("host rejected download: {message}"),
-            other => bail!("unexpected response before download: {other:?}"),
-        };
-
-        let dest_path = cfg.out.unwrap_or_else(|| PathBuf::from(&confirmed_name));
-        let part_path = PathBuf::from(format!("{}.meshdesk.part", dest_path.display()));
-        let mut file = tokio::fs::File::create(&part_path)
-            .await
-            .with_context(|| format!("failed to create local file {}", part_path.display()))?;
-
-        let start = Instant::now();
-        let mut last_report = Instant::now();
-        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-        let mut remaining = total_size;
-        let mut received = 0u64;
-        let mut hasher = Crc32::new();
-
-        while remaining > 0 {
-            let to_read = (remaining as usize).min(buf.len());
-            match recv.read(&mut buf[..to_read]).await? {
-                Some(n) if n > 0 => {
-                    file.write_all(&buf[..n]).await?;
-                    hasher.update(&buf[..n]);
-                    received += n as u64;
-                    remaining -= n as u64;
-                    if last_report.elapsed() >= Duration::from_millis(500) {
-                        let pct = if total_size > 0 {
-                            (received as f64 / total_size as f64) * 100.0
-                        } else {
-                            100.0
-                        };
-                        let mbps = (received as f64 / (1024.0 * 1024.0))
-                            / start.elapsed().as_secs_f64().max(0.001);
-                        eprint!(
-                            "\rDownloading {} : {}/{} ({:.1}%) @ {:.2} MiB/s",
-                            confirmed_name,
-                            format_bytes(received),
-                            format_bytes(total_size),
-                            pct,
-                            mbps
-                        );
-                        let _ = std::io::stderr().flush();
-                        last_report = Instant::now();
-                    }
-                }
-                _ => {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    bail!("unexpected EOF after {received}/{total_size} bytes");
-                }
-            }
-        }
-        file.flush().await?;
-        drop(file);
-        let local_crc = hasher.finalize();
-
-        match read_frame::<_, FileResponse>(&mut recv).await? {
-            Some(FileResponse::Done { bytes, crc32, .. }) => {
-                if crc32 != local_crc {
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    bail!("CRC32 mismatch! local={local_crc:08x}, remote={crc32:08x}");
-                }
-                tokio::fs::rename(&part_path, &dest_path).await?;
-                let elapsed = start.elapsed().as_secs_f64().max(0.001);
-                let mbps = (bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                let receipt = client
+                    .pull_file(&target, &remote_name, dest, Some(progress_cb))
+                    .await?;
+                let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
+                let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                let saved_display = receipt
+                    .saved_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or(receipt.filename);
                 eprintln!();
+                println!("Connected file channel | path={}", receipt.path);
                 println!(
                     "Download complete: {} ({}) in {:.2}s ({:.2} MiB/s, crc32={:08x})",
-                    dest_path.display(),
-                    format_bytes(bytes),
+                    saved_display,
+                    format_bytes(receipt.bytes),
                     elapsed,
                     mbps,
-                    crc32
+                    receipt.crc32
                 );
             }
-            Some(FileResponse::Error { message }) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                bail!("host download error: {message}");
-            }
-            other => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                bail!("unexpected download completion response: {other:?}");
-            }
         }
+        Ok(())
     }
+    .await;
 
-    conn.close(0u32.into(), b"file transfer done");
     endpoint.close().await;
-    Ok(())
+    outcome
 }
 
 /// 网络连通性与打洞诊断模式（`--ping-only` / `--interactive`）。
-pub async fn run_diagnostic_mode(cfg: ClientRuntimeConfig) -> Result<()> {
+pub async fn run_diagnostic_mode(job: DiagnosticJob) -> Result<()> {
     let transport_cfg = TransportConfig {
-        key_path: Some(cfg.key_path.clone()),
-        relay_url: cfg.relay_url.clone(),
-        enable_n0_discovery: cfg.enable_n0_discovery,
+        key_path: Some(job.key_path.clone()),
+        relay_url: job.relay_url.clone(),
+        enable_n0_discovery: job.enable_n0_discovery,
         alpns: vec![],
     };
 
@@ -1086,19 +945,21 @@ pub async fn run_diagnostic_mode(cfg: ClientRuntimeConfig) -> Result<()> {
     let my_id = endpoint.id();
     info!(%my_id, "meshdesk online (diagnostic mode)");
 
-    let target = resolve_target_addr(
-        cfg.ticket.as_deref(),
-        cfg.peer_id.as_deref(),
-        cfg.relay_url.as_ref(),
+    let addr = resolve_target_addr(
+        job.ticket.as_deref(),
+        job.peer_id.as_deref(),
+        job.relay_url.as_ref(),
     )?;
+    let target = PeerTarget {
+        addr,
+        access_token: job.access_token.clone(),
+        timeout: None,
+    };
+    let client = IrohRemoteClient::new(endpoint.clone());
 
     let connect_start = Instant::now();
-    let conn = endpoint
-        .connect(target, ALPN)
-        .await
-        .context("failed to connect to remote meshdesk peer")?;
-
-    let initial_path = inspect_active_path(&conn);
+    let mut session = client.open_probe(&target).await?;
+    let initial_path = session.initial_path();
     println!(
         "Connected in {:.1}ms | local={}/{} | local_id={my_id} | path={initial_path}",
         connect_start.elapsed().as_secs_f64() * 1000.0,
@@ -1106,104 +967,72 @@ pub async fn run_diagnostic_mode(cfg: ClientRuntimeConfig) -> Result<()> {
         std::env::consts::ARCH,
     );
 
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .context("failed to open control bi-stream")?;
     let mut last_kind = initial_path.kind;
 
-    if cfg.interactive {
-        println!("Interactive echo mode. Type a line and press Enter (Ctrl+D to quit):");
-        let stdin = BufReader::new(tokio::io::stdin());
-        let mut lines = stdin.lines();
-        let mut seq = 1u64;
+    let outcome: Result<()> = async {
+        match job.mode {
+            DiagnosticMode::Interactive => {
+                println!("Interactive echo mode. Type a line and press Enter (Ctrl+D to quit):");
+                let stdin = BufReader::new(tokio::io::stdin());
+                let mut lines = stdin.lines();
 
-        while let Some(line) = lines.next_line().await? {
-            let t0 = Instant::now();
-            write_frame(
-                &mut send,
-                &ControlMessage::Ping {
-                    seq,
-                    sent_at_us: now_us(),
-                    payload: line,
-                },
-            )
-            .await?;
-
-            match read_frame::<_, ControlMessage>(&mut recv).await? {
-                Some(ControlMessage::Pong {
-                    seq: rseq,
-                    payload,
-                    host_note,
-                    ..
-                }) => {
-                    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let path = inspect_active_path(&conn);
-                    if path.kind != last_kind {
-                        println!(">>> PATH SWITCHED: {last_kind} -> {} ({path})", path.kind);
-                        last_kind = path.kind;
+                while let Some(line) = lines.next_line().await? {
+                    let sample = session.ping(&line).await?;
+                    let rtt_ms = sample.rtt.as_secs_f64() * 1000.0;
+                    if sample.path.kind != last_kind {
+                        println!(
+                            ">>> PATH SWITCHED: {last_kind} -> {} ({})",
+                            sample.path.kind, sample.path
+                        );
+                        last_kind = sample.path.kind;
                     }
                     println!(
-                        "[#{rseq}] echo={payload:?} | app_rtt={rtt_ms:.2}ms | client_path={path} | {host_note}"
+                        "[#{}] echo={:?} | app_rtt={rtt_ms:.2}ms | client_path={} | {}",
+                        sample.seq, sample.payload, sample.path, sample.host_note
                     );
                 }
-                Some(other) => bail!("unexpected response: {other:?}"),
-                None => break,
             }
-            seq += 1;
-        }
-    } else {
-        let interval = Duration::from_millis(cfg.interval_ms);
-        let mut seq = 1u64;
+            DiagnosticMode::Ping { count, interval_ms } => {
+                let interval = Duration::from_millis(interval_ms);
+                let mut seq = 1u64;
 
-        loop {
-            let t0 = Instant::now();
-            write_frame(
-                &mut send,
-                &ControlMessage::Ping {
-                    seq,
-                    sent_at_us: now_us(),
-                    payload: format!("ping-{seq}"),
-                },
-            )
-            .await?;
-
-            match read_frame::<_, ControlMessage>(&mut recv).await? {
-                Some(ControlMessage::Pong {
-                    seq: rseq,
-                    host_note,
-                    ..
-                }) => {
-                    let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let path = inspect_active_path(&conn);
-                    if path.kind != last_kind {
-                        if path.kind == ActivePathKind::Direct {
-                            println!(">>> HOLE PUNCH UPGRADE: {last_kind} -> DIRECT ({path})");
+                loop {
+                    let sample = session.ping(&format!("ping-{seq}")).await?;
+                    let rtt_ms = sample.rtt.as_secs_f64() * 1000.0;
+                    if sample.path.kind != last_kind {
+                        if sample.path.kind == ActivePathKind::Direct {
+                            println!(
+                                ">>> HOLE PUNCH UPGRADE: {last_kind} -> DIRECT ({})",
+                                sample.path
+                            );
                         } else {
-                            println!(">>> PATH SWITCHED: {last_kind} -> {} ({path})", path.kind);
+                            println!(
+                                ">>> PATH SWITCHED: {last_kind} -> {} ({})",
+                                sample.path.kind, sample.path
+                            );
                         }
-                        last_kind = path.kind;
+                        last_kind = sample.path.kind;
                     }
                     println!(
-                        "[#{rseq}] app_rtt={rtt_ms:.2}ms | client_path={path} | {host_note}"
+                        "[#{}] app_rtt={rtt_ms:.2}ms | client_path={} | {}",
+                        sample.seq, sample.path, sample.host_note
                     );
+
+                    if count > 0 && seq >= count {
+                        break;
+                    }
+                    seq += 1;
+                    tokio::time::sleep(interval).await;
                 }
-                Some(other) => bail!("unexpected response: {other:?}"),
-                None => break,
             }
-
-            if cfg.count > 0 && seq >= cfg.count {
-                break;
-            }
-            seq += 1;
-            tokio::time::sleep(interval).await;
         }
+        Ok(())
     }
+    .await;
 
-    let _ = send.finish();
-    conn.close(0u32.into(), b"done");
+    session.close().await;
     endpoint.close().await;
-    Ok(())
+    outcome
 }
 
 fn forward_window_inputs(
