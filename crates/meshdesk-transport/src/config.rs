@@ -16,9 +16,28 @@ pub const DEFAULT_MAX_SCREENSHOTS_MB: u64 = 100;
 /// 默认单个日志文件上限（5 MiB）。
 pub const DEFAULT_MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
+/// 设备簿最多保存的远端设备数量上限（防止配置文件无限膨胀）。
+pub const MAX_SAVED_DEVICES: usize = 128;
+
+/// 设备簿中保存的远端设备条目。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDevice {
+    pub name: String,
+    pub peer_id: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_connected_unix: u64,
+}
+
 /// `meshdesk.toml` 统一配置结构：
 /// - 顶层字段为公共配置（同时作用于本机被控服务与主控连接）；
-/// - `[host]` 与 `[client]` 中的同名字段可按需覆盖顶层默认值。
+/// - `[host]` 与 `[client]` 中的同名字段可按需覆盖顶层默认值；
+/// - `[[devices]]` 为端侧设备簿（支持别名、分组、置顶与最近连接记录）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,6 +50,8 @@ pub struct AppConfig {
     pub host: HostProfile,
     #[serde(default)]
     pub client: ClientProfile,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<SavedDevice>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
