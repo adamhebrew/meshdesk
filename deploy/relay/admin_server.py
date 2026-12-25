@@ -6,6 +6,7 @@ Pure Python 3 stdlib (zero external dependencies).
 
 import collections
 import hmac
+import http.client
 import json
 import os
 import re
@@ -18,6 +19,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover
+    tomllib = None
+
 SCHEME_HTTPS = "https"
 SCHEME_HTTP = "http"
 
@@ -28,17 +34,30 @@ RELAY_DOMAIN = os.environ.get("RELAY_DOMAIN", "").strip()
 RELAY_EMAIL = os.environ.get("RELAY_EMAIL", "admin@localhost").strip()
 RELAY_PUBLIC_IP = os.environ.get("RELAY_PUBLIC_IP", "<YOUR_VPS_IP>").strip()
 RELAY_DEV_PORT = int(os.environ.get("RELAY_DEV_PORT", "3340"))
+ADMIN_BIND = os.environ.get("RELAY_ADMIN_BIND", "0.0.0.0").strip() or "0.0.0.0"
 ADMIN_PORT = int(os.environ.get("RELAY_ADMIN_PORT", "8080"))
 ADMIN_TOKEN = os.environ.get("RELAY_ADMIN_TOKEN", "").strip() or secrets.token_urlsafe(18)
 TOKIO_WORKERS = os.environ.get("TOKIO_WORKER_THREADS", "2").strip() or "2"
 
-# 严格资源上限：限制日志内存环、并发 HTTP 线程、白名单长度与带宽配置范围
+# 严格资源上限：限制日志内存环、并发 HTTP 线程、白名单长度、带宽范围与登录防爆破窗口
 MAX_LOG_LINES = 200
 MAX_LOG_LINE_CHARS = 512
 MAX_HTTP_CONCURRENCY = 8
 MAX_ALLOWLIST_ENTRIES = 256
 MAX_RX_BPS = 100 * 1024 * 1024
 MAX_RX_BURST = 200 * 1024 * 1024
+MAX_REQUEST_BODY_BYTES = 256 * 1024
+
+LOGIN_MAX_FAILURES = 5
+LOGIN_WINDOW_SECS = 60.0
+LOGIN_LOCKOUT_SECS = 60.0
+LOGIN_MAX_TRACKED_IPS = 1024
+
+BACKOFF_INITIAL_SECS = 1.0
+BACKOFF_MAX_SECS = 30.0
+STABLE_UPTIME_SECS = 30.0
+
+PEER_ID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 UI_CANDIDATES = [
     Path("/app/admin_ui/index.html"),
@@ -63,8 +82,21 @@ def published_relay_url() -> str:
     return f"{SCHEME_HTTP}://{RELAY_PUBLIC_IP}:{RELAY_DEV_PORT}"
 
 
-def parse_relay_toml() -> dict:
-    """Parse key settings from relay.toml with safe defaults."""
+def validate_peer_id(raw: object) -> str:
+    """Validate and normalize an iroh EndpointId (64-char hex public key)."""
+    peer_id = str(raw).strip()
+    if not PEER_ID_RE.match(peer_id):
+        raise ValueError(f"无效的节点 Endpoint ID（应为 64 位十六进制字符串）: {peer_id[:32]!r}")
+    return peer_id.lower()
+
+
+def _sanitize_toml_str(value: str) -> str:
+    return value.replace("\\", "").replace('"', "").replace("\r", "").replace("\n", "").strip()
+
+
+def parse_relay_toml(config_path: Path | None = None) -> dict:
+    """Parse key settings from relay.toml using stdlib tomllib with safe defaults."""
+    target = config_path or CONFIG_PATH
     data = {
         "enable_quic_addr_discovery": True,
         "rx_bytes_per_second": 10485760,
@@ -75,10 +107,31 @@ def parse_relay_toml() -> dict:
     if env_allow:
         data["allowlist"] = [x.strip() for x in env_allow.split(",") if x.strip()]
 
-    if not CONFIG_PATH.is_file():
+    if not target.is_file():
         return data
 
-    text = CONFIG_PATH.read_text(encoding="utf-8", errors="replace")
+    text = target.read_text(encoding="utf-8", errors="replace")
+    if tomllib is not None:
+        try:
+            parsed = tomllib.loads(text)
+            if "enable_quic_addr_discovery" in parsed:
+                data["enable_quic_addr_discovery"] = bool(parsed["enable_quic_addr_discovery"])
+            rx = parsed.get("limits", {}).get("client", {}).get("rx", {})
+            if isinstance(rx, dict):
+                if "bytes_per_second" in rx:
+                    data["rx_bytes_per_second"] = int(rx["bytes_per_second"])
+                if "max_burst_bytes" in rx:
+                    data["rx_max_burst_bytes"] = int(rx["max_burst_bytes"])
+            access = parsed.get("access", {})
+            if isinstance(access, dict) and isinstance(access.get("allowlist"), list):
+                data["allowlist"] = [str(x).strip() for x in access["allowlist"] if str(x).strip()]
+            else:
+                data["allowlist"] = []
+            return data
+        except Exception:
+            pass
+
+    # Fallback regex parser when tomllib is unavailable or file is malformed
     m_quic = re.search(r"enable_quic_addr_discovery\s*=\s*(true|false)", text)
     if m_quic:
         data["enable_quic_addr_discovery"] = m_quic.group(1) == "true"
@@ -100,16 +153,31 @@ def parse_relay_toml() -> dict:
     return data
 
 
-def write_relay_toml(settings: dict) -> str:
-    """Render and write relay.toml for TLS mode."""
+def write_relay_toml(settings: dict, config_path: Path | None = None) -> str:
+    """Validate, render, and atomically write relay.toml for TLS mode."""
+    target = config_path or CONFIG_PATH
     quic = "true" if settings.get("enable_quic_addr_discovery", True) else "false"
     bps = max(65536, min(MAX_RX_BPS, int(settings.get("rx_bytes_per_second", 10485760))))
     burst = max(bps, min(MAX_RX_BURST, int(settings.get("rx_max_burst_bytes", 20971520))))
-    allowlist = [
-        str(x).strip()[:128]
-        for x in settings.get("allowlist", [])
-        if str(x).strip()
-    ][:MAX_ALLOWLIST_ENTRIES]
+
+    raw_allowlist = settings.get("allowlist", [])
+    if not isinstance(raw_allowlist, list):
+        raise ValueError("allowlist 必须为字符串数组")
+
+    seen: set[str] = set()
+    allowlist: list[str] = []
+    for item in raw_allowlist:
+        if not str(item).strip():
+            continue
+        peer_id = validate_peer_id(item)
+        if peer_id not in seen:
+            seen.add(peer_id)
+            allowlist.append(peer_id)
+        if len(allowlist) >= MAX_ALLOWLIST_ENTRIES:
+            break
+
+    safe_domain = _sanitize_toml_str(RELAY_DOMAIN)
+    safe_email = _sanitize_toml_str(RELAY_EMAIL)
 
     lines = [
         "enable_relay = true",
@@ -118,10 +186,10 @@ def write_relay_toml(settings: dict) -> str:
         "enable_metrics = false",
         "",
         "[tls]",
-        f'hostname = "{RELAY_DOMAIN}"',
+        f'hostname = "{safe_domain}"',
         'cert_mode = "LetsEncrypt"',
         'cert_dir = "/app/certs"',
-        f'contact = "{RELAY_EMAIL}"',
+        f'contact = "{safe_email}"',
         "prod_tls = true",
         'https_bind_addr = "[::]:443"',
         'quic_bind_addr = "[::]:7842"',
@@ -136,14 +204,88 @@ def write_relay_toml(settings: dict) -> str:
         lines.append("[access]")
         lines.append("allowlist = [")
         for peer_id in allowlist:
-            safe_id = peer_id.replace('"', "").replace("\n", "")
-            lines.append(f'    "{safe_id}",')
+            lines.append(f'    "{peer_id}",')
         lines.append("]")
 
     rendered = "\n".join(lines) + "\n"
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(rendered, encoding="utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return rendered
+
+
+class LoginRateLimiter:
+    """Thread-safe per-IP sliding-window brute-force limiter."""
+
+    def __init__(
+        self,
+        max_failures: int = LOGIN_MAX_FAILURES,
+        window_secs: float = LOGIN_WINDOW_SECS,
+        lockout_secs: float = LOGIN_LOCKOUT_SECS,
+        max_ips: int = LOGIN_MAX_TRACKED_IPS,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._max_failures = max_failures
+        self._window_secs = window_secs
+        self._lockout_secs = lockout_secs
+        self._max_ips = max_ips
+        self._failures: dict[str, list[float]] = {}
+        self._locked_until: dict[str, float] = {}
+
+    def _evict_if_needed(self, now: float) -> None:
+        if len(self._failures) < self._max_ips and len(self._locked_until) < self._max_ips:
+            return
+        expired_locks = [ip for ip, until in self._locked_until.items() if until <= now]
+        for ip in expired_locks:
+            self._locked_until.pop(ip, None)
+        cutoff = now - self._window_secs
+        stale_ips = [ip for ip, ts_list in self._failures.items() if not ts_list or ts_list[-1] < cutoff]
+        for ip in stale_ips:
+            self._failures.pop(ip, None)
+        if len(self._failures) >= self._max_ips:
+            self._failures.clear()
+        if len(self._locked_until) >= self._max_ips:
+            self._locked_until.clear()
+
+    def retry_after(self, ip: str, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            until = self._locked_until.get(ip, 0.0)
+            if until > ts:
+                return max(1, int(until - ts + 0.999))
+            if ip in self._locked_until:
+                self._locked_until.pop(ip, None)
+            return 0
+
+    def record_failure(self, ip: str, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else now
+        with self._lock:
+            self._evict_if_needed(ts)
+            cutoff = ts - self._window_secs
+            entries = [t for t in self._failures.get(ip, []) if t >= cutoff]
+            entries.append(ts)
+            self._failures[ip] = entries
+            if len(entries) >= self._max_failures:
+                self._locked_until[ip] = ts + self._lockout_secs
+                self._failures.pop(ip, None)
+                return max(1, int(self._lockout_secs))
+            return 0
+
+    def record_success(self, ip: str) -> None:
+        with self._lock:
+            self._failures.pop(ip, None)
+            self._locked_until.pop(ip, None)
 
 
 class RelaySupervisor:
@@ -152,6 +294,7 @@ class RelaySupervisor:
         self._proc: subprocess.Popen | None = None
         self._started_at: float = 0.0
         self._restarts: int = 0
+        self._last_exit_code: int | None = None
         self._stop_event = threading.Event()
         self._logs: collections.deque[str] = collections.deque(maxlen=MAX_LOG_LINES)
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
@@ -193,9 +336,11 @@ class RelaySupervisor:
 
     def _run_loop(self) -> None:
         child_env = {**os.environ, "TOKIO_WORKER_THREADS": TOKIO_WORKERS}
+        backoff = BACKOFF_INITIAL_SECS
         while not self._stop_event.is_set():
             cmd = self._build_cmd()
             self._append_log(f"[supervisor] 启动中继进程 (TOKIO_WORKER_THREADS={TOKIO_WORKERS}): {' '.join(cmd)}")
+            started_mono = time.monotonic()
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -206,8 +351,10 @@ class RelaySupervisor:
                     env=child_env,
                 )
             except Exception as exc:
-                self._append_log(f"[supervisor] 启动失败: {exc}")
-                time.sleep(3)
+                self._append_log(f"[supervisor] 启动失败: {exc}，{backoff:.0f} 秒后重试...")
+                if self._stop_event.wait(backoff):
+                    break
+                backoff = min(BACKOFF_MAX_SECS, backoff * 2)
                 continue
 
             with self._lock:
@@ -219,13 +366,22 @@ class RelaySupervisor:
                     self._append_log(line)
 
             rc = proc.wait()
+            alive_secs = time.monotonic() - started_mono
+            if alive_secs >= STABLE_UPTIME_SECS:
+                backoff = BACKOFF_INITIAL_SECS
+
+            with self._lock:
+                self._last_exit_code = rc
+                if not self._stop_event.is_set():
+                    self._restarts += 1
+
             if self._stop_event.is_set():
                 break
 
-            with self._lock:
-                self._restarts += 1
-            self._append_log(f"[supervisor] iroh-relay 退出 (code={rc})，1 秒后自动拉起...")
-            time.sleep(1)
+            self._append_log(f"[supervisor] iroh-relay 退出 (code={rc})，{backoff:.0f} 秒后自动拉起...")
+            if self._stop_event.wait(backoff):
+                break
+            backoff = min(BACKOFF_MAX_SECS, backoff * 2)
 
     def status(self) -> dict:
         with self._lock:
@@ -233,6 +389,7 @@ class RelaySupervisor:
             pid = self._proc.pid if running and self._proc else None
             uptime = int(time.time() - self._started_at) if running and self._started_at else 0
             restarts = self._restarts
+            last_exit_code = self._last_exit_code
 
         cfg = parse_relay_toml()
         pub_url = published_relay_url()
@@ -243,6 +400,7 @@ class RelaySupervisor:
             "pid": pid,
             "uptime_secs": uptime,
             "restarts": restarts,
+            "last_exit_code": last_exit_code,
             "mode": "tls" if is_tls_mode() else "dev",
             "mode_desc": (
                 "TLS 生产模式 (443 HTTPS + 7842/udp QUIC)"
@@ -269,6 +427,7 @@ class RelaySupervisor:
 
 
 SUPERVISOR = RelaySupervisor()
+RATE_LIMITER = LoginRateLimiter()
 UI_HTML_BYTES = load_ui_html()
 
 
@@ -312,32 +471,76 @@ class AdminHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:
         return
 
-    def _send_json(self, code: int, payload: dict) -> None:
+    def _client_ip(self) -> str:
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+
+    def _send_json(self, code: int, payload: dict, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
     def _read_json(self) -> dict | None:
-        length = int(self.headers.get("Content-Length", "0"))
-        if length > 256 * 1024:
+        raw_len = self.headers.get("Content-Length", "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError:
+            self._send_json(400, {"ok": False, "error": "无效的 Content-Length"})
+            return None
+        if length < 0:
+            self._send_json(400, {"ok": False, "error": "无效的 Content-Length"})
+            return None
+        if length > MAX_REQUEST_BODY_BYTES:
             self._send_json(413, {"ok": False, "error": "请求体过大"})
             return None
         raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
-            return json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"))
         except Exception as exc:
             self._send_json(400, {"ok": False, "error": f"JSON 解析失败: {exc}"})
             return None
+        if not isinstance(parsed, dict):
+            self._send_json(400, {"ok": False, "error": "JSON 请求体必须为对象"})
+            return None
+        return parsed
 
     def _check_auth(self) -> bool:
+        ip = self._client_ip()
+        retry = RATE_LIMITER.retry_after(ip)
+        if retry > 0:
+            self._send_json(
+                429,
+                {"ok": False, "error": f"鉴权失败次数过多，请 {retry} 秒后再试"},
+                {"Retry-After": str(retry)},
+            )
+            return False
+
         auth = self.headers.get("Authorization", "")
         token = auth[7:].strip() if auth.startswith("Bearer ") else ""
         if hmac.compare_digest(token, ADMIN_TOKEN):
+            RATE_LIMITER.record_success(ip)
             return True
+
+        locked = RATE_LIMITER.record_failure(ip)
+        if locked > 0:
+            self._send_json(
+                429,
+                {"ok": False, "error": f"鉴权失败次数过多，已锁定 {locked} 秒"},
+                {"Retry-After": str(locked)},
+            )
+            return False
         self._send_json(401, {"ok": False, "error": "未授权：请先输入正确的管理口令"})
         return False
 
@@ -347,14 +550,23 @@ class AdminHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(UI_HTML_BYTES)))
-            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(UI_HTML_BYTES)
             return
 
         if path == "/api/health":
             st = SUPERVISOR.status()
-            self._send_json(200, {"ok": True, "running": st["running"], "mode": st["mode"]})
+            code = 200 if st["running"] else 503
+            self._send_json(
+                code,
+                {
+                    "ok": st["running"],
+                    "running": st["running"],
+                    "mode": st["mode"],
+                    "restarts": st["restarts"],
+                },
+            )
             return
 
         if not self._check_auth():
@@ -377,14 +589,33 @@ class AdminHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/api/login":
+            ip = self._client_ip()
+            retry = RATE_LIMITER.retry_after(ip)
+            if retry > 0:
+                self._send_json(
+                    429,
+                    {"ok": False, "error": f"登录失败次数过多，请 {retry} 秒后再试"},
+                    {"Retry-After": str(retry)},
+                )
+                return
+
             body = self._read_json()
             if body is None:
                 return
             token = str(body.get("token", "")).strip()
             if hmac.compare_digest(token, ADMIN_TOKEN):
+                RATE_LIMITER.record_success(ip)
                 self._send_json(200, {"ok": True, "message": "登录成功"})
             else:
-                self._send_json(401, {"ok": False, "error": "管理口令错误"})
+                locked = RATE_LIMITER.record_failure(ip)
+                if locked > 0:
+                    self._send_json(
+                        429,
+                        {"ok": False, "error": f"登录失败次数过多，已锁定 {locked} 秒"},
+                        {"Retry-After": str(locked)},
+                    )
+                else:
+                    self._send_json(401, {"ok": False, "error": "管理口令错误"})
             return
 
         if not self._check_auth():
@@ -418,15 +649,37 @@ class AdminHandler(BaseHTTPRequestHandler):
                         "status": SUPERVISOR.status(),
                     },
                 )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": f"保存配置失败: {exc}"})
         else:
             self._send_json(404, {"ok": False, "error": "接口不存在"})
 
 
+def run_healthcheck() -> int:
+    """Built-in healthcheck subcommand for Docker HEALTHCHECK (zero curl dependency)."""
+    if os.environ.get("RELAY_ADMIN_ENABLE", "true").strip().lower() != "true":
+        return 0
+    host = "127.0.0.1" if ADMIN_BIND in ("0.0.0.0", "::", "") else ADMIN_BIND
+    conn = http.client.HTTPConnection(host, ADMIN_PORT, timeout=3)
+    try:
+        conn.request("GET", "/api/health")
+        resp = conn.getresponse()
+        resp.read()
+        return 0 if resp.status == 200 else 1
+    except Exception:
+        return 1
+    finally:
+        conn.close()
+
+
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "--healthcheck":
+        sys.exit(run_healthcheck())
+
     SUPERVISOR.start()
-    server = BoundedThreadingHTTPServer(("0.0.0.0", ADMIN_PORT), AdminHandler)
+    server = BoundedThreadingHTTPServer((ADMIN_BIND, ADMIN_PORT), AdminHandler)
 
     def handle_sig(signum, frame):
         SUPERVISOR.stop()

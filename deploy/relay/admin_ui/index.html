@@ -485,12 +485,12 @@
 
             <div class="grid-2" style="margin-top:16px;">
               <div class="field">
-                <label>单节点平均接收限速（MB/s）</label>
-                <input type="number" id="inputBpsMb" min="1" max="500" step="1" class="tabular" />
+                <label>单节点平均接收限速（1–100 MB/s）</label>
+                <input type="number" id="inputBpsMb" min="1" max="100" step="1" class="tabular" />
               </div>
               <div class="field">
-                <label>单节点突发接收上限（MB）</label>
-                <input type="number" id="inputBurstMb" min="1" max="1024" step="1" class="tabular" />
+                <label>单节点突发接收上限（1–200 MB）</label>
+                <input type="number" id="inputBurstMb" min="1" max="200" step="1" class="tabular" />
               </div>
             </div>
 
@@ -509,7 +509,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">iroh-relay 实时运行日志</h2>
-                <p class="card-desc">保留最近 300 行进程输出</p>
+                <p class="card-desc">保留最近 200 行进程输出</p>
               </div>
               <div class="row">
                 <input type="text" id="logFilter" placeholder="关键字筛选..." style="width:180px;padding:6px 10px;" />
@@ -645,7 +645,10 @@
         if (!st.ok) return;
 
         $('kpiState').textContent = st.running ? '运行中' : '已停止';
-        $('kpiPid').textContent = st.running ? `进程号 ${st.pid} · 已运行 ${fmtUptime(st.uptime_secs)}` : `重启次数 ${st.restarts}`;
+        const exitInfo = st.last_exit_code !== null && st.last_exit_code !== undefined ? ` · 上次退出码 ${st.last_exit_code}` : '';
+        $('kpiPid').textContent = st.running
+          ? `进程号 ${st.pid} · 已运行 ${fmtUptime(st.uptime_secs)}`
+          : `重启次数 ${st.restarts}${exitInfo}`;
         $('kpiMode').textContent = st.mode === 'tls' ? 'TLS 生产模式' : '开发调试模式';
         $('kpiPorts').textContent = st.mode === 'tls' ? '443/tcp + 7842/udp' : `${st.dev_port}/tcp`;
         $('kpiPeers').textContent = st.allowlist.length ? `${st.allowlist.length} 个已锁定` : '未限制';

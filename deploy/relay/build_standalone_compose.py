@@ -74,6 +74,12 @@ services:
     memswap_limit: ${{RELAY_MEM_LIMIT:-256m}}
     cpus: ${{RELAY_CPU_LIMIT:-1.0}}
     pids_limit: 128
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=32m
     logging:
@@ -81,6 +87,12 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+    healthcheck:
+      test: ["CMD", "python3", "/usr/local/bin/admin_server.py", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     env_file:
       - path: .env
         required: false
@@ -103,7 +115,7 @@ services:
       - "443:443"
       - "7842:7842/udp"
       - "3340:3340"
-      - "${{RELAY_ADMIN_PORT:-8080}}:${{RELAY_ADMIN_PORT:-8080}}"
+      - "${{RELAY_ADMIN_BIND_HOST:-0.0.0.0}}:${{RELAY_ADMIN_PORT:-8080}}:${{RELAY_ADMIN_PORT:-8080}}"
     volumes:
       - ./certs:/app/certs
       # 如需完全自定义配置，取消下面注释并准备 relay.toml：
