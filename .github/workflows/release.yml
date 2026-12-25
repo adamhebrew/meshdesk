@@ -20,8 +20,20 @@ env:
 
 jobs:
   build-windows:
-    name: Build Windows Installer (.exe)
-    runs-on: windows-latest
+    name: Build Windows Installer (.exe, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            artifact: Drift-Setup-windows-x86_64.exe
+          - arch: arm64
+            runner: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            artifact: Drift-Setup-windows-arm64.exe
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -29,19 +41,27 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.rust_target }}
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.arch }}
 
-      - name: Build unified drift
-        run: cargo build --release --target x86_64-pc-windows-msvc -p drift
+      - name: Build unified drift (${{ matrix.rust_target }})
+        run: cargo build --release --target ${{ matrix.rust_target }} -p drift
 
       - name: Generate Windows app icon (.ico)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          python packaging/generate_icons.py --windows-ico dist/Drift.ico
+          if (Get-Command python -ErrorAction SilentlyContinue) {
+            python packaging/generate_icons.py --windows-ico dist/Drift.ico
+          } elseif (Get-Command python3 -ErrorAction SilentlyContinue) {
+            python3 packaging/generate_icons.py --windows-ico dist/Drift.ico
+          } else {
+            py -3 packaging/generate_icons.py --windows-ico dist/Drift.ico
+          }
 
       - name: Build Windows installer (.exe via Inno Setup 6)
         shell: pwsh
@@ -50,20 +70,30 @@ jobs:
           if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
             $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           }
+          if (-not $iscc -and (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+          }
           if (-not $iscc) {
             choco install innosetup -y --no-progress
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            } elseif (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe") {
+              $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+            }
           }
-          & $iscc "packaging\windows\drift.iss"
-          if (-not (Test-Path "dist\Drift-Setup-windows-x86_64.exe")) {
-            throw "Expected Windows installer not found"
+          if (-not $iscc) {
+            throw "Inno Setup 6 ISCC.exe not found"
+          }
+          & $iscc "/DTargetArch=${{ matrix.arch }}" "packaging\windows\drift.iss"
+          if (-not (Test-Path "dist\${{ matrix.artifact }}")) {
+            throw "Expected Windows installer dist\${{ matrix.artifact }} not found"
           }
 
       - name: Upload Windows installer (.exe)
         uses: actions/upload-artifact@v7
         with:
-          name: Drift-Setup-windows-x86_64.exe
-          path: dist/Drift-Setup-windows-x86_64.exe
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
 
   build-macos:
     name: Build macOS Installer (.dmg, Apple Silicon arm64)

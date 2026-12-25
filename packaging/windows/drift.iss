@@ -1,25 +1,42 @@
 ; Drift Windows Installer Script (Inno Setup 6)
+; Supports both x86_64 and arm64 via /DTargetArch=x86_64|arm64
 
 #define MyAppName "Drift"
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "Drift Remote"
 #define MyAppExeName "drift.exe"
 
+#ifndef TargetArch
+  #define TargetArch "x86_64"
+#endif
+
+#if TargetArch == "arm64"
+  #define RustTarget "aarch64-pc-windows-msvc"
+  #define ArchAllowed "arm64"
+  #define Arch64Bit "arm64"
+  #define InstallerName "Drift-Setup-windows-arm64"
+#else
+  #define RustTarget "x86_64-pc-windows-msvc"
+  #define ArchAllowed "x64compatible"
+  #define Arch64Bit "x64compatible"
+  #define InstallerName "Drift-Setup-windows-x86_64"
+#endif
+
 [Setup]
 AppId={{8D6B4F1C-5E42-4D93-9B0A-4A5E7F2C1098}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppVerName={#MyAppName} {#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion} ({#TargetArch})
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#Arch64Bit}
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist
-OutputBaseFilename=Drift-Setup-windows-x86_64
+OutputBaseFilename={#InstallerName}
 SetupIconFile=..\..\dist\Drift.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
@@ -35,7 +52,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
 
 [Files]
-Source: "..\..\target\x86_64-pc-windows-msvc\release\drift.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\{#RustTarget}\release\drift.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\Drift.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\drift.toml.example"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -45,4 +62,4 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Name: "{autoprograms}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName} Web Console"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent

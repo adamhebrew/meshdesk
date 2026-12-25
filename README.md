@@ -2,7 +2,7 @@
 
 基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的**自托管、低延迟跨平台远程桌面工具**。  
 采用清晰的**端侧纯原生 C/S + 中继 B/S 管理**架构：
-- **控制端 & 被控端（纯原生 C/S 桌面应用，无浏览器/无本地 Web 服务）**：**macOS（Apple Silicon）提供 `.dmg` 安装镜像**，**Windows（`x86_64`）提供 `.exe` 向导式安装程序**；安装后的同一个原生桌面客户端可同时作为**被控端**与**主控端**运行。
+- **控制端 & 被控端（纯原生 C/S 桌面应用，无浏览器/无本地 Web 服务）**：**macOS（Apple Silicon）提供 `.dmg` 安装镜像**，**Windows（`x86_64` 与 `ARM64`）均提供 `.exe` 向导式安装程序**；安装后的同一个原生桌面客户端可同时作为**被控端**与**主控端**运行。
 - **Linux 中继服务器（B/S Web 管理台）**：一条 `docker compose up -d --build` 即可同时运行 `iroh-relay` 中继与内置 **B/S 浏览器管理控制台（默认 `:8080`）**，支持在线查看状态、复制端侧发布地址、热更新白名单与限流策略、查看实时日志。
 
 ---
@@ -53,6 +53,7 @@ flowchart LR
 | 平台 / 用途 | 文件名与直链下载 | 架构与说明 |
 | :--- | :--- | :--- |
 | **Windows（`x86_64`）** | [`Drift-Setup-windows-x86_64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/Drift-Setup-windows-x86_64.exe) | **C/S 原生桌面安装程序**（含开始菜单/桌面快捷方式与卸载程序），双端一体 |
+| **Windows（`ARM64`）** | [`Drift-Setup-windows-arm64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/Drift-Setup-windows-arm64.exe) | **C/S 原生桌面安装程序**（Windows on ARM 原生编译），双端一体 |
 | **macOS Apple Silicon（M 系列）** | [`Drift-macos-arm64.dmg`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/Drift-macos-arm64.dmg) | **C/S 原生磁盘镜像**，内含 `Drift.app` 与拖入「应用程序」快捷入口，双端一体 |
 | **Linux 中继容器部署包（`x86_64`）** | [`drift-relay-deploy.tar.gz`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/drift-relay-deploy.tar.gz) | **B/S 中继部署包**（含 `Dockerfile`、`docker-compose.yml`、B/S 管理台 `admin_server.py` 与 `admin_ui/`） |
 | **校验清单** | [`SHA256SUMS.txt`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/SHA256SUMS.txt) | 所有发布产物的 SHA-256 校验值 |
@@ -65,7 +66,7 @@ flowchart LR
 
 1. **部署 Linux 中继（B/S）**：在 VPS 解压 `drift-relay-deploy.tar.gz`，配置 `.env` 后执行 `docker compose up -d --build`，查看 `docker compose logs drift-relay` 获取发布的 `<RELAY_URL>` 与 B/S 管理台地址/登录口令。
 2. **安装并打开原生客户端（C/S）**：
-   - **Windows**：双击 `Drift-Setup-windows-x86_64.exe` 完成安装，从桌面或开始菜单打开 **Drift** 原生窗口（无黑框、无浏览器依赖）。
+   - **Windows**：按架构双击 `Drift-Setup-windows-x86_64.exe`（Intel/AMD）或 `Drift-Setup-windows-arm64.exe`（ARM64）完成安装，从桌面或开始菜单打开 **Drift** 原生窗口（无黑框、无浏览器依赖）。
    - **macOS（Apple Silicon）**：打开 `Drift-macos-arm64.dmg`，将 `Drift.app` 拖入 `Applications`，打开 **Drift** 原生窗口。
 3. **填好中继并一键互联**：在设备 A、B 的 Drift 桌面端「网络与安全」填入 `<RELAY_URL>` 保存并重启；复制设备 A 的固定 `Endpoint ID`，在设备 B 的「概览与快捷连接」中粘贴并点击「连接远端桌面」即可发起低延迟远控。
 
@@ -232,7 +233,7 @@ docker compose logs drift-relay
 │   └── relay/              # Linux 中继容器（Dockerfile、docker-compose.yml、B/S 管理后端 admin_server.py 与前端 admin_ui/）
 ├── drift.toml.example      # 统一配置文件模板
 └── .github/workflows/
-    └── release.yml         # GitHub Actions 自动编译打包（Windows .exe 安装包 + macOS .dmg + Linux 中继容器）
+    └── release.yml         # GitHub Actions 自动编译打包（Windows x86_64/ARM64 .exe 安装包 + macOS .dmg + Linux 中继容器）
 ```
 
 推送版本标签（如 `git push -f origin v0.1.0`）或在 GitHub Actions 页面手动触发 `Build & Release` 即可自动完成全平台云端构建并生成 Release 产物。
