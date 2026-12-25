@@ -186,7 +186,7 @@ pub fn run_remote_desktop_gui(
     let encoded_slot = FreshnessSlot::<RawEncodedVideo>::shared();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let muted_flag = Arc::new(AtomicBool::new(false));
-    let status_text = Arc::new(Mutex::new("Connecting...".to_string()));
+    let status_text = Arc::new(Mutex::new("正在连接...".to_string()));
     let live_fps = Arc::new(AtomicU32::new(0));
     let clipboard_state = ClipboardState::shared();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
@@ -350,7 +350,7 @@ pub fn run_remote_desktop_gui(
 
                 while !net_stop.load(Ordering::Relaxed) {
                     if let Ok(mut s) = net_status.lock() {
-                        *s = "Connecting...".to_string();
+                        *s = "正在连接...".to_string();
                     }
 
                     let conn = match endpoint.connect(target.clone(), ALPN).await {
@@ -365,7 +365,7 @@ pub fn run_remote_desktop_gui(
                                 break;
                             }
                             if let Ok(mut s) = net_status.lock() {
-                                *s = format!("Reconnecting in {backoff_secs}s...");
+                                *s = format!("重连倒计时 {backoff_secs}秒...");
                             }
                             tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                             backoff_secs = (backoff_secs * 2).min(10);
@@ -398,7 +398,7 @@ pub fn run_remote_desktop_gui(
 
                     let session_ended = Arc::new(AtomicBool::new(false));
                     let auth_failed = Arc::new(AtomicBool::new(false));
-                    let monitor_label = Arc::new(Mutex::new(format!("mon#{}", net_cfg.monitor)));
+                    let monitor_label = Arc::new(Mutex::new(format!("屏#{}", net_cfg.monitor)));
 
                     let recv_ended = Arc::clone(&session_ended);
                     let recv_auth_failed = Arc::clone(&auth_failed);
@@ -414,7 +414,7 @@ pub fn run_remote_desktop_gui(
                                 ControlMessage::AuthFailed { reason } => {
                                     warn!(%reason, "remote host rejected session authentication");
                                     if let Ok(mut s) = recv_status.lock() {
-                                        *s = format!("AUTH FAILED: {reason}");
+                                        *s = format!("认证失败：{reason}");
                                     }
                                     recv_auth_failed.store(true, Ordering::Relaxed);
                                     break;
@@ -438,7 +438,7 @@ pub fn run_remote_desktop_gui(
                                         "stream info updated"
                                     );
                                     if let Ok(mut m) = recv_mon.lock() {
-                                        *m = format!("mon#{}/{}", monitor_index, monitor_count.max(1));
+                                        *m = format!("屏#{}/{}", monitor_index, monitor_count.max(1));
                                     }
                                 }
                                 ControlMessage::ClipboardText { text } => {
@@ -584,8 +584,13 @@ pub fn run_remote_desktop_gui(
                                     .lock()
                                     .map(|m| m.clone())
                                     .unwrap_or_default();
+                                let kind_zh = match snap.kind {
+                                    ActivePathKind::Direct => "直连",
+                                    ActivePathKind::Relay => "中继",
+                                    ActivePathKind::Unknown => "探测中",
+                                };
                                 if let Ok(mut s) = net_status.lock() {
-                                    *s = format!("{} | {mon} | rtt={rtt_ms:.1}ms", snap.kind);
+                                    *s = format!("{kind_zh} | {mon} | 延迟 {rtt_ms:.1}ms");
                                 }
                                 let fb = ControlMessage::StreamFeedback {
                                     rtt_ms,
@@ -640,7 +645,7 @@ pub fn run_remote_desktop_gui(
     let mut framebuffer = vec![0x0018_1A1Fu32; width * height];
 
     let mut window = Window::new(
-        "drift - connecting...",
+        "Drift 远控 - 正在连接...",
         width,
         height,
         WindowOptions {
@@ -685,7 +690,7 @@ pub fn run_remote_desktop_gui(
                     last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::R) {
                     let _ = ctrl_tx.try_send(ControlMessage::RequestKeyframe);
-                    flash_notice = Some(("IDR".to_string(), Instant::now()));
+                    flash_notice = Some(("已刷新关键帧".to_string(), Instant::now()));
                     last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::V) {
                     view_only = !view_only;
@@ -694,7 +699,7 @@ pub fn run_remote_desktop_gui(
                     }
                     info!(view_only, "toggled view-only mode");
                     flash_notice = Some((
-                        if view_only { "VIEW-ONLY" } else { "CONTROL" }.to_string(),
+                        if view_only { "仅观看" } else { "键鼠控制" }.to_string(),
                         Instant::now(),
                     ));
                     last_hotkey_time = Instant::now();
@@ -702,8 +707,8 @@ pub fn run_remote_desktop_gui(
                     match save_screenshot_bmp(&framebuffer, width, height) {
                         Ok(path) => {
                             info!(path = %path.display(), "saved remote screenshot");
-                            println!("Saved screenshot: {}", path.display());
-                            flash_notice = Some(("SHOT SAVED".to_string(), Instant::now()));
+                            println!("截图已保存：{}", path.display());
+                            flash_notice = Some(("截图已保存".to_string(), Instant::now()));
                         }
                         Err(err) => {
                             warn!(%err, "failed to save screenshot");
@@ -720,7 +725,7 @@ pub fn run_remote_desktop_gui(
                     }
                     info!(muted = now_muted, "toggled remote audio mute");
                     flash_notice = Some((
-                        if now_muted { "MUTED" } else { "AUDIO ON" }.to_string(),
+                        if now_muted { "已静音" } else { "音频开启" }.to_string(),
                         Instant::now(),
                     ));
                     last_hotkey_time = Instant::now();
@@ -748,13 +753,13 @@ pub fn run_remote_desktop_gui(
             let dropped = encoded_slot.dropped_count() + display_slot.dropped_count();
             let mut badges = String::new();
             if dual_mode {
-                badges.push_str(" [HOST+CLIENT]");
+                badges.push_str(" [双端互控]");
             }
             if view_only {
-                badges.push_str(" [VIEW]");
+                badges.push_str(" [仅观看]");
             }
             if muted_flag.load(Ordering::Relaxed) || !cfg.enable_audio {
-                badges.push_str(" [MUTE]");
+                badges.push_str(" [静音]");
             }
             let notice = match &flash_notice {
                 Some((msg, at)) if at.elapsed() < Duration::from_secs(3) => format!(" | {msg}"),
@@ -764,7 +769,7 @@ pub fn run_remote_desktop_gui(
                 }
             };
             window.set_title(&format!(
-                "drift ({}x{}){badges} | {net_info} | fps={current_fps} | drop={dropped}{notice} | RCtrl+1..4/S/V/M/Esc",
+                "Drift 远控 ({}×{}){badges} | {net_info} | {current_fps}帧 | 丢帧:{dropped}{notice} | 右Ctrl+1..4切屏/S截图/V仅观看/M静音/Esc退出",
                 width, height
             ));
         }

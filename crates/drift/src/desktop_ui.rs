@@ -109,28 +109,37 @@ pub fn run_desktop_console(init: DesktopUiInit) -> Result<()> {
 }
 
 fn configure_cjk_fonts(ctx: &egui::Context) {
-    let candidates: &[&str] = if cfg!(target_os = "macos") {
-        &[
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if cfg!(target_os = "macos") {
+        for p in [
             "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
             "/System/Library/Fonts/STHeiti Light.ttc",
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
             "/Library/Fonts/Arial Unicode.ttf",
-        ]
+        ] {
+            candidates.push(PathBuf::from(p));
+        }
     } else if cfg!(target_os = "windows") {
-        &[
-            r"C:\Windows\Fonts\msyh.ttc",
-            r"C:\Windows\Fonts\msyh.ttf",
-            r"C:\Windows\Fonts\simhei.ttf",
-            r"C:\Windows\Fonts\simsun.ttc",
-        ]
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let fonts_dir = PathBuf::from(sys_root).join("Fonts");
+        for name in ["msyh.ttc", "msyh.ttf", "Deng.ttf", "simhei.ttf", "simsun.ttc"] {
+            candidates.push(fonts_dir.join(name));
+        }
     } else {
-        &[
+        for p in [
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-        ]
-    };
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        ] {
+            candidates.push(PathBuf::from(p));
+        }
+    }
 
-    for path in candidates {
+    for path in &candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut fonts = egui::FontDefinitions::default();
             fonts
@@ -147,7 +156,7 @@ fn configure_cjk_fonts(ctx: &egui::Context) {
                 .or_default()
                 .push("os_cjk".to_owned());
             ctx.set_fonts(fonts);
-            info!(font = path, "loaded system CJK font for native desktop UI");
+            info!(font = %path.display(), "loaded system CJK font for native desktop UI");
             return;
         }
     }
@@ -568,7 +577,7 @@ impl DriftDesktopApp {
             }
         };
         if target.is_empty() {
-            self.set_notice("请先输入远端 Endpoint ID 或 Ticket", true);
+            self.set_notice("请先输入远端节点 ID 或连接凭证", true);
             return;
         }
 
@@ -634,7 +643,7 @@ impl DriftDesktopApp {
             Ok(child) => {
                 let pid = child.id();
                 info!(pid, %target, "launched native remote desktop window");
-                self.set_notice(format!("已拉起远控桌面窗口（PID: {pid}）"), false);
+                self.set_notice(format!("已拉起远控桌面窗口（进程号：{pid}）"), false);
             }
             Err(err) => {
                 self.set_notice(format!("启动远控窗口失败：{err}"), true);
@@ -652,7 +661,7 @@ impl DriftDesktopApp {
             }
         };
         if target.is_empty() {
-            self.set_notice("请先输入远端 Endpoint ID 或 Ticket", true);
+            self.set_notice("请先输入远端节点 ID 或连接凭证", true);
             return;
         }
         let relay = match self.effective_relay_url() {
@@ -734,7 +743,7 @@ impl DriftDesktopApp {
             }
         };
         if target.is_empty() {
-            self.set_notice("请先输入远端 Endpoint ID 或 Ticket", true);
+            self.set_notice("请先输入远端节点 ID 或连接凭证", true);
             return;
         }
         let relay = match self.effective_relay_url() {
@@ -887,14 +896,16 @@ impl DriftDesktopApp {
                                 "● 被控服务在线",
                             );
                         });
+                        let os_name = match std::env::consts::OS {
+                            "macos" => "macOS",
+                            "windows" => "Windows",
+                            "linux" => "Linux",
+                            other => other,
+                        };
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {}",
-                                std::env::consts::OS,
-                                std::env::consts::ARCH
-                            ))
-                            .weak()
-                            .size(11.5),
+                            egui::RichText::new(format!("{os_name} · {}", std::env::consts::ARCH))
+                                .weak()
+                                .size(11.5),
                         );
                         ui.label(
                             egui::RichText::new(self.config_path.display().to_string())
@@ -1078,7 +1089,7 @@ impl DriftDesktopApp {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new("发起远程控制").strong().size(15.0));
             ui.label(
-                egui::RichText::new("输入远端 Endpoint ID 或完整 Ticket，立即拉起低延迟独立远控桌面窗口")
+                egui::RichText::new("输入远端节点 ID 或完整连接凭证，立即拉起低延迟独立远控桌面窗口")
                     .weak()
                     .size(12.5),
             );
@@ -1089,7 +1100,7 @@ impl DriftDesktopApp {
                     [ui.available_width() - 124.0, 30.0],
                     egui::TextEdit::singleline(&mut self.quick_target)
                         .font(egui::TextStyle::Monospace)
-                        .hint_text("粘贴远端 Endpoint ID 或 Ticket，按 Enter 直接连接"),
+                        .hint_text("粘贴远端节点 ID 或连接凭证，按回车键直接连接"),
                 );
                 let enter_pressed =
                     edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1110,13 +1121,13 @@ impl DriftDesktopApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("快捷画质：").weak().size(12.5));
-                if ui.small_button("流畅 720p · 30fps").clicked() {
+                if ui.small_button("流畅 720p · 30帧").clicked() {
                     self.apply_preset(1280, 30, 4000, false, "流畅 720p");
                 }
-                if ui.small_button("高清 1080p · 30fps").clicked() {
+                if ui.small_button("高清 1080p · 30帧").clicked() {
                     self.apply_preset(1920, 30, 8000, false, "高清 1080p");
                 }
-                if ui.small_button("超清 2K · 60fps").clicked() {
+                if ui.small_button("超清 2K · 60帧").clicked() {
                     self.apply_preset(2560, 60, 16000, false, "超清 2K");
                 }
                 if ui.small_button("仅观看模式").clicked() {
@@ -1157,13 +1168,15 @@ impl DriftDesktopApp {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        let color = if path_kind == "DIRECT" {
-                            egui::Color32::from_rgb(52, 211, 153)
+                        let (color, kind_zh) = if path_kind == "DIRECT" {
+                            (egui::Color32::from_rgb(52, 211, 153), "直连 (DIRECT)")
+                        } else if path_kind == "RELAY" {
+                            (egui::Color32::from_rgb(251, 191, 36), "中继 (RELAY)")
                         } else {
-                            egui::Color32::from_rgb(251, 191, 36)
+                            (egui::Color32::from_rgb(148, 163, 184), path_kind.as_str())
                         };
-                        ui.colored_label(color, egui::RichText::new(&path_kind).strong());
-                        ui.label(egui::RichText::new(format!("RTT: {rtt_ms:.2} ms")).strong());
+                        ui.colored_label(color, egui::RichText::new(kind_zh).strong());
+                        ui.label(egui::RichText::new(format!("往返延迟：{rtt_ms:.2} 毫秒")).strong());
                         ui.label(egui::RichText::new(path_detail).monospace().weak());
                     });
                     if !host_note.is_empty() {
@@ -1222,13 +1235,13 @@ impl DriftDesktopApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("本机节点身份（供主控端连入）").strong().size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("复制完整 Ticket").clicked() {
+                    if ui.small_button("复制完整连接凭证").clicked() {
                         ctx.copy_text(self.ticket.clone());
-                        self.set_notice("已复制完整连接 Ticket 到剪贴板", false);
+                        self.set_notice("已复制完整连接凭证到剪贴板", false);
                     }
-                    if ui.small_button("复制 Endpoint ID").clicked() {
+                    if ui.small_button("复制节点 ID").clicked() {
                         ctx.copy_text(self.endpoint_id.clone());
-                        self.set_notice("已复制本机 Endpoint ID 到剪贴板", false);
+                        self.set_notice("已复制本机节点 ID 到剪贴板", false);
                     }
                 });
             });
@@ -1239,7 +1252,7 @@ impl DriftDesktopApp {
                     .size(13.0),
             );
             ui.add_space(4.0);
-            ui.checkbox(&mut self.show_ticket, "展开查看完整连接 Ticket");
+            ui.checkbox(&mut self.show_ticket, "展开查看完整连接凭证");
             if self.show_ticket {
                 let mut ticket_ro = self.ticket.clone();
                 ui.add_sized(
@@ -1314,13 +1327,13 @@ impl DriftDesktopApp {
             );
             ui.add_space(10.0);
 
-            ui.label("自建中继地址 (relay_url)");
+            ui.label("自建中继地址");
             if ui
                 .add_sized(
                     [ui.available_width(), 28.0],
                     egui::TextEdit::singleline(&mut self.relay_url_str)
                         .font(egui::TextStyle::Monospace)
-                        .hint_text("填写 Linux 中继容器 B/S 管理台发布的 relay_url，留空则用公共中继"),
+                        .hint_text("填写 Linux 中继管理台发布的中继地址，留空则使用公共中继"),
                 )
                 .changed()
             {
@@ -1328,7 +1341,7 @@ impl DriftDesktopApp {
             }
             ui.add_space(10.0);
 
-            ui.label("节点私钥路径 (key_path)");
+            ui.label("节点私钥路径");
             if ui
                 .add_sized(
                     [ui.available_width(), 28.0],
@@ -1346,7 +1359,7 @@ impl DriftDesktopApp {
             );
             ui.add_space(10.0);
 
-            ui.label("全局会话访问口令 (access_token)");
+            ui.label("全局会话访问口令");
             ui.horizontal(|ui| {
                 if ui
                     .add_sized(
@@ -1493,7 +1506,7 @@ impl DriftDesktopApp {
             });
             ui.add_space(8.0);
 
-            ui.label("文件传输共享目录 (host.transfer_dir)");
+            ui.label("文件传输共享目录");
             if ui
                 .add_sized(
                     [ui.available_width(), 28.0],
@@ -1529,7 +1542,7 @@ impl DriftDesktopApp {
             ui.add_space(10.0);
 
             ui.label(format!(
-                "允许连入本机的 Endpoint ID 白名单（当前 {} 个）",
+                "允许连入本机的节点白名单（当前 {} 个）",
                 self.allow_peers.len()
             ));
             ui.horizontal(|ui| {
@@ -1537,7 +1550,7 @@ impl DriftDesktopApp {
                     [ui.available_width() - 80.0, 28.0],
                     egui::TextEdit::singleline(&mut self.new_allow_peer)
                         .font(egui::TextStyle::Monospace)
-                        .hint_text("粘贴 Endpoint ID（支持逗号分隔批量添加）"),
+                        .hint_text("粘贴远端节点 ID（支持逗号分隔批量添加）"),
                 );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if enter || ui.button("添加").clicked() {
@@ -1590,22 +1603,22 @@ impl DriftDesktopApp {
 
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("一键预设：").weak());
-                if ui.small_button("低带宽省流 (1280/20fps)").clicked() {
+                if ui.small_button("低带宽省流 (1280/20帧)").clicked() {
                     self.apply_preset(1280, 20, 1500, false, "低带宽省流");
                 }
-                if ui.small_button("均衡推荐 (1280/30fps)").clicked() {
+                if ui.small_button("均衡推荐 (1280/30帧)").clicked() {
                     self.apply_preset(1280, 30, 4000, false, "均衡推荐");
                 }
-                if ui.small_button("办公高清 (1920/30fps)").clicked() {
+                if ui.small_button("办公高清 (1920/30帧)").clicked() {
                     self.apply_preset(1920, 30, 8000, false, "办公高清");
                 }
-                if ui.small_button("原生高帧 (原生/60fps)").clicked() {
+                if ui.small_button("原生高帧 (原生/60帧)").clicked() {
                     self.apply_preset(0, 60, 16000, false, "原生高帧");
                 }
             });
             ui.add_space(10.0);
 
-            ui.label("默认远端 Endpoint ID (client.peer_id)");
+            ui.label("默认远端节点 ID");
             if ui
                 .add_sized(
                     [ui.available_width(), 28.0],
@@ -1680,7 +1693,7 @@ impl DriftDesktopApp {
             ui.horizontal(|ui| {
                 ui.label("目标帧率：");
                 if ui
-                    .add(egui::Slider::new(&mut self.client_fps, 5..=60).suffix(" FPS"))
+                    .add(egui::Slider::new(&mut self.client_fps, 5..=60).suffix(" 帧/秒"))
                     .changed()
                 {
                     self.dirty = true;
@@ -1744,7 +1757,7 @@ impl DriftDesktopApp {
                 ui.colored_label(badge_color, format!("[{}]", self.autostart.state));
             });
             ui.label(
-                egui::RichText::new("在图形桌面会话中静默运行 --host-only 被控服务，无窗口弹窗，崩溃自动重启")
+                egui::RichText::new("在图形桌面会话中静默运行后台被控服务，无窗口弹窗，异常退出自动重启")
                     .weak()
                     .size(12.0),
             );
@@ -1779,11 +1792,11 @@ impl DriftDesktopApp {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("drift.toml 持久化配置预览").strong().size(15.0));
+                ui.label(egui::RichText::new("配置文件预览 (drift.toml)").strong().size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("复制 TOML").clicked() {
+                    if ui.small_button("复制配置").clicked() {
                         ctx.copy_text(self.toml_preview.clone());
-                        self.set_notice("已复制 drift.toml 内容到剪贴板", false);
+                        self.set_notice("已复制 drift.toml 配置内容到剪贴板", false);
                     }
                     if ui.small_button("重新读取").clicked() {
                         self.toml_preview = std::fs::read_to_string(&self.config_path)
@@ -1845,7 +1858,7 @@ fn parse_target_auto(
 ) -> Result<(bool, iroh::EndpointAddr)> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
-        bail!("请先填写远端 Endpoint ID 或 Ticket");
+        bail!("请先填写远端节点 ID 或连接凭证");
     }
     if let Ok(addr) = resolve_target_addr(Some(trimmed), None, relay_url) {
         return Ok((true, addr));

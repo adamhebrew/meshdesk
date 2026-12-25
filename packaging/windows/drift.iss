@@ -1,5 +1,5 @@
-; Drift Windows Installer Script (Inno Setup 6)
-; Supports both x86_64 and arm64 via /DTargetArch=x86_64|arm64
+; Drift Windows 安装程序脚本 (Inno Setup 6)
+; 通过 /DTargetArch=x86_64|arm64 同时支持 Windows x86_64 与 ARM64 原生安装包
 
 #define MyAppName "Drift"
 #define MyAppVersion "0.1.0"
@@ -46,10 +46,10 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 Source: "..\..\target\{#RustTarget}\release\drift.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -59,7 +59,7 @@ Source: "..\..\drift.toml.example"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\Drift.ico"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\Drift.ico"; Tasks: desktopicon
-Name: "{autoprograms}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
+Name: "{autoprograms}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent

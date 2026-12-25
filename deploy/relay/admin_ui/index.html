@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>drift-relay · B/S 中继管理控制台</title>
+  <title>Drift 中继 · B/S 管理控制台</title>
   <style>
     :root {
       --bg: #080c14;
@@ -358,11 +358,11 @@
   <div class="login-wrap" id="loginView">
     <div class="login-card">
       <div class="brand-badge">R</div>
-      <h2 style="margin:0 0 6px;">drift-relay 管理台</h2>
-      <p class="hint" style="margin:0 0 18px;">请输入中继容器启动日志中显示的 <code class="mono">RELAY_ADMIN_TOKEN</code> 登录 B/S 管理后台。</p>
+      <h2 style="margin:0 0 6px;">Drift 中继管理台</h2>
+      <p class="hint" style="margin:0 0 18px;">请输入中继容器启动日志中显示的管理口令（<code class="mono">RELAY_ADMIN_TOKEN</code>）登录管理后台。</p>
       <div class="field">
-        <label>管理口令（Admin Token）</label>
-        <input type="password" id="loginToken" class="mono" placeholder="输入管理口令..." />
+        <label>管理口令</label>
+        <input type="password" id="loginToken" class="mono" placeholder="请输入管理口令..." />
       </div>
       <div class="row" style="margin-top:14px;">
         <button class="btn btn-primary" style="width:100%;" id="btnLogin">登录控制台</button>
@@ -431,7 +431,7 @@
             <div class="kpi-card">
               <div class="kpi-label">单节点带宽上限</div>
               <div class="kpi-val tabular" id="kpiLimit">-</div>
-              <div class="kpi-sub">rx 限速与突发上限</div>
+              <div class="kpi-sub">单节点接收限速与突发上限</div>
             </div>
           </div>
 
@@ -445,10 +445,10 @@
             </div>
 
             <div class="field">
-              <label>中继发布地址（relay_url）</label>
+              <label>中继发布地址</label>
               <div class="copy-box">
                 <div class="copy-val" id="valRelayUrl">-</div>
-                <button class="btn" onclick="copyById('valRelayUrl', 'relay_url')">复制地址</button>
+                <button class="btn" onclick="copyById('valRelayUrl', '中继地址')">复制地址</button>
               </div>
             </div>
 
@@ -474,9 +474,9 @@
             </div>
 
             <div class="field">
-              <label>允许接入的 Endpoint ID 白名单</label>
+              <label>允许接入的节点白名单</label>
               <div class="row">
-                <input type="text" id="newPeerInput" class="mono" placeholder="粘贴主控/被控端 Endpoint ID（支持逗号批量粘贴），按 Enter 添加" />
+                <input type="text" id="newPeerInput" class="mono" placeholder="粘贴主控或被控端节点 ID（支持逗号批量粘贴），按回车键添加" />
                 <button class="btn" id="btnAddPeer">添加节点</button>
               </div>
               <div class="hint">白名单为空时允许所有知晓中继地址的节点接入；建议将自有设备全部加入白名单防蹭用</div>
@@ -497,7 +497,7 @@
             <div class="field" style="margin-top:8px;">
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
                 <input type="checkbox" id="chkQuicDiscovery" style="width:auto;" />
-                <span>启用 UDP 7842 QUIC 地址发现（enable_quic_addr_discovery，强烈建议开启以加速 P2P 打洞）</span>
+                <span>启用 UDP 7842 QUIC 地址发现（强烈建议开启，加速点对点直连打洞）</span>
               </label>
             </div>
           </div>
@@ -540,9 +540,9 @@
     const TOKEN_KEY = 'drift_relay_admin_token';
     const THEME_KEY = 'drift_relay_theme';
     const TAB_META = {
-      overview: ['概览与发布信息', '查看中继运行状态，并将发布地址下发给 Windows / macOS 原生 C/S 客户端'],
-      access: ['白名单与限流配置', '在线管理中继层 Endpoint ID 白名单、QUIC 发现与带宽限流并热重启生效'],
-      logs: ['实时日志与 relay.toml', '查看 iroh-relay 进程实时日志与持久化配置文件'],
+      overview: ['概览与发布信息', '查看中继运行状态，并将发布地址下发给 Windows / macOS 原生客户端'],
+      access: ['白名单与限流配置', '在线管理中继层节点白名单、QUIC 地址发现与带宽限流并热重启生效'],
+      logs: ['实时日志与 relay.toml', '查看中继进程实时日志与持久化配置文件'],
     };
 
     const $ = (id) => document.getElementById(id);
@@ -586,7 +586,7 @@
       const h = Math.floor(secs / 3600);
       const m = Math.floor((secs % 3600) / 60);
       const s = secs % 60;
-      return `${h}h ${m}m ${s}s`;
+      return `${h}小时 ${m}分 ${s}秒`;
     }
 
     async function api(path, opts = {}) {
@@ -645,8 +645,8 @@
         if (!st.ok) return;
 
         $('kpiState').textContent = st.running ? '运行中' : '已停止';
-        $('kpiPid').textContent = st.running ? `PID ${st.pid} · 已运行 ${fmtUptime(st.uptime_secs)}` : `重启次数 ${st.restarts}`;
-        $('kpiMode').textContent = st.mode === 'tls' ? 'TLS 生产' : 'DEV 开发';
+        $('kpiPid').textContent = st.running ? `进程号 ${st.pid} · 已运行 ${fmtUptime(st.uptime_secs)}` : `重启次数 ${st.restarts}`;
+        $('kpiMode').textContent = st.mode === 'tls' ? 'TLS 生产模式' : '开发调试模式';
         $('kpiPorts').textContent = st.mode === 'tls' ? '443/tcp + 7842/udp' : `${st.dev_port}/tcp`;
         $('kpiPeers').textContent = st.allowlist.length ? `${st.allowlist.length} 个已锁定` : '未限制';
         const mbps = Math.round((st.rx_bytes_per_second || 10485760) / 1048576);
