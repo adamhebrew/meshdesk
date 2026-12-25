@@ -875,11 +875,9 @@ impl DriftDesktopApp {
                 ];
                 for (tab, label) in items {
                     let selected = self.tab == tab;
-                    let btn = egui::Button::selectable(
-                        selected,
-                        egui::RichText::new(label).size(14.0),
-                    )
-                    .min_size(egui::vec2(ui.available_width(), 34.0));
+                    let btn = egui::Button::new(egui::RichText::new(label).size(14.0))
+                        .selected(selected)
+                        .min_size(egui::vec2(ui.available_width(), 34.0));
                     if ui.add(btn).clicked() {
                         self.tab = tab;
                     }
