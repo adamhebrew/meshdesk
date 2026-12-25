@@ -60,10 +60,14 @@ enum NavTab {
 
 #[derive(Debug, Clone, Copy)]
 struct UiPalette {
+    dark: bool,
     sidebar_bg: egui::Color32,
     canvas_bg: egui::Color32,
     card_bg: egui::Color32,
     card_alt_bg: egui::Color32,
+    nav_hover: egui::Color32,
+    code_bg: egui::Color32,
+    code_fg: egui::Color32,
     border: egui::Color32,
     border_subtle: egui::Color32,
     text_primary: egui::Color32,
@@ -82,18 +86,22 @@ impl UiPalette {
     fn for_mode(dark: bool) -> Self {
         if dark {
             Self {
-                sidebar_bg: egui::Color32::from_rgb(10, 15, 26),
-                canvas_bg: egui::Color32::from_rgb(14, 21, 36),
-                card_bg: egui::Color32::from_rgb(20, 30, 48),
-                card_alt_bg: egui::Color32::from_rgb(16, 24, 40),
-                border: egui::Color32::from_rgb(38, 52, 76),
-                border_subtle: egui::Color32::from_rgb(28, 40, 60),
+                dark: true,
+                sidebar_bg: egui::Color32::from_rgb(11, 17, 32),
+                canvas_bg: egui::Color32::from_rgb(15, 23, 42),
+                card_bg: egui::Color32::from_rgb(22, 32, 51),
+                card_alt_bg: egui::Color32::from_rgb(17, 26, 43),
+                nav_hover: egui::Color32::from_rgb(26, 37, 58),
+                code_bg: egui::Color32::from_rgb(10, 15, 28),
+                code_fg: egui::Color32::from_rgb(226, 232, 240),
+                border: egui::Color32::from_rgb(39, 53, 79),
+                border_subtle: egui::Color32::from_rgb(29, 41, 63),
                 text_primary: egui::Color32::from_rgb(241, 245, 249),
                 text_muted: egui::Color32::from_rgb(148, 163, 184),
                 accent: egui::Color32::from_rgb(59, 130, 246),
-                accent_soft: egui::Color32::from_rgb(26, 46, 82),
+                accent_soft: egui::Color32::from_rgb(26, 48, 86),
                 success: egui::Color32::from_rgb(16, 185, 129),
-                success_soft: egui::Color32::from_rgb(15, 56, 46),
+                success_soft: egui::Color32::from_rgb(15, 58, 48),
                 warning: egui::Color32::from_rgb(245, 158, 11),
                 warning_soft: egui::Color32::from_rgb(66, 45, 16),
                 danger: egui::Color32::from_rgb(239, 68, 68),
@@ -101,12 +109,16 @@ impl UiPalette {
             }
         } else {
             Self {
-                sidebar_bg: egui::Color32::from_rgb(241, 245, 249),
-                canvas_bg: egui::Color32::from_rgb(248, 250, 252),
+                dark: false,
+                sidebar_bg: egui::Color32::from_rgb(248, 250, 252),
+                canvas_bg: egui::Color32::from_rgb(241, 245, 249),
                 card_bg: egui::Color32::WHITE,
                 card_alt_bg: egui::Color32::from_rgb(248, 250, 252),
-                border: egui::Color32::from_rgb(218, 226, 237),
-                border_subtle: egui::Color32::from_rgb(232, 238, 246),
+                nav_hover: egui::Color32::from_rgb(236, 241, 248),
+                code_bg: egui::Color32::from_rgb(15, 23, 42),
+                code_fg: egui::Color32::from_rgb(226, 232, 240),
+                border: egui::Color32::from_rgb(226, 232, 240),
+                border_subtle: egui::Color32::from_rgb(235, 240, 247),
                 text_primary: egui::Color32::from_rgb(15, 23, 42),
                 text_muted: egui::Color32::from_rgb(100, 116, 139),
                 accent: egui::Color32::from_rgb(37, 99, 235),
@@ -186,8 +198,9 @@ enum AsyncEvent {
 pub fn run_desktop_console(init: DesktopUiInit) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 740.0])
-            .with_min_inner_size([880.0, 580.0])
+            .with_inner_size([1140.0, 760.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_icon(Arc::new(build_window_icon()))
             .with_title("MeshDesk · 跨平台远程桌面与虚拟组网"),
         ..Default::default()
     };
@@ -202,6 +215,90 @@ pub fn run_desktop_console(init: DesktopUiInit) -> Result<()> {
         }),
     )
     .map_err(|err| anyhow::anyhow!("启动原生桌面界面失败: {err}"))
+}
+
+/// 纯 Rust 生成 64×64 抗锯齿 MeshDesk 几何“M”窗口与任务栏图标，替代默认黑色 e 图标。
+fn build_window_icon() -> egui::IconData {
+    const SIZE: usize = 64;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+
+    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+        let vx = bx - ax;
+        let vy = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let c1 = vx * wx + vy * wy;
+        if c1 <= 0.0 {
+            return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+        }
+        let c2 = vx * vx + vy * vy;
+        if c2 <= c1 {
+            return ((px - bx).powi(2) + (py - by).powi(2)).sqrt();
+        }
+        let t = c1 / c2;
+        let cx = ax + t * vx;
+        let cy = ay + t * vy;
+        ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+    };
+
+    let radius = 15.0f32;
+    let half = 28.0f32;
+    let center = (SIZE as f32 - 1.0) * 0.5;
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = x as f32;
+            let py = y as f32;
+            let dx = (px - center).abs() - (half - radius);
+            let dy = (py - center).abs() - (half - radius);
+            let sdf = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()
+                + dx.max(dy).min(0.0)
+                - radius;
+
+            let bg_alpha = (0.5 - sdf).clamp(0.0, 1.0);
+            if bg_alpha <= 0.0 {
+                continue;
+            }
+
+            // Subtle vertical/diagonal blue gradient (#3B82F6 -> #1D4ED8)
+            let grad = ((px + py) / (2.0 * SIZE as f32)).clamp(0.0, 1.0);
+            let mut r = 59.0 * (1.0 - grad) + 29.0 * grad;
+            let mut g = 130.0 * (1.0 - grad) + 78.0 * grad;
+            let mut b = 246.0 * (1.0 - grad) + 216.0 * grad;
+
+            // Geometric M strokes
+            let d_m = seg_dist(px, py, 18.0, 46.0, 18.0, 19.0)
+                .min(seg_dist(px, py, 18.0, 19.0, 32.0, 35.0))
+                .min(seg_dist(px, py, 32.0, 35.0, 46.0, 19.0))
+                .min(seg_dist(px, py, 46.0, 19.0, 46.0, 46.0));
+            let m_alpha = (3.4 - d_m).clamp(0.0, 1.0);
+            r = r * (1.0 - m_alpha) + 255.0 * m_alpha;
+            g = g * (1.0 - m_alpha) + 255.0 * m_alpha;
+            b = b * (1.0 - m_alpha) + 255.0 * m_alpha;
+
+            // Emerald mesh node accents (#6EE7B7)
+            let d_node = ((px - 18.0).powi(2) + (py - 19.0).powi(2))
+                .sqrt()
+                .min(((px - 46.0).powi(2) + (py - 19.0).powi(2)).sqrt())
+                .min(((px - 32.0).powi(2) + (py - 35.0).powi(2)).sqrt());
+            let node_alpha = (4.0 - d_node).clamp(0.0, 1.0);
+            r = r * (1.0 - node_alpha) + 110.0 * node_alpha;
+            g = g * (1.0 - node_alpha) + 231.0 * node_alpha;
+            b = b * (1.0 - node_alpha) + 183.0 * node_alpha;
+
+            let idx = (y * SIZE + x) * 4;
+            rgba[idx] = r.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = (bg_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    egui::IconData {
+        rgba,
+        width: SIZE as u32,
+        height: SIZE as u32,
+    }
 }
 
 fn configure_cjk_fonts(ctx: &egui::Context) {
@@ -259,7 +356,7 @@ fn configure_cjk_fonts(ctx: &egui::Context) {
     warn!("no system CJK font found; falling back to default egui fonts");
 }
 
-fn configure_theme(ctx: &egui::Context, dark: bool) {
+fn build_visuals(dark: bool) -> egui::Visuals {
     let p = UiPalette::for_mode(dark);
     let mut visuals = if dark {
         egui::Visuals::dark()
@@ -272,15 +369,19 @@ fn configure_theme(ctx: &egui::Context, dark: bool) {
     visuals.extreme_bg_color = if dark {
         egui::Color32::from_rgb(11, 17, 30)
     } else {
-        egui::Color32::from_rgb(241, 245, 249)
+        egui::Color32::from_rgb(248, 250, 252)
     };
+    visuals.code_bg_color = p.code_bg;
     visuals.selection.bg_fill = p.accent;
     visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     visuals.window_corner_radius = egui::CornerRadius::same(12);
     visuals.window_stroke = egui::Stroke::new(1.0, p.border);
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+    visuals.slider_trailing_fill = true;
 
     let r_btn = egui::CornerRadius::same(7);
     visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.noninteractive.bg_fill = p.card_bg;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.border_subtle);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
 
@@ -288,19 +389,21 @@ fn configure_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.inactive.bg_fill = if dark {
         egui::Color32::from_rgb(30, 41, 59)
     } else {
-        egui::Color32::from_rgb(241, 245, 249)
+        egui::Color32::from_rgb(248, 250, 252)
     };
     visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, p.border);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
 
     visuals.widgets.hovered.corner_radius = r_btn;
     visuals.widgets.hovered.bg_fill = if dark {
         egui::Color32::from_rgb(42, 57, 82)
     } else {
-        egui::Color32::from_rgb(226, 232, 240)
+        egui::Color32::from_rgb(236, 242, 249)
     };
     visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, p.accent);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
 
     visuals.widgets.active.corner_radius = r_btn;
     visuals.widgets.active.bg_fill = p.accent;
@@ -309,22 +412,53 @@ fn configure_theme(ctx: &egui::Context, dark: bool) {
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
 
     visuals.widgets.open.corner_radius = r_btn;
+    visuals.widgets.open.bg_fill = visuals.widgets.hovered.bg_fill;
+    visuals.widgets.open.weak_bg_fill = visuals.widgets.hovered.bg_fill;
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, p.accent);
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
+    visuals
+}
 
-    ctx.set_visuals(visuals);
+fn configure_theme(ctx: &egui::Context, dark: bool) {
+    // 同时写入深色与浅色两套主题，并显式锁定 ThemePreference，防止 Windows/macOS 系统浅色模式覆盖默认配色。
+    ctx.set_visuals_of(egui::Theme::Dark, build_visuals(true));
+    ctx.set_visuals_of(egui::Theme::Light, build_visuals(false));
+    ctx.set_theme(if dark {
+        egui::ThemePreference::Dark
+    } else {
+        egui::ThemePreference::Light
+    });
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(11.0, 6.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
         style.spacing.interact_size.y = 28.0;
         style.spacing.window_margin = egui::Margin::same(14);
     });
 }
 
 fn card_frame(ui: &egui::Ui, p: UiPalette) -> egui::Frame {
+    let shadow = if p.dark {
+        egui::Shadow::NONE
+    } else {
+        egui::Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(12),
+        }
+    };
     egui::Frame::group(ui.style())
         .fill(p.card_bg)
         .stroke(egui::Stroke::new(1.0, p.border))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::same(14))
+        .corner_radius(egui::CornerRadius::same(11))
+        .shadow(shadow)
+        .outer_margin(egui::Margin {
+            left: 0,
+            right: 6,
+            top: 0,
+            bottom: 0,
+        })
+        .inner_margin(egui::Margin::same(15))
 }
 
 fn subtle_card_frame(ui: &egui::Ui, p: UiPalette) -> egui::Frame {
@@ -346,19 +480,70 @@ fn pill_badge(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color3
         });
 }
 
-fn draw_brand_emblem(ui: &mut egui::Ui, p: UiPalette) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(9), p.accent);
+/// 现代左对齐侧边栏导航项：选中时左侧带精致高亮指示条，悬浮时柔和变色。
+fn nav_item_button(
+    ui: &mut egui::Ui,
+    p: UiPalette,
+    selected: bool,
+    icon: &str,
+    label: &str,
+) -> egui::Response {
+    let desired = egui::vec2(ui.available_width(), 38.0);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
 
-    let l = rect.left() + 9.0;
-    let r = rect.right() - 9.0;
-    let t = rect.top() + 9.5;
-    let b = rect.bottom() - 9.5;
+    if ui.is_rect_visible(rect) {
+        let bg = if selected {
+            p.accent_soft
+        } else if response.hovered() {
+            p.nav_hover
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::same(8), bg);
+
+        if selected {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 3.0, rect.top() + 8.0),
+                egui::pos2(rect.left() + 6.5, rect.bottom() - 8.0),
+            );
+            painter.rect_filled(bar, egui::CornerRadius::same(2), p.accent);
+        }
+
+        let icon_color = if selected { p.accent } else { p.text_muted };
+        let text_color = if selected { p.accent } else { p.text_primary };
+
+        painter.text(
+            egui::pos2(rect.left() + 18.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            icon,
+            egui::FontId::proportional(14.5),
+            icon_color,
+        );
+        painter.text(
+            egui::pos2(rect.left() + 42.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(13.5),
+            text_color,
+        );
+    }
+    response
+}
+
+fn draw_brand_emblem(ui: &mut egui::Ui, p: UiPalette) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::CornerRadius::same(10), p.accent);
+
+    let l = rect.left() + 9.5;
+    let r = rect.right() - 9.5;
+    let t = rect.top() + 10.0;
+    let b = rect.bottom() - 10.0;
     let cx = rect.center().x;
     let mid_y = rect.center().y + 1.5;
 
-    let stroke = egui::Stroke::new(2.5, egui::Color32::WHITE);
+    let stroke = egui::Stroke::new(2.6, egui::Color32::WHITE);
     let p_bl = egui::pos2(l, b);
     let p_tl = egui::pos2(l, t);
     let p_mid = egui::pos2(cx, mid_y);
@@ -371,10 +556,10 @@ fn draw_brand_emblem(ui: &mut egui::Ui, p: UiPalette) {
     painter.line_segment([p_tr, p_br], stroke);
 
     // Mesh node accents
-    let dot = egui::Color32::from_rgb(167, 243, 208);
-    painter.circle_filled(p_tl, 2.3, dot);
-    painter.circle_filled(p_tr, 2.3, dot);
-    painter.circle_filled(p_mid, 2.5, dot);
+    let dot = egui::Color32::from_rgb(110, 231, 183);
+    painter.circle_filled(p_tl, 2.4, dot);
+    painter.circle_filled(p_tr, 2.4, dot);
+    painter.circle_filled(p_mid, 2.6, dot);
 }
 
 struct MeshDeskApp {
@@ -1590,12 +1775,12 @@ impl MeshDeskApp {
     fn render_sidebar(&mut self, ctx: &egui::Context, p: UiPalette) {
         egui::SidePanel::left("meshdesk_sidebar")
             .resizable(false)
-            .exact_width(228.0)
+            .exact_width(236.0)
             .frame(
                 egui::Frame::group(ctx.style().as_ref())
                     .fill(p.sidebar_bg)
-                    .stroke(egui::Stroke::NONE)
-                    .inner_margin(egui::Margin::symmetric(12, 14)),
+                    .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                    .inner_margin(egui::Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
                 // Brand header with geometric M logo
@@ -1618,7 +1803,7 @@ impl MeshDeskApp {
                             );
                         });
                         ui.label(
-                            egui::RichText::new("远控桌面 · 虚拟组网")
+                            egui::RichText::new("原生远程桌面 · 虚拟组网")
                                 .color(p.text_muted)
                                 .size(11.5),
                         );
@@ -1641,76 +1826,56 @@ impl MeshDeskApp {
 
                 for (tab, icon, label) in nav_items {
                     let selected = self.tab == tab;
-                    let fill = if selected {
-                        p.accent_soft
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    };
-                    let text_color = if selected { p.accent } else { p.text_primary };
-                    let stroke = if selected {
-                        egui::Stroke::new(1.0, p.accent)
-                    } else {
-                        egui::Stroke::NONE
-                    };
-                    let btn = egui::Button::new(
-                        egui::RichText::new(format!("  {icon}   {label}"))
-                            .color(text_color)
-                            .strong()
-                            .size(13.5),
-                    )
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(egui::CornerRadius::same(8))
-                    .min_size(egui::vec2(ui.available_width(), 36.0));
-
-                    if ui.add(btn).clicked() {
+                    if nav_item_button(ui, p, selected, icon, label).clicked() {
                         self.tab = tab;
                         if tab == NavTab::Files || tab == NavTab::System {
                             self.refresh_local_storage_stats();
                         }
                     }
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                 }
 
-                // Bottom online status card
+                // Bottom online status card (explicit top_down inside bottom_up so rows are never inverted)
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
                     subtle_card_frame(ui, p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            pill_badge(ui, "● 在线", p.success_soft, p.success);
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("复制 ID").clicked() {
-                                        ctx.copy_text(self.endpoint_id.clone());
-                                        self.set_notice("已复制本机节点 ID", false);
-                                    }
-                                },
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.horizontal(|ui| {
+                                pill_badge(ui, "● 被控在线", p.success_soft, p.success);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("复制 ID").clicked() {
+                                            ctx.copy_text(self.endpoint_id.clone());
+                                            self.set_notice("已复制本机节点 ID", false);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(short_id(&self.endpoint_id))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(p.text_primary),
+                            );
+                            let os_name = match std::env::consts::OS {
+                                "macos" => "macOS",
+                                "windows" => "Windows",
+                                "linux" => "Linux",
+                                other => other,
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{os_name} · {} · {} 台已存设备",
+                                    std::env::consts::ARCH,
+                                    self.devices.len()
+                                ))
+                                .color(p.text_muted)
+                                .size(11.0),
                             );
                         });
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(short_id(&self.endpoint_id))
-                                .monospace()
-                                .size(11.5)
-                                .color(p.text_primary),
-                        );
-                        let os_name = match std::env::consts::OS {
-                            "macos" => "macOS",
-                            "windows" => "Windows",
-                            "linux" => "Linux",
-                            other => other,
-                        };
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{os_name} · {} · {} 台已存设备",
-                                std::env::consts::ARCH,
-                                self.devices.len()
-                            ))
-                            .color(p.text_muted)
-                            .size(11.0),
-                        );
                     });
                 });
             });
@@ -1720,9 +1885,9 @@ impl MeshDeskApp {
         egui::TopBottomPanel::top("meshdesk_topbar")
             .frame(
                 egui::Frame::group(ctx.style().as_ref())
-                    .fill(p.canvas_bg)
+                    .fill(p.card_bg)
                     .stroke(egui::Stroke::new(1.0, p.border_subtle))
-                    .inner_margin(egui::Margin::symmetric(18, 10)),
+                    .inner_margin(egui::Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1761,7 +1926,7 @@ impl MeshDeskApp {
                         ui.label(
                             egui::RichText::new(title)
                                 .strong()
-                                .size(17.0)
+                                .size(17.5)
                                 .color(p.text_primary),
                         );
                         ui.label(egui::RichText::new(sub).color(p.text_muted).size(12.0));
@@ -1769,16 +1934,18 @@ impl MeshDeskApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let save_label = if self.dirty {
-                            "保存配置 *"
+                            "保存配置 •"
                         } else {
                             "保存配置"
                         };
                         if ui
-                            .add(
+                            .add_sized(
+                                [96.0, 32.0],
                                 egui::Button::new(
                                     egui::RichText::new(save_label)
                                         .color(egui::Color32::WHITE)
-                                        .strong(),
+                                        .strong()
+                                        .size(13.0),
                                 )
                                 .fill(p.accent)
                                 .stroke(egui::Stroke::NONE)
@@ -1789,18 +1956,28 @@ impl MeshDeskApp {
                             self.save_config();
                         }
 
-                        if self.dirty && ui.button("放弃修改").clicked() {
+                        if self.dirty
+                            && ui
+                                .add_sized([80.0, 32.0], egui::Button::new("放弃修改"))
+                                .clicked()
+                        {
                             let prev = self.saved_cfg.clone();
                             self.load_form_from_config(&prev);
                             self.set_notice("已恢复为上次保存的配置", false);
                         }
 
                         if ui
-                            .button(if self.dark_mode {
-                                "☀ 浅色主题"
-                            } else {
-                                "☾ 深色主题"
-                            })
+                            .add_sized(
+                                [96.0, 32.0],
+                                egui::Button::new(
+                                    egui::RichText::new(if self.dark_mode {
+                                        "☀ 浅色主题"
+                                    } else {
+                                        "☾ 深色主题"
+                                    })
+                                    .size(12.5),
+                                ),
+                            )
                             .clicked()
                         {
                             self.dark_mode = !self.dark_mode;
@@ -3711,14 +3888,26 @@ impl MeshDeskApp {
                     .color(p.text_muted)
                     .size(11.5),
             );
-            ui.add_space(6.0);
-            let mut ro = self.toml_preview.clone();
-            ui.add_sized(
-                [ui.available_width(), 220.0],
-                egui::TextEdit::multiline(&mut ro)
-                    .font(egui::TextStyle::Monospace)
-                    .interactive(false),
-            );
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style())
+                .fill(p.code_bg)
+                .stroke(egui::Stroke::new(1.0, p.border))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("toml_preview_scroll")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(&self.toml_preview)
+                                    .monospace()
+                                    .color(p.code_fg)
+                                    .size(12.0),
+                            );
+                        });
+                });
         });
     }
 }
