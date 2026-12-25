@@ -55,6 +55,7 @@ flowchart LR
 | **Windows（`x86_64`）** | [`Drift-Setup-windows-x86_64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/Drift-Setup-windows-x86_64.exe) | **C/S 原生桌面安装程序**（含开始菜单/桌面快捷方式与卸载程序），双端一体 |
 | **Windows（`ARM64`）** | [`Drift-Setup-windows-arm64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/Drift-Setup-windows-arm64.exe) | **C/S 原生桌面安装程序**（Windows on ARM 原生编译），双端一体 |
 | **macOS Apple Silicon（M 系列）** | [`Drift-macos-arm64.dmg`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/Drift-macos-arm64.dmg) | **C/S 原生磁盘镜像**，内含 `Drift.app` 与拖入「应用程序」快捷入口，双端一体 |
+| **Linux 中继单文件部署（推荐）** | [`docker-compose.yml`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/docker-compose.yml) | **单文件自包含 Compose**（内嵌 Dockerfile 与 B/S 中文管理台，拉取单文件即可直接 `docker compose up -d --build`） |
 | **Linux 中继容器部署包（`x86_64`）** | [`drift-relay-deploy.tar.gz`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/drift-relay-deploy.tar.gz) | **B/S 中继部署包**（含 `Dockerfile`、`docker-compose.yml`、B/S 管理台 `admin_server.py` 与 `admin_ui/`） |
 | **校验清单** | [`SHA256SUMS.txt`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/SHA256SUMS.txt) | 所有发布产物的 SHA-256 校验值 |
 
@@ -64,7 +65,7 @@ flowchart LR
 
 ## 三分钟快速上手
 
-1. **部署 Linux 中继（B/S）**：在 VPS 解压 `drift-relay-deploy.tar.gz`，配置 `.env` 后执行 `docker compose up -d --build`，查看 `docker compose logs drift-relay` 获取发布的 `<RELAY_URL>` 与 B/S 管理台地址/登录口令。
+1. **部署 Linux 中继（B/S）**：在 Linux 服务器只需拉取单个 `docker-compose.yml`，配置环境变量或 `.env` 后直接执行 `docker compose up -d --build`，通过 `docker compose logs drift-relay` 获取发布的 `<RELAY_URL>` 与 B/S 管理台地址/登录口令。
 2. **安装并打开原生客户端（C/S）**：
    - **Windows**：按架构双击 `Drift-Setup-windows-x86_64.exe`（Intel/AMD）或 `Drift-Setup-windows-arm64.exe`（ARM64）完成安装，从桌面或开始菜单打开 **Drift** 原生窗口（无黑框、无浏览器依赖）。
    - **macOS（Apple Silicon）**：打开 `Drift-macos-arm64.dmg`，将 `Drift.app` 拖入 `Applications`，打开 **Drift** 原生窗口。
@@ -85,23 +86,40 @@ flowchart LR
 - **TLS 生产模式（推荐）**：域名解析至 VPS 公网 IP，放行 **TCP 80**（Let's Encrypt 证书签发）、**TCP 443**（HTTPS 中继）、**UDP 7842**（QUIC 地址发现）、**TCP 8080**（B/S 管理台，可通过 `RELAY_ADMIN_PORT` 修改或仅限内网/防火墙白名单访问）。
 - **无域名联调模式**：放行 **TCP 3340** 与 **TCP 8080**。
 
-### 2. 构建并启动容器
+### 2. 单文件拉取 `docker-compose.yml` 直接构建并启动（推荐）
+`docker-compose.yml` 已通过 `dockerfile_inline` 内嵌完整多阶段构建与 B/S 中文管理台，**无需解压压缩包、无需登录私有仓库**，在 Linux 服务器上直接拉取该单文件即可构建运行（要求 Docker Compose v2.17+）：
+
 ```bash
-tar -xzf drift-relay-deploy.tar.gz
-cd drift-relay-deploy
-cp .env.example .env
+mkdir -p drift-relay && cd drift-relay
+# 方式 A：从 Release 直接下载（私有仓库可加 -H "Authorization: token <你的GitHub_PAT>"）
+curl -fLO https://github.com/adamhebrew/drift/releases/download/v0.1.0/docker-compose.yml
+# 方式 B：或直接将本地/Release 下载的 docker-compose.yml 上传到当前目录
 ```
 
-按场景编辑 `.env`：
-- **TLS 生产模式**：`RELAY_MODE=tls`、`RELAY_DOMAIN=<你的域名>`、`RELAY_EMAIL=<你的邮箱>`
-- **无域名联调模式**：`RELAY_MODE=dev`、`RELAY_PUBLIC_IP=<VPS公网IP>`
-- **B/S 管理台**（默认开启）：`RELAY_ADMIN_ENABLE=true`、`RELAY_ADMIN_PORT=8080`、`RELAY_ADMIN_TOKEN=<自定义强口令>`（留空则每次启动自动生成随机口令）。
+按场景在同目录创建 `.env`（或直接修改 `docker-compose.yml` 中的 `environment`）：
+```bash
+# 场景 1：TLS 生产模式（推荐，自动签发 443 证书）
+cat > .env << 'ENVEOF'
+RELAY_MODE=tls
+RELAY_DOMAIN=relay.example.com
+RELAY_EMAIL=admin@example.com
+RELAY_ADMIN_ENABLE=true
+RELAY_ADMIN_PORT=8080
+RELAY_ADMIN_TOKEN=
+ENVEOF
 
-一键构建并后台启动：
+# 场景 2：无域名快速联调（用公网 IP:3340）
+# RELAY_MODE=dev
+# RELAY_PUBLIC_IP=<VPS公网IP>
+```
+
+一键构建镜像并后台启动：
 ```bash
 docker compose up -d --build
-docker compose logs drift-relay
+docker compose logs -f drift-relay
 ```
+
+> 如需自行修改中继脚本源码，也可下载完整部署包 `drift-relay-deploy.tar.gz` 解压后修改再构建。
 
 ### 3. B/S 浏览器管理台能力
 在浏览器打开启动日志中打印的管理台地址（`<你的域名或IP>:8080`），输入 `RELAY_ADMIN_TOKEN` 登录后即可：
@@ -145,7 +163,7 @@ docker compose logs drift-relay
 | `右 Ctrl + Esc` | 关闭主控窗口并退出 |
 
 窗口标题栏每秒刷新状态示例：  
-`drift (1280x720) [HOST+CLIENT] | DIRECT | mon#0/2 | rtt=8.4ms | fps=30 | drop=0`
+`Drift 远控 (1280×720) [双端互控] | 直连 | 屏#0/2 | 延迟 8.4ms | 30帧 | 丢帧:0`
 
 ### 2. 独立 QUIC 高速文件传输
 所有上传与下载均严格限制在远端 `--transfer-dir`（默认位于应用数据目录下的 `drift-shared`）内，内置路径穿越防护与临时文件原子落盘。可在原生桌面端直接浏览远端文件列表，也可通过命令行上传/下载：

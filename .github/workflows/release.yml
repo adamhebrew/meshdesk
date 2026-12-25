@@ -179,6 +179,7 @@ jobs:
 
       - name: Package Linux relay deployment config
         run: |
+          python3 deploy/relay/build_standalone_compose.py
           mkdir -p dist/drift-relay-deploy/admin_ui
           cp deploy/relay/Dockerfile dist/drift-relay-deploy/
           cp deploy/relay/entrypoint.sh dist/drift-relay-deploy/
@@ -189,6 +190,12 @@ jobs:
           cp deploy/relay/relay.toml.example dist/drift-relay-deploy/
           cp deploy/relay/drift-relay.service dist/drift-relay-deploy/
           tar -C dist -czf drift-relay-deploy.tar.gz drift-relay-deploy
+
+      - name: Upload standalone Linux relay docker-compose.yml
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-compose.yml
+          path: deploy/relay/docker-compose.yml
 
       - name: Upload Linux relay deploy config
         uses: actions/upload-artifact@v7
