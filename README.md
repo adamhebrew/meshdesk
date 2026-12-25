@@ -47,17 +47,17 @@ flowchart LR
 
 ## 发布产物与下载地址（`v0.1.0`）
 
-- **Release 总览页**：[https://github.com/adamhebrew/drift/releases/tag/v0.1.0](https://github.com/adamhebrew/drift/releases/tag/v0.1.0)
-- **云端构建进度与临时 Artifacts**（手动触发或推送标签后查看）：[https://github.com/adamhebrew/drift/actions/workflows/release.yml](https://github.com/adamhebrew/drift/actions/workflows/release.yml)
+- **Release 总览页**：[https://github.com/adamhebrew/meshdesk/releases/tag/v0.1.0](https://github.com/adamhebrew/meshdesk/releases/tag/v0.1.0)
+- **云端构建进度与临时 Artifacts**（手动触发或推送标签后查看）：[https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml](https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml)
 
 | 平台 / 用途 | 文件名与直链下载 | 架构与说明 |
 | :--- | :--- | :--- |
-| **Windows（`x86_64`）** | [`MeshDesk-Setup-windows-x86_64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/MeshDesk-Setup-windows-x86_64.exe) | **C/S 原生桌面安装程序**（含开始菜单/桌面快捷方式与卸载程序），双端一体 |
-| **Windows（`ARM64`）** | [`MeshDesk-Setup-windows-arm64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/MeshDesk-Setup-windows-arm64.exe) | **C/S 原生桌面安装程序**（Windows on ARM 原生编译），双端一体 |
-| **macOS Apple Silicon（M 系列）** | [`MeshDesk-macos-arm64.dmg`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/MeshDesk-macos-arm64.dmg) | **C/S 原生磁盘镜像**，内含 `MeshDesk.app` 与拖入「应用程序」快捷入口，双端一体 |
-| **Linux 中继单文件部署（推荐）** | [`docker-compose.yml`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/docker-compose.yml) | **单文件自包含 Compose**（内嵌 Dockerfile 与 B/S 中文管理台，拉取单文件即可直接 `docker compose up -d --build`） |
-| **Linux 中继容器部署包（`x86_64`）** | [`meshdesk-relay-deploy.tar.gz`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/meshdesk-relay-deploy.tar.gz) | **B/S 中继部署包**（含 `Dockerfile`、`docker-compose.yml`、B/S 管理台 `admin_server.py` 与 `admin_ui/`） |
-| **校验清单** | [`SHA256SUMS.txt`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/SHA256SUMS.txt) | 所有发布产物的 SHA-256 校验值 |
+| **Windows（`x86_64`）** | [`MeshDesk-Setup-windows-x86_64.exe`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/MeshDesk-Setup-windows-x86_64.exe) | **C/S 原生桌面安装程序**（含开始菜单/桌面快捷方式与卸载程序），双端一体 |
+| **Windows（`ARM64`）** | [`MeshDesk-Setup-windows-arm64.exe`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/MeshDesk-Setup-windows-arm64.exe) | **C/S 原生桌面安装程序**（Windows on ARM 原生编译），双端一体 |
+| **macOS Apple Silicon（M 系列）** | [`MeshDesk-macos-arm64.dmg`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/MeshDesk-macos-arm64.dmg) | **C/S 原生磁盘镜像**，内含 `MeshDesk.app` 与拖入「应用程序」快捷入口，双端一体 |
+| **Linux 中继单文件部署（推荐）** | [`docker-compose.yml`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/docker-compose.yml) | **单文件自包含 Compose**（内嵌 Dockerfile 与 B/S 中文管理台，拉取单文件即可直接 `docker compose up -d --build`） |
+| **Linux 中继容器部署包（`x86_64`）** | [`meshdesk-relay-deploy.tar.gz`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/meshdesk-relay-deploy.tar.gz) | **B/S 中继部署包**（含 `Dockerfile`、`docker-compose.yml`、B/S 管理台 `admin_server.py` 与 `admin_ui/`） |
+| **校验清单** | [`SHA256SUMS.txt`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/SHA256SUMS.txt) | 所有发布产物的 SHA-256 校验值 |
 
 > **提示**：私有仓库在浏览器直接点击上述直链前请先登录 GitHub 账号；若刚推送 `v0.1.0` 标签，待 Actions 全部绿灯完成（约 5–8 分钟）后产物会自动更新到上述链接。
 
@@ -92,7 +92,7 @@ flowchart LR
 ```bash
 mkdir -p meshdesk-relay && cd meshdesk-relay
 # 方式 A：从 Release 直接下载（私有仓库可加 -H "Authorization: token <你的GitHub_PAT>"）
-curl -fLO https://github.com/adamhebrew/drift/releases/download/v0.1.0/docker-compose.yml
+curl -fLO https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/docker-compose.yml
 # 方式 B：或直接将本地/Release 下载的 docker-compose.yml 上传到当前目录
 ```
 
