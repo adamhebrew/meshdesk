@@ -30,6 +30,15 @@ RELAY_PUBLIC_IP = os.environ.get("RELAY_PUBLIC_IP", "<YOUR_VPS_IP>").strip()
 RELAY_DEV_PORT = int(os.environ.get("RELAY_DEV_PORT", "3340"))
 ADMIN_PORT = int(os.environ.get("RELAY_ADMIN_PORT", "8080"))
 ADMIN_TOKEN = os.environ.get("RELAY_ADMIN_TOKEN", "").strip() or secrets.token_urlsafe(18)
+TOKIO_WORKERS = os.environ.get("TOKIO_WORKER_THREADS", "2").strip() or "2"
+
+# 严格资源上限：限制日志内存环、并发 HTTP 线程、白名单长度与带宽配置范围
+MAX_LOG_LINES = 200
+MAX_LOG_LINE_CHARS = 512
+MAX_HTTP_CONCURRENCY = 8
+MAX_ALLOWLIST_ENTRIES = 256
+MAX_RX_BPS = 100 * 1024 * 1024
+MAX_RX_BURST = 200 * 1024 * 1024
 
 UI_CANDIDATES = [
     Path("/app/admin_ui/index.html"),
@@ -94,13 +103,13 @@ def parse_relay_toml() -> dict:
 def write_relay_toml(settings: dict) -> str:
     """Render and write relay.toml for TLS mode."""
     quic = "true" if settings.get("enable_quic_addr_discovery", True) else "false"
-    bps = max(65536, int(settings.get("rx_bytes_per_second", 10485760)))
-    burst = max(bps, int(settings.get("rx_max_burst_bytes", 20971520)))
+    bps = max(65536, min(MAX_RX_BPS, int(settings.get("rx_bytes_per_second", 10485760))))
+    burst = max(bps, min(MAX_RX_BURST, int(settings.get("rx_max_burst_bytes", 20971520))))
     allowlist = [
-        str(x).strip()
+        str(x).strip()[:128]
         for x in settings.get("allowlist", [])
         if str(x).strip()
-    ]
+    ][:MAX_ALLOWLIST_ENTRIES]
 
     lines = [
         "enable_relay = true",
@@ -144,7 +153,7 @@ class RelaySupervisor:
         self._started_at: float = 0.0
         self._restarts: int = 0
         self._stop_event = threading.Event()
-        self._logs: collections.deque[str] = collections.deque(maxlen=300)
+        self._logs: collections.deque[str] = collections.deque(maxlen=MAX_LOG_LINES)
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
 
     def start(self) -> None:
@@ -168,10 +177,13 @@ class RelaySupervisor:
 
     def _append_log(self, line: str) -> None:
         ts = time.strftime("%H:%M:%S")
-        entry = f"[{ts}] {line.rstrip()}"
+        clean = line.rstrip()
+        if len(clean) > MAX_LOG_LINE_CHARS:
+            clean = clean[:MAX_LOG_LINE_CHARS] + "…(已截断)"
+        entry = f"[{ts}] {clean}"
         with self._lock:
             self._logs.append(entry)
-        sys.stdout.write(line if line.endswith("\n") else line + "\n")
+        sys.stdout.write(clean + "\n")
         sys.stdout.flush()
 
     def _build_cmd(self) -> list[str]:
@@ -180,9 +192,10 @@ class RelaySupervisor:
         return [RELAY_BIN, "--dev"]
 
     def _run_loop(self) -> None:
+        child_env = {**os.environ, "TOKIO_WORKER_THREADS": TOKIO_WORKERS}
         while not self._stop_event.is_set():
             cmd = self._build_cmd()
-            self._append_log(f"[supervisor] 启动中继进程: {' '.join(cmd)}")
+            self._append_log(f"[supervisor] 启动中继进程 (TOKIO_WORKER_THREADS={TOKIO_WORKERS}): {' '.join(cmd)}")
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -190,6 +203,7 @@ class RelaySupervisor:
                     stderr=subprocess.STDOUT,
                     text=True,
                     bufsize=1,
+                    env=child_env,
                 )
             except Exception as exc:
                 self._append_log(f"[supervisor] 启动失败: {exc}")
@@ -258,8 +272,42 @@ SUPERVISOR = RelaySupervisor()
 UI_HTML_BYTES = load_ui_html()
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """限制并发 HTTP 工作线程数，防止突发请求导致线程与内存膨胀。"""
+
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 16
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers: int = MAX_HTTP_CONCURRENCY):
+        self._sem = threading.Semaphore(max_workers)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._sem.acquire(timeout=2.0):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+
 class AdminHandler(BaseHTTPRequestHandler):
     server_version = "meshdesk-relay-admin/0.1.0"
+
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(15.0)
 
     def log_message(self, format: str, *args) -> None:
         return
@@ -318,7 +366,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "lines": SUPERVISOR.logs()})
         elif path == "/api/toml":
             content = (
-                CONFIG_PATH.read_text(encoding="utf-8", errors="replace")
+                CONFIG_PATH.read_text(encoding="utf-8", errors="replace")[:65536]
                 if CONFIG_PATH.is_file()
                 else "# 当前为开发模式 (--dev)，未启用 relay.toml"
             )
@@ -378,7 +426,7 @@ class AdminHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     SUPERVISOR.start()
-    server = ThreadingHTTPServer(("0.0.0.0", ADMIN_PORT), AdminHandler)
+    server = BoundedThreadingHTTPServer(("0.0.0.0", ADMIN_PORT), AdminHandler)
 
     def handle_sig(signum, frame):
         SUPERVISOR.stop()

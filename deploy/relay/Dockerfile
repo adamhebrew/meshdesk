@@ -1,9 +1,14 @@
 # Multi-stage Dockerfile for self-hosted meshdesk-relay (iroh-relay + B/S Web Admin Console)
 FROM rust:1.91-bookworm AS builder
 
-RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /out
+RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /out \
+    && (strip /out/bin/iroh-relay || true)
 
 FROM debian:bookworm-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TOKIO_WORKER_THREADS=2
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates python3 \

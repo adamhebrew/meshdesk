@@ -21,14 +21,14 @@ use meshdesk_proto::{
 };
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
-    config::default_data_dir,
+    config::{default_data_dir, prune_dir_to_budget},
     path::{ActivePathKind, inspect_active_path},
     resolve_target_addr,
 };
 use iroh::RelayUrl;
 use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::host_service::{HostRuntimeConfig, print_host_banner, spawn_host_router};
@@ -55,6 +55,7 @@ pub struct ClientRuntimeConfig {
     pub enable_clipboard: bool,
     pub enable_audio: bool,
     pub auto_reconnect: bool,
+    pub max_screenshots_mb: u64,
     pub count: u64,
     pub interval_ms: u64,
     pub interactive: bool,
@@ -96,7 +97,12 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 /// 纯 Rust 无损保存 24-bit BMP 截图（零外部依赖，Windows/macOS 均可直接双击打开）。
-fn save_screenshot_bmp(framebuffer: &[u32], width: usize, height: usize) -> Result<PathBuf> {
+fn save_screenshot_bmp(
+    framebuffer: &[u32],
+    width: usize,
+    height: usize,
+    max_screenshots_mb: u64,
+) -> Result<PathBuf> {
     if width == 0 || height == 0 || framebuffer.len() < width * height {
         bail!("framebuffer is empty");
     }
@@ -144,6 +150,13 @@ fn save_screenshot_bmp(framebuffer: &[u32], width: usize, height: usize) -> Resu
     let mut f = std::fs::File::create(&filename)
         .with_context(|| format!("failed to create screenshot {}", filename.display()))?;
     f.write_all(&out)?;
+    drop(f);
+    prune_dir_to_budget(
+        &shots_dir,
+        ".bmp",
+        max_screenshots_mb.max(10) * 1024 * 1024,
+        30,
+    );
     Ok(filename)
 }
 
@@ -277,6 +290,9 @@ pub fn run_remote_desktop_gui(
         .name("meshdesk-net-runtime".to_string())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(4)
+                .thread_stack_size(1024 * 1024)
                 .enable_all()
                 .build()
             {
@@ -459,15 +475,20 @@ pub fn run_remote_desktop_gui(
                     let rx_stop = Arc::clone(&net_stop);
                     let rx_encoded = Arc::clone(&net_encoded);
                     let latest_frame_id = Arc::new(AtomicU64::new(0));
+                    let video_rx_sem = Arc::new(Semaphore::new(4));
                     let video_rx_task = tokio::spawn(async move {
                         while !rx_stop.load(Ordering::Relaxed) && !rx_ended.load(Ordering::Relaxed)
                         {
                             let Ok(mut uni) = rx_conn.accept_uni().await else {
                                 break;
                             };
+                            let Ok(permit) = Arc::clone(&video_rx_sem).acquire_owned().await else {
+                                break;
+                            };
                             let slot_ref = Arc::clone(&rx_encoded);
                             let latest_ref = Arc::clone(&latest_frame_id);
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 match read_video_frame(&mut uni).await {
                                     Ok((header, payload)) => {
                                         let prev =
@@ -655,7 +676,8 @@ pub fn run_remote_desktop_gui(
         },
     )
     .context("failed to create native client window")?;
-    window.set_target_fps(60);
+    // 按远控目标帧率限制本地窗口刷新率，避免无意义 60Hz 空转消耗 CPU
+    window.set_target_fps((cfg.fps as usize).clamp(15, 60));
 
     let mut view_only = cfg.view_only;
     let mut last_mouse: Option<(f32, f32)> = None;
@@ -704,7 +726,7 @@ pub fn run_remote_desktop_gui(
                     ));
                     last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::S) {
-                    match save_screenshot_bmp(&framebuffer, width, height) {
+                    match save_screenshot_bmp(&framebuffer, width, height, cfg.max_screenshots_mb) {
                         Ok(path) => {
                             info!(path = %path.display(), "saved remote screenshot");
                             println!("截图已保存：{}", path.display());

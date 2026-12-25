@@ -18,6 +18,9 @@ allow_peers = []
 # 文件传输共享目录（上传与下载严格限制在该目录内）
 transfer_dir = "meshdesk-shared"
 file_transfer = true
+# 磁盘配额上限（MiB）：单文件上传上限 256 MiB，共享目录总容量上限 1024 MiB
+max_upload_file_mb = 256
+max_transfer_dir_mb = 1024
 monitor = 0
 bitrate_kbps = 4000
 allow_input = true
@@ -37,3 +40,5 @@ view_only = false
 clipboard = true
 audio = true
 auto_reconnect = true
+# 截图目录磁盘配额上限（MiB，超限时自动清理最旧截图）
+max_screenshots_mb = 100

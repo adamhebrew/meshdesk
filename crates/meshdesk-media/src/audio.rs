@@ -241,6 +241,7 @@ struct MonoChunker {
     channels: usize,
     sample_rate: u32,
     frame_samples: usize,
+    max_accum_samples: usize,
     accum: Vec<i16>,
     tx: mpsc::SyncSender<EncodedAudioPacket>,
 }
@@ -248,12 +249,31 @@ struct MonoChunker {
 impl MonoChunker {
     fn new(channels: u16, sample_rate: u32, tx: mpsc::SyncSender<EncodedAudioPacket>) -> Self {
         let frame_samples = ((sample_rate as usize) / 50).max(160); // 20ms 一包
+        let max_accum_samples = frame_samples * 4; // 最多缓冲 80ms，严控内存上限
         Self {
             channels: (channels as usize).max(1),
             sample_rate,
             frame_samples,
+            max_accum_samples,
             accum: Vec::with_capacity(frame_samples * 2),
             tx,
+        }
+    }
+
+    fn flush_ready_frames(&mut self) {
+        if self.accum.len() > self.max_accum_samples {
+            let drop_count = self.accum.len() - self.max_accum_samples;
+            self.accum.drain(..drop_count);
+        }
+        while self.accum.len() >= self.frame_samples {
+            let encoded = encode_ima_adpcm_mono(&self.accum[..self.frame_samples]);
+            self.accum.drain(..self.frame_samples);
+            let _ = self.tx.try_send(EncodedAudioPacket {
+                sample_rate: self.sample_rate,
+                channels: 1,
+                codec: AUDIO_CODEC_ADPCM_IMA,
+                payload: Bytes::from(encoded),
+            });
         }
     }
 
@@ -266,17 +286,50 @@ impl MonoChunker {
                 self.accum.push((sum / (frame.len() as i32)) as i16);
             }
         }
+        self.flush_ready_frames();
+    }
 
-        while self.accum.len() >= self.frame_samples {
-            let chunk: Vec<i16> = self.accum.drain(..self.frame_samples).collect();
-            let encoded = encode_ima_adpcm_mono(&chunk);
-            let _ = self.tx.try_send(EncodedAudioPacket {
-                sample_rate: self.sample_rate,
-                channels: 1,
-                codec: AUDIO_CODEC_ADPCM_IMA,
-                payload: Bytes::from(encoded),
-            });
+    fn push_interleaved_f32(&mut self, interleaved: &[f32]) {
+        if self.channels == 1 {
+            for &s in interleaved {
+                self.accum.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+            }
+        } else {
+            for frame in interleaved.chunks(self.channels) {
+                let sum: f32 = frame.iter().map(|&s| s.clamp(-1.0, 1.0)).sum();
+                let avg = sum / (frame.len() as f32);
+                self.accum.push((avg * 32767.0) as i16);
+            }
         }
+        self.flush_ready_frames();
+    }
+
+    fn push_interleaved_u16(&mut self, interleaved: &[u16]) {
+        if self.channels == 1 {
+            for &s in interleaved {
+                self.accum.push((s as i32 - 32768) as i16);
+            }
+        } else {
+            for frame in interleaved.chunks(self.channels) {
+                let sum: i32 = frame.iter().map(|&s| s as i32 - 32768).sum();
+                self.accum.push((sum / (frame.len() as i32)) as i16);
+            }
+        }
+        self.flush_ready_frames();
+    }
+
+    fn push_interleaved_i32(&mut self, interleaved: &[i32]) {
+        if self.channels == 1 {
+            for &s in interleaved {
+                self.accum.push((s >> 16) as i16);
+            }
+        } else {
+            for frame in interleaved.chunks(self.channels) {
+                let sum: i32 = frame.iter().map(|&s| s >> 16).sum();
+                self.accum.push((sum / (frame.len() as i32)) as i16);
+            }
+        }
+        self.flush_ready_frames();
     }
 }
 
@@ -286,7 +339,7 @@ pub fn spawn_audio_capture_thread(
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(u32, mpsc::Receiver<EncodedAudioPacket>)> {
     let (init_tx, init_rx) = mpsc::channel::<Result<u32>>();
-    let (pkt_tx, pkt_rx) = mpsc::sync_channel::<EncodedAudioPacket>(32);
+    let (pkt_tx, pkt_rx) = mpsc::sync_channel::<EncodedAudioPacket>(16);
 
     std::thread::Builder::new()
         .name("meshdesk-audio-capture".to_string())
@@ -311,12 +364,8 @@ pub fn spawn_audio_capture_thread(
                     device.build_input_stream(
                         &config,
                         move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                            let pcm: Vec<i16> = data
-                                .iter()
-                                .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
-                                .collect();
                             if let Ok(mut guard) = ch.lock() {
-                                guard.push_interleaved_i16(&pcm);
+                                guard.push_interleaved_f32(data);
                             }
                         },
                         err_fn,
@@ -341,10 +390,8 @@ pub fn spawn_audio_capture_thread(
                     device.build_input_stream(
                         &config,
                         move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                            let pcm: Vec<i16> =
-                                data.iter().map(|&s| (s as i32 - 32768) as i16).collect();
                             if let Ok(mut guard) = ch.lock() {
-                                guard.push_interleaved_i16(&pcm);
+                                guard.push_interleaved_u16(data);
                             }
                         },
                         err_fn,
@@ -356,9 +403,8 @@ pub fn spawn_audio_capture_thread(
                     device.build_input_stream(
                         &config,
                         move |data: &[i32], _: &cpal::InputCallbackInfo| {
-                            let pcm: Vec<i16> = data.iter().map(|&s| (s >> 16) as i16).collect();
                             if let Ok(mut guard) = ch.lock() {
-                                guard.push_interleaved_i16(&pcm);
+                                guard.push_interleaved_i32(data);
                             }
                         },
                         err_fn,

@@ -8,6 +8,7 @@ mod host_service;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
@@ -15,7 +16,11 @@ use meshdesk_media::capture::ScreenCapturer;
 use meshdesk_proto::{ALPN, ALPN_AUDIO, ALPN_FILE};
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
-    config::{default_data_dir, load_app_config, resolve_config_path, resolve_data_path},
+    config::{
+        DEFAULT_MAX_LOG_FILE_BYTES, DEFAULT_MAX_SCREENSHOTS_MB, DEFAULT_MAX_TRANSFER_DIR_MB,
+        DEFAULT_MAX_UPLOAD_FILE_MB, cleanup_stale_part_files, default_data_dir, load_app_config,
+        prune_dir_to_budget, resolve_config_path, resolve_data_path, truncate_oversized_logs,
+    },
     identity::parse_endpoint_id,
 };
 use iroh::RelayUrl;
@@ -174,6 +179,39 @@ struct Args {
     interactive: bool,
 }
 
+/// 构造受严格资源约束的 Tokio 运行时：限制工作线程数（1~2）、阻塞线程池上限（4）与线程栈大小（1 MiB），
+/// 防止在多核主机上空闲时占用过多内存与线程资源。
+fn build_bounded_runtime(workers: usize) -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers.clamp(1, 2))
+        .max_blocking_threads(4)
+        .thread_stack_size(1024 * 1024)
+        .enable_all()
+        .build()
+        .map_err(Into::into)
+}
+
+/// 启动时自动执行磁盘配额清理：清理过期分片、按配额裁剪截图目录、截断超限后台日志。
+fn run_startup_disk_hygiene(transfer_dir: &Path, max_screenshots_mb: u64) {
+    cleanup_stale_part_files(transfer_dir, Duration::from_secs(3600));
+    let shots_dir = default_data_dir().join("screenshots");
+    prune_dir_to_budget(
+        &shots_dir,
+        ".bmp",
+        max_screenshots_mb.max(10) * 1024 * 1024,
+        30,
+    );
+    truncate_oversized_logs(&default_data_dir().join("logs"), DEFAULT_MAX_LOG_FILE_BYTES);
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        let mac_logs = PathBuf::from(home)
+            .join("Library")
+            .join("Logs")
+            .join("meshdesk");
+        truncate_oversized_logs(&mac_logs, DEFAULT_MAX_LOG_FILE_BYTES);
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -250,16 +288,31 @@ fn main() -> Result<()> {
         allow_peers.insert(parse_endpoint_id(raw)?);
     }
 
+    let transfer_dir_path = resolve_data_path(
+        args.transfer_dir
+            .or(hp.transfer_dir)
+            .as_deref()
+            .unwrap_or_else(|| Path::new("meshdesk-shared")),
+    );
+    let max_screenshots_mb = cp
+        .max_screenshots_mb
+        .unwrap_or(DEFAULT_MAX_SCREENSHOTS_MB)
+        .clamp(10, 2048);
+    run_startup_disk_hygiene(&transfer_dir_path, max_screenshots_mb);
+
     let host_cfg = HostRuntimeConfig {
         allow_peers: Arc::new(allow_peers),
         access_token: host_token.map(Arc::new),
-        transfer_dir: Arc::new(resolve_data_path(
-            args.transfer_dir
-                .or(hp.transfer_dir)
-                .as_deref()
-                .unwrap_or_else(|| Path::new("meshdesk-shared")),
-        )),
+        transfer_dir: Arc::new(transfer_dir_path),
         enable_file_transfer: !args.no_file_transfer && hp.file_transfer.unwrap_or(true),
+        max_upload_file_mb: hp
+            .max_upload_file_mb
+            .unwrap_or(DEFAULT_MAX_UPLOAD_FILE_MB)
+            .clamp(1, 4096),
+        max_transfer_dir_mb: hp
+            .max_transfer_dir_mb
+            .unwrap_or(DEFAULT_MAX_TRANSFER_DIR_MB)
+            .clamp(16, 16384),
         allow_input: !args.no_input && hp.allow_input.unwrap_or(true),
         enable_clipboard: !args.no_clipboard && hp.clipboard.unwrap_or(true),
         enable_audio: !args.no_audio && hp.audio.unwrap_or(true),
@@ -288,6 +341,7 @@ fn main() -> Result<()> {
         enable_clipboard: !args.no_clipboard && cp.clipboard.unwrap_or(true),
         enable_audio: !args.no_audio && cp.audio.unwrap_or(true),
         auto_reconnect: !args.no_reconnect && cp.auto_reconnect.unwrap_or(true),
+        max_screenshots_mb,
         count: args.count,
         interval_ms: args.interval_ms,
         interactive: args.interactive,
@@ -298,25 +352,19 @@ fn main() -> Result<()> {
         || client_cfg.pull_file.is_some()
         || client_cfg.list_remote_files
     {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let rt = build_bounded_runtime(1)?;
         return rt.block_on(run_file_transfer_mode(client_cfg));
     }
 
     // 2) 单次网络诊断模式
     if args.ping_only || client_cfg.interactive {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let rt = build_bounded_runtime(1)?;
         return rt.block_on(run_diagnostic_mode(client_cfg));
     }
 
     // 3) 静默无界面后台被控守护模式（--host-only，用于系统开机后台自启）
     if args.host_only {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let rt = build_bounded_runtime(2)?;
         return rt.block_on(async move {
             let transport_cfg = TransportConfig {
                 key_path: Some(key_path),
@@ -341,9 +389,7 @@ fn main() -> Result<()> {
     // 4) 默认原生 C/S 桌面客户端模式（未指定远端目标时：同时运行本机被控服务 + 原生桌面控制台）
     let has_remote_target = client_cfg.ticket.is_some() || client_cfg.peer_id.is_some();
     if !has_remote_target {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let rt = build_bounded_runtime(2)?;
 
         let (endpoint, router, shared_host_cfg) = rt.block_on(async {
             let transport_cfg = TransportConfig {

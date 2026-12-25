@@ -15,8 +15,8 @@ pub const ALPN_AUDIO: &[u8] = b"/meshdesk/audio/v1";
 /// 文件传输流分块大小（64 KiB）。
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
-/// 单包音频数据最大长度（64 KiB）。
-const MAX_AUDIO_FRAME_LEN: usize = 64 * 1024;
+/// 单包音频数据最大长度（8 KiB，20ms IMA ADPCM 仅约 500 字节）。
+const MAX_AUDIO_FRAME_LEN: usize = 8 * 1024;
 
 /// 音频帧头固定字节长度：
 /// seq(8) + pts_us(8) + sample_rate(4) + channels(1) + codec(1) + payload_len(2) = 24 bytes
@@ -25,11 +25,11 @@ pub const AUDIO_HEADER_LEN: usize = 24;
 pub const AUDIO_CODEC_PCM_I16: u8 = 1;
 pub const AUDIO_CODEC_ADPCM_IMA: u8 = 2;
 
-/// 单条控制消息最大长度（1 MiB）。
-const MAX_CONTROL_FRAME_LEN: usize = 1024 * 1024;
+/// 单条控制消息最大长度（512 KiB）。
+const MAX_CONTROL_FRAME_LEN: usize = 512 * 1024;
 
-/// 单帧视频数据包最大长度（16 MiB），防止异常包导致 OOM。
-const MAX_VIDEO_FRAME_LEN: usize = 16 * 1024 * 1024;
+/// 单帧视频数据包最大长度（4 MiB），防止异常大包导致 OOM。
+const MAX_VIDEO_FRAME_LEN: usize = 4 * 1024 * 1024;
 
 /// 剪贴板单次同步文本上限（256 KiB）。
 pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;

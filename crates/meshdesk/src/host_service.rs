@@ -20,11 +20,14 @@ use meshdesk_media::{
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
     AudioStartResponse, CODEC_H264, ControlMessage, Crc32, FILE_CHUNK_SIZE, FLAG_KEYFRAME,
-    FileRequest, FileResponse, InputEvent, RemoteFileEntry, VideoFrameHeader, constant_time_eq,
-    read_frame, write_audio_frame, write_frame, write_video_frame,
+    FileRequest, FileResponse, InputEvent, MAX_CLIPBOARD_BYTES, RemoteFileEntry, VideoFrameHeader,
+    constant_time_eq, read_frame, write_audio_frame, write_frame, write_video_frame,
 };
 use meshdesk_transport::{
-    config::{AppConfig, resolve_data_path},
+    config::{
+        AppConfig, DEFAULT_MAX_TRANSFER_DIR_MB, DEFAULT_MAX_UPLOAD_FILE_MB, dir_total_bytes,
+        resolve_data_path,
+    },
     format_ticket,
     identity::parse_endpoint_id,
     path::{ActivePathKind, inspect_active_path},
@@ -35,7 +38,12 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
+
+/// 严格限制同时推流的远控桌面会话数（防止多端并发采图编码打满 CPU 与内存）。
+const MAX_CONCURRENT_VIDEO_SESSIONS: usize = 1;
+/// 严格限制同时进行的文件传输连接数（防止并发写盘打满 I/O 与内存）。
+const MAX_CONCURRENT_FILE_SESSIONS: usize = 2;
 use tracing::{debug, error, info, warn};
 
 /// 本机被控端服务运行参数（支持通过内置 Web 控制台实时热更新）。
@@ -45,6 +53,8 @@ pub struct HostRuntimeConfig {
     pub access_token: Option<Arc<String>>,
     pub transfer_dir: Arc<PathBuf>,
     pub enable_file_transfer: bool,
+    pub max_upload_file_mb: u64,
+    pub max_transfer_dir_mb: u64,
     pub allow_input: bool,
     pub enable_clipboard: bool,
     pub enable_audio: bool,
@@ -79,6 +89,14 @@ impl HostRuntimeConfig {
                     .unwrap_or_else(|| std::path::Path::new("meshdesk-shared")),
             )),
             enable_file_transfer: hp.file_transfer.unwrap_or(true),
+            max_upload_file_mb: hp
+                .max_upload_file_mb
+                .unwrap_or(DEFAULT_MAX_UPLOAD_FILE_MB)
+                .clamp(1, 4096),
+            max_transfer_dir_mb: hp
+                .max_transfer_dir_mb
+                .unwrap_or(DEFAULT_MAX_TRANSFER_DIR_MB)
+                .clamp(16, 16384),
             allow_input: hp.allow_input.unwrap_or(true),
             enable_clipboard: hp.clipboard.unwrap_or(true),
             enable_audio: hp.audio.unwrap_or(true),
@@ -92,9 +110,11 @@ impl HostRuntimeConfig {
 pub fn spawn_host_router(endpoint: Endpoint, cfg: Arc<RwLock<HostRuntimeConfig>>) -> Router {
     let session_handler = SessionHandler {
         cfg: Arc::clone(&cfg),
+        active_video_sessions: Arc::new(AtomicUsize::new(0)),
     };
     let file_handler = FileTransferHandler {
         cfg: Arc::clone(&cfg),
+        transfer_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_SESSIONS)),
     };
     let audio_handler = AudioHandler { cfg };
 
@@ -211,9 +231,20 @@ fn sanitize_filename(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+struct ActiveVideoGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveVideoGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SessionHandler {
     cfg: Arc<RwLock<HostRuntimeConfig>>,
+    active_video_sessions: Arc<AtomicUsize>,
 }
 
 impl ProtocolHandler for SessionHandler {
@@ -249,6 +280,7 @@ impl ProtocolHandler for SessionHandler {
         let force_idr = Arc::new(AtomicBool::new(false));
         let clipboard_state = ClipboardState::shared();
         let mut stream_started = false;
+        let mut _video_guard: Option<ActiveVideoGuard> = None;
         let mut input_tx: Option<mpsc::SyncSender<InputCommand>> = None;
         let mut abr: Option<AdaptiveController> = None;
         let mut stream_settings: Option<Arc<Mutex<DynamicStreamSettings>>> = None;
@@ -322,6 +354,23 @@ impl ProtocolHandler for SessionHandler {
                         force_idr.store(true, Ordering::Relaxed);
                         continue;
                     }
+
+                    let prev_sessions = self
+                        .active_video_sessions
+                        .fetch_add(1, Ordering::AcqRel);
+                    if prev_sessions >= MAX_CONCURRENT_VIDEO_SESSIONS {
+                        self.active_video_sessions.fetch_sub(1, Ordering::AcqRel);
+                        warn!(%peer_id, "rejected StartStream: active video session limit reached");
+                        let _ = ctrl_tx
+                            .send(ControlMessage::AuthFailed {
+                                reason: "被控端已有活跃远控会话（已限制最大并发为 1 以保护 CPU 与内存）".to_string(),
+                            })
+                            .await;
+                        break;
+                    }
+                    _video_guard = Some(ActiveVideoGuard {
+                        counter: Arc::clone(&self.active_video_sessions),
+                    });
 
                     if snap.enable_clipboard && !clipboard_started {
                         clipboard_started = true;
@@ -477,6 +526,7 @@ impl ProtocolHandler for SessionHandler {
 
                             let mut cur_fps = fps;
                             let mut frame_id = 1u64;
+                            let mut static_streak: u32 = 0;
 
                             while !cap_stop.load(Ordering::Relaxed) {
                                 let tick = Instant::now();
@@ -551,13 +601,14 @@ impl ProtocolHandler for SessionHandler {
                                 };
 
                                 let need_idr = cap_idr.swap(false, Ordering::Relaxed);
-                                match encoder.encode_rgba(
+                                match encoder.encode_rgba_if_changed(
                                     &captured.rgba,
                                     captured.width,
                                     captured.height,
                                     need_idr,
                                 ) {
-                                    Ok(pkt) if !pkt.data.is_empty() => {
+                                    Ok(Some(pkt)) if !pkt.data.is_empty() => {
+                                        static_streak = 0;
                                         let flags = if pkt.keyframe { FLAG_KEYFRAME } else { 0 };
                                         let header = VideoFrameHeader {
                                             frame_id,
@@ -574,17 +625,28 @@ impl ProtocolHandler for SessionHandler {
                                         });
                                         frame_id += 1;
                                     }
-                                    Ok(_) => {}
+                                    Ok(Some(_)) => {
+                                        static_streak = 0;
+                                    }
+                                    Ok(None) => {
+                                        // 静止画面跳过编码，累计静止超过 1 秒后平滑降频采样以严控空闲 CPU
+                                        static_streak = static_streak.saturating_add(1);
+                                    }
                                     Err(err) => {
                                         warn!(%err, "H.264 encode failed");
                                     }
                                 }
 
-                                let frame_interval =
+                                let base_interval =
                                     Duration::from_secs_f64(1.0 / cur_fps.max(1) as f64);
+                                let target_interval = if static_streak > cur_fps as u32 {
+                                    base_interval.max(Duration::from_millis(150))
+                                } else {
+                                    base_interval
+                                };
                                 let elapsed = tick.elapsed();
-                                if elapsed < frame_interval {
-                                    std::thread::sleep(frame_interval - elapsed);
+                                if elapsed < target_interval {
+                                    std::thread::sleep(target_interval - elapsed);
                                 }
                             }
                             info!(
@@ -660,7 +722,7 @@ impl ProtocolHandler for SessionHandler {
                     force_idr.store(true, Ordering::Relaxed);
                 }
                 ControlMessage::ClipboardText { text } => {
-                    if stream_started && snap.enable_clipboard {
+                    if stream_started && snap.enable_clipboard && text.len() <= MAX_CLIPBOARD_BYTES {
                         if let Err(err) = clipboard_state.apply_remote_text(text) {
                             debug!(%err, "failed to apply remote clipboard text");
                         }
@@ -694,6 +756,7 @@ impl ProtocolHandler for SessionHandler {
 #[derive(Debug, Clone)]
 struct FileTransferHandler {
     cfg: Arc<RwLock<HostRuntimeConfig>>,
+    transfer_sem: Arc<Semaphore>,
 }
 
 impl ProtocolHandler for FileTransferHandler {
@@ -803,6 +866,52 @@ impl ProtocolHandler for FileTransferHandler {
                 }
             }
             FileRequest::Push { filename, size, .. } => {
+                let Ok(_permit) = self.transfer_sem.clone().try_acquire_owned() else {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileResponse::Error {
+                            message: "并发文件传输数已达上限，请稍后重试".to_string(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                };
+                let max_file_bytes = snap.max_upload_file_mb * 1024 * 1024;
+                if size > max_file_bytes {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileResponse::Error {
+                            message: format!(
+                                "文件超过单文件上传上限（{} MiB）",
+                                snap.max_upload_file_mb
+                            ),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                }
+                let max_dir_bytes = snap.max_transfer_dir_mb * 1024 * 1024;
+                let cur_dir_bytes = dir_total_bytes(snap.transfer_dir.as_ref());
+                if cur_dir_bytes.saturating_add(size) > max_dir_bytes {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileResponse::Error {
+                            message: format!(
+                                "共享目录磁盘配额不足（配额 {} MiB，当前已用 {} MiB）",
+                                snap.max_transfer_dir_mb,
+                                cur_dir_bytes / (1024 * 1024)
+                            ),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                }
                 let safe_name = match sanitize_filename(&filename) {
                     Ok(n) => n,
                     Err(msg) => {

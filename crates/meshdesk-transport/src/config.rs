@@ -1,7 +1,20 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+/// 默认单次上传文件上限（256 MiB）。
+pub const DEFAULT_MAX_UPLOAD_FILE_MB: u64 = 256;
+
+/// 默认共享目录总磁盘配额（1024 MiB = 1 GiB）。
+pub const DEFAULT_MAX_TRANSFER_DIR_MB: u64 = 1024;
+
+/// 默认本地截图目录总磁盘配额（100 MiB）。
+pub const DEFAULT_MAX_SCREENSHOTS_MB: u64 = 100;
+
+/// 默认单个日志文件上限（5 MiB）。
+pub const DEFAULT_MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 /// `meshdesk.toml` 统一配置结构：
 /// - 顶层字段为公共配置（同时作用于本机被控服务与主控连接）；
@@ -36,6 +49,10 @@ pub struct HostProfile {
     pub transfer_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_transfer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_upload_file_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_transfer_dir_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,6 +91,8 @@ pub struct ClientProfile {
     pub audio: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_reconnect: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_screenshots_mb: Option<u64>,
 }
 
 /// 返回操作系统标准的 MeshDesk 用户可写数据目录（适用于安装到 `/Applications/MeshDesk.app` 或 `Program Files\MeshDesk` 后的运行场景）：
@@ -169,7 +188,7 @@ pub fn load_app_config(explicit_path: Option<&Path>) -> Result<AppConfig> {
 pub fn save_app_config(path: &Path, cfg: &AppConfig) -> Result<String> {
     let body = toml::to_string_pretty(cfg).context("failed to serialize meshdesk config to TOML")?;
     let rendered = format!(
-        "# meshdesk 统一配置文件（由 Web 控制台或手动维护，命令行参数优先级高于本文件）\n\n{body}"
+        "# meshdesk 统一配置文件（由桌面控制台或手动维护，命令行参数优先级高于本文件）\n\n{body}"
     );
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -181,4 +200,118 @@ pub fn save_app_config(path: &Path, cfg: &AppConfig) -> Result<String> {
         .with_context(|| format!("failed to write config file {}", path.display()))?;
     tracing::info!(path = %path.display(), "saved meshdesk config file");
     Ok(rendered)
+}
+
+/// 统计单层目录中常规文件的总字节数。
+pub fn dir_total_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+/// 清理超过指定时长（如 1 小时）的残留 `.meshdesk.part` 临时分片文件，避免异常中断堆积磁盘。
+pub fn cleanup_stale_part_files(dir: &Path, max_age: Duration) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let is_part = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".meshdesk.part"));
+        if !is_part {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// 按总字节配额与最大文件数自动清理最旧文件（用于 `screenshots/` 磁盘配额治理）。
+pub fn prune_dir_to_budget(dir: &Path, suffix: &str, max_bytes: u64, max_files: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let matched = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(suffix));
+        if !matched {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let len = meta.len();
+            total = total.saturating_add(len);
+            items.push((mtime, len, path));
+        }
+    }
+
+    if total <= max_bytes && items.len() <= max_files {
+        return;
+    }
+
+    // 最旧的排在前面优先清理
+    items.sort_by_key(|(mtime, _, _)| *mtime);
+    let mut remaining_files = items.len();
+    for (_, len, path) in items {
+        if total <= max_bytes && remaining_files <= max_files {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            remaining_files = remaining_files.saturating_sub(1);
+        }
+    }
+}
+
+/// 严格限制后台自启日志体积：超过 `max_file_bytes` 时截断保留最近 256 KiB。
+pub fn truncate_oversized_logs(log_dir: &Path, max_file_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(log_dir) else {
+        return;
+    };
+    const KEEP_TAIL: usize = 256 * 1024;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let is_log = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".log"));
+        if !is_log {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+            && meta.len() > max_file_bytes
+        {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let start = bytes.len().saturating_sub(KEEP_TAIL);
+                let _ = std::fs::write(&path, &bytes[start..]);
+            }
+        }
+    }
 }

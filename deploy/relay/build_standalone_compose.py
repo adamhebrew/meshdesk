@@ -69,6 +69,18 @@ services:
     container_name: meshdesk-relay
     image: meshdesk-relay:local
     restart: unless-stopped
+    # 严格限制容器资源占用：默认 256MB 内存（禁 swap）、1 核 CPU、128 进程数、32MB /tmp 与 30MB 日志上限
+    mem_limit: ${{RELAY_MEM_LIMIT:-256m}}
+    memswap_limit: ${{RELAY_MEM_LIMIT:-256m}}
+    cpus: ${{RELAY_CPU_LIMIT:-1.0}}
+    pids_limit: 128
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file:
       - path: .env
         required: false
@@ -84,6 +96,8 @@ services:
       RELAY_ADMIN_ENABLE: ${{RELAY_ADMIN_ENABLE:-true}}
       RELAY_ADMIN_PORT: ${{RELAY_ADMIN_PORT:-8080}}
       RELAY_ADMIN_TOKEN: ${{RELAY_ADMIN_TOKEN:-}}
+      # 限制 iroh-relay 异步工作线程数，防止多核机器空耗内存与 CPU
+      TOKIO_WORKER_THREADS: ${{TOKIO_WORKER_THREADS:-2}}
     ports:
       - "80:80"
       - "443:443"
@@ -100,9 +114,14 @@ services:
         # 自动生成的自包含多阶段构建（请勿手工编辑下方内嵌载荷；修改源码后运行 build_standalone_compose.py 重新生成）
         FROM rust:1.91-bookworm AS builder
 
-        RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /out
+        RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /out \\
+            && (strip /out/bin/iroh-relay || true)
 
         FROM debian:bookworm-slim
+
+        ENV PYTHONDONTWRITEBYTECODE=1 \\
+            PYTHONUNBUFFERED=1 \\
+            TOKIO_WORKER_THREADS=2
 
         RUN apt-get update \\
             && apt-get install -y --no-install-recommends ca-certificates python3 \\

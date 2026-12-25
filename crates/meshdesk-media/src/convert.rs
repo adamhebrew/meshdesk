@@ -13,20 +13,52 @@ pub fn compute_target_dims(src_w: usize, src_h: usize, max_width: usize) -> (usi
     (dst_w, dst_h)
 }
 
-/// 将 RGBA8 图像（可选缩放）直接转换为紧密排布的 I420 (YUV420p) 缓冲（BT.601 full-range 近似）。
-pub fn rgba_to_i420_scaled(
+/// 极低开销采样帧指纹（FNV-1a，均匀采样约 512 个像素点，耗时 < 30µs），
+/// 用于静止画面检测以跳过无意义的色彩转换和 H.264 编码，大幅降低空闲 CPU。
+pub fn frame_fingerprint_rgba(rgba: &[u8], width: usize, height: usize) -> u64 {
+    let total_pixels = width.saturating_mul(height);
+    if total_pixels == 0 || rgba.len() < total_pixels.saturating_mul(4) {
+        return 0;
+    }
+    let step = (total_pixels / 512).max(1);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash ^= (width as u64) << 16 | (height as u64);
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
+
+    let mut px = 0usize;
+    while px < total_pixels {
+        let off = px * 4;
+        let v = u32::from_le_bytes([rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]) as u64;
+        hash ^= v;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        px += step;
+    }
+    hash
+}
+
+/// 将 RGBA8 图像（可选缩放）直接写入可复用的 I420 (YUV420p) 缓冲（零每帧堆分配）。
+pub fn rgba_to_i420_scaled_into(
     rgba: &[u8],
     src_w: usize,
     src_h: usize,
     dst_w: usize,
     dst_h: usize,
-) -> Vec<u8> {
+    yuv: &mut Vec<u8>,
+) {
     let y_size = dst_w * dst_h;
     let uv_w = dst_w / 2;
     let uv_h = dst_h / 2;
     let uv_size = uv_w * uv_h;
+    let total = y_size + uv_size * 2;
 
-    let mut yuv = vec![0u8; y_size + uv_size * 2];
+    if yuv.len() != total {
+        yuv.resize(total, 0);
+        // 若分辨率显著缩小，及时释放多余堆内存
+        if yuv.capacity() > total.saturating_mul(2) {
+            yuv.shrink_to(total);
+        }
+    }
+
     let (y_plane, uv_planes) = yuv.split_at_mut(y_size);
     let (u_plane, v_plane) = uv_planes.split_at_mut(uv_size);
 
@@ -54,7 +86,18 @@ pub fn rgba_to_i420_scaled(
             }
         }
     }
+}
 
+/// 将 RGBA8 图像（可选缩放）直接转换为紧密排布的 I420 (YUV420p) 缓冲（兼容接口）。
+pub fn rgba_to_i420_scaled(
+    rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<u8> {
+    let mut yuv = Vec::new();
+    rgba_to_i420_scaled_into(rgba, src_w, src_h, dst_w, dst_h, &mut yuv);
     yuv
 }
 

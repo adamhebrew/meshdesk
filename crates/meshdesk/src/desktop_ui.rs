@@ -9,7 +9,9 @@ use meshdesk_proto::{
     ALPN, ALPN_FILE, ControlMessage, FileRequest, FileResponse, read_frame, write_frame,
 };
 use meshdesk_transport::{
-    config::{AppConfig, save_app_config},
+    config::{
+        AppConfig, DEFAULT_MAX_TRANSFER_DIR_MB, DEFAULT_MAX_UPLOAD_FILE_MB, save_app_config,
+    },
     format_ticket,
     path::inspect_active_path,
     resolve_target_addr,
@@ -222,6 +224,8 @@ struct MeshDeskApp {
     host_audio: bool,
     host_monitor: usize,
     host_transfer_dir: String,
+    host_max_upload_mb: u64,
+    host_max_transfer_dir_mb: u64,
     host_bitrate_kbps: u32,
     host_access_token: String,
     show_host_token: bool,
@@ -258,8 +262,11 @@ impl MeshDeskApp {
         let ticket = format_ticket(&init.endpoint).to_string();
         let (ev_tx, ev_rx) = mpsc::channel();
 
-        let toml_preview = std::fs::read_to_string(&init.config_path)
+        let mut toml_preview = std::fs::read_to_string(&init.config_path)
             .unwrap_or_else(|_| toml::to_string_pretty(&init.app_cfg).unwrap_or_default());
+        if toml_preview.len() > 65536 {
+            toml_preview.truncate(65536);
+        }
 
         let mut app = Self {
             rt_handle: init.rt_handle,
@@ -291,6 +298,8 @@ impl MeshDeskApp {
             host_audio: true,
             host_monitor: 0,
             host_transfer_dir: "meshdesk-shared".to_string(),
+            host_max_upload_mb: DEFAULT_MAX_UPLOAD_FILE_MB,
+            host_max_transfer_dir_mb: DEFAULT_MAX_TRANSFER_DIR_MB,
             host_bitrate_kbps: 4000,
             host_access_token: String::new(),
             show_host_token: false,
@@ -348,6 +357,14 @@ impl MeshDeskApp {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "meshdesk-shared".to_string());
+        self.host_max_upload_mb = h
+            .max_upload_file_mb
+            .unwrap_or(DEFAULT_MAX_UPLOAD_FILE_MB)
+            .clamp(1, 4096);
+        self.host_max_transfer_dir_mb = h
+            .max_transfer_dir_mb
+            .unwrap_or(DEFAULT_MAX_TRANSFER_DIR_MB)
+            .clamp(16, 16384);
         self.host_bitrate_kbps = h.bitrate_kbps.unwrap_or(4000);
         self.host_access_token = h.access_token.clone().unwrap_or_default();
         self.allow_peers = h.allow_peers.clone();
@@ -398,6 +415,8 @@ impl MeshDeskApp {
         cfg.host.access_token = opt(&self.host_access_token);
         cfg.host.transfer_dir = opt_path(&self.host_transfer_dir, "meshdesk-shared");
         cfg.host.file_transfer = Some(self.host_file_transfer);
+        cfg.host.max_upload_file_mb = Some(self.host_max_upload_mb.clamp(1, 4096));
+        cfg.host.max_transfer_dir_mb = Some(self.host_max_transfer_dir_mb.clamp(16, 16384));
         cfg.host.monitor = Some(self.host_monitor);
         cfg.host.bitrate_kbps = Some(self.host_bitrate_kbps);
         cfg.host.allow_input = Some(self.host_allow_input);
@@ -1515,6 +1534,32 @@ impl MeshDeskApp {
             {
                 self.dirty = true;
             }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("单文件上传上限：");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.host_max_upload_mb)
+                            .range(1..=4096)
+                            .suffix(" MiB"),
+                    )
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+                ui.add_space(16.0);
+                ui.label("共享目录磁盘配额：");
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.host_max_transfer_dir_mb)
+                            .range(16..=16384)
+                            .suffix(" MiB"),
+                    )
+                    .changed()
+                {
+                    self.dirty = true;
+                }
+            });
             ui.add_space(8.0);
 
             ui.label("被控端独立访问口令覆盖（可选，留空沿用公共口令）");
