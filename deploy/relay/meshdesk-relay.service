@@ -1,5 +1,5 @@
 [Unit]
-Description=drift self-hosted iroh-relay server (Linux)
+Description=meshdesk self-hosted iroh-relay server (Linux)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,8 +7,8 @@ Wants=network-online.target
 Type=simple
 User=iroh-relay
 Group=iroh-relay
-WorkingDirectory=/var/lib/drift-relay
-ExecStart=/usr/local/bin/iroh-relay --config-path /etc/drift-relay/relay.toml
+WorkingDirectory=/var/lib/meshdesk-relay
+ExecStart=/usr/local/bin/iroh-relay --config-path /etc/meshdesk-relay/relay.toml
 Restart=on-failure
 RestartSec=3
 
@@ -17,7 +17,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/drift-relay
+ReadWritePaths=/var/lib/meshdesk-relay
 
 [Install]
 WantedBy=multi-user.target

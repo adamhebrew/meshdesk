@@ -1,11 +1,11 @@
-# drift 统一配置文件模板（复制为 drift.toml 放到程序同目录即可免参数启动）
+# meshdesk 统一配置文件模板（复制为 meshdesk.toml 放到程序同目录即可免参数启动）
 # 命令行参数优先级高于本配置文件。
 
 # ================= 公共配置（本机被控与主控共用） =================
 # 自建 Linux iroh-relay 地址（替换为中继容器日志输出的发布地址）
 # relay_url = "<RELAY_URL>"
 # 持久化私钥路径（决定本机固定不变的唯一 Endpoint ID）
-key_path = "drift.key"
+key_path = "meshdesk.key"
 # 可选：会话访问口令（同时用于校验连入本机的客户端与连接远端时提交）
 # access_token = "replace-with-a-strong-passphrase"
 
@@ -16,7 +16,7 @@ enabled = true
 # 允许接入本机的远端 Endpoint ID 白名单（留空表示不限制）
 allow_peers = []
 # 文件传输共享目录（上传与下载严格限制在该目录内）
-transfer_dir = "drift-shared"
+transfer_dir = "meshdesk-shared"
 file_transfer = true
 monitor = 0
 bitrate_kbps = 4000
@@ -26,8 +26,8 @@ audio = true
 
 # ================= 主控连接配置 =================
 [client]
-# 留空时运行 drift 默认进入【纯被控守护模式】；
-# 填写远端 Endpoint ID 后，运行 drift 将同时开启【本机被控服务 + 远控窗口】
+# 留空时运行 meshdesk 默认进入【纯被控守护模式】；
+# 填写远端 Endpoint ID 后，运行 meshdesk 将同时开启【本机被控服务 + 远控窗口】
 # peer_id = "<REMOTE_ENDPOINT_ID>"
 max_width = 1280
 fps = 30

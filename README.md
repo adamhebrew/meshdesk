@@ -1,4 +1,4 @@
-# drift
+# meshdesk
 
 基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的**自托管、低延迟跨平台远程桌面工具**。  
 采用清晰的**端侧纯原生 C/S + 中继 B/S 管理**架构：
@@ -26,9 +26,9 @@
 
 ```mermaid
 flowchart LR
-    A["设备 A (Windows / macOS arm64)<br/>原生 C/S 桌面应用 Drift (Host + Client)"]
-    B["设备 B (Windows / macOS arm64)<br/>原生 C/S 桌面应用 Drift (Host + Client)"]
-    R["Linux 中继容器 (drift-relay)<br/>TCP 443 TLS + UDP 7842<br/>内置 B/S 管理台 (:8080)"]
+    A["设备 A (Windows / macOS arm64)<br/>原生 C/S 桌面应用 MeshDesk (Host + Client)"]
+    B["设备 B (Windows / macOS arm64)<br/>原生 C/S 桌面应用 MeshDesk (Host + Client)"]
+    R["Linux 中继容器 (meshdesk-relay)<br/>TCP 443 TLS + UDP 7842<br/>内置 B/S 管理台 (:8080)"]
     W["运维浏览器 (B/S)<br/>白名单 / 限流 / 实时日志"]
 
     W <-->|"管理口令登录 :8080"| R
@@ -39,9 +39,9 @@ flowchart LR
 
 | 通道 ALPN | 作用 | 特性 |
 | :--- | :--- | :--- |
-| `/drift/v1` | 控制信令、键鼠输入、剪贴板、H.264 视频帧 | 控制走双向流，每帧视频走独立单向流，无队头阻塞 |
-| `/drift/audio/v1` | 实时桌面音频回传 | 独立连接与单向流，每 20ms 一包 IMA ADPCM，与画面彻底隔离 |
-| `/drift/file/v1` | 共享目录文件上传/下载/列表 | 独立连接，64 KiB 流式分块 + 端到端 CRC32 校验，不阻塞桌面帧 |
+| `/meshdesk/v1` | 控制信令、键鼠输入、剪贴板、H.264 视频帧 | 控制走双向流，每帧视频走独立单向流，无队头阻塞 |
+| `/meshdesk/audio/v1` | 实时桌面音频回传 | 独立连接与单向流，每 20ms 一包 IMA ADPCM，与画面彻底隔离 |
+| `/meshdesk/file/v1` | 共享目录文件上传/下载/列表 | 独立连接，64 KiB 流式分块 + 端到端 CRC32 校验，不阻塞桌面帧 |
 
 ---
 
@@ -52,11 +52,11 @@ flowchart LR
 
 | 平台 / 用途 | 文件名与直链下载 | 架构与说明 |
 | :--- | :--- | :--- |
-| **Windows（`x86_64`）** | [`Drift-Setup-windows-x86_64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/Drift-Setup-windows-x86_64.exe) | **C/S 原生桌面安装程序**（含开始菜单/桌面快捷方式与卸载程序），双端一体 |
-| **Windows（`ARM64`）** | [`Drift-Setup-windows-arm64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/Drift-Setup-windows-arm64.exe) | **C/S 原生桌面安装程序**（Windows on ARM 原生编译），双端一体 |
-| **macOS Apple Silicon（M 系列）** | [`Drift-macos-arm64.dmg`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/Drift-macos-arm64.dmg) | **C/S 原生磁盘镜像**，内含 `Drift.app` 与拖入「应用程序」快捷入口，双端一体 |
+| **Windows（`x86_64`）** | [`MeshDesk-Setup-windows-x86_64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/MeshDesk-Setup-windows-x86_64.exe) | **C/S 原生桌面安装程序**（含开始菜单/桌面快捷方式与卸载程序），双端一体 |
+| **Windows（`ARM64`）** | [`MeshDesk-Setup-windows-arm64.exe`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/MeshDesk-Setup-windows-arm64.exe) | **C/S 原生桌面安装程序**（Windows on ARM 原生编译），双端一体 |
+| **macOS Apple Silicon（M 系列）** | [`MeshDesk-macos-arm64.dmg`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/MeshDesk-macos-arm64.dmg) | **C/S 原生磁盘镜像**，内含 `MeshDesk.app` 与拖入「应用程序」快捷入口，双端一体 |
 | **Linux 中继单文件部署（推荐）** | [`docker-compose.yml`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/docker-compose.yml) | **单文件自包含 Compose**（内嵌 Dockerfile 与 B/S 中文管理台，拉取单文件即可直接 `docker compose up -d --build`） |
-| **Linux 中继容器部署包（`x86_64`）** | [`drift-relay-deploy.tar.gz`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/drift-relay-deploy.tar.gz) | **B/S 中继部署包**（含 `Dockerfile`、`docker-compose.yml`、B/S 管理台 `admin_server.py` 与 `admin_ui/`） |
+| **Linux 中继容器部署包（`x86_64`）** | [`meshdesk-relay-deploy.tar.gz`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/meshdesk-relay-deploy.tar.gz) | **B/S 中继部署包**（含 `Dockerfile`、`docker-compose.yml`、B/S 管理台 `admin_server.py` 与 `admin_ui/`） |
 | **校验清单** | [`SHA256SUMS.txt`](https://github.com/adamhebrew/drift/releases/download/v0.1.0/SHA256SUMS.txt) | 所有发布产物的 SHA-256 校验值 |
 
 > **提示**：私有仓库在浏览器直接点击上述直链前请先登录 GitHub 账号；若刚推送 `v0.1.0` 标签，待 Actions 全部绿灯完成（约 5–8 分钟）后产物会自动更新到上述链接。
@@ -65,15 +65,15 @@ flowchart LR
 
 ## 三分钟快速上手
 
-1. **部署 Linux 中继（B/S）**：在 Linux 服务器只需拉取单个 `docker-compose.yml`，配置环境变量或 `.env` 后直接执行 `docker compose up -d --build`，通过 `docker compose logs drift-relay` 获取发布的 `<RELAY_URL>` 与 B/S 管理台地址/登录口令。
+1. **部署 Linux 中继（B/S）**：在 Linux 服务器只需拉取单个 `docker-compose.yml`，配置环境变量或 `.env` 后直接执行 `docker compose up -d --build`，通过 `docker compose logs meshdesk-relay` 获取发布的 `<RELAY_URL>` 与 B/S 管理台地址/登录口令。
 2. **安装并打开原生客户端（C/S）**：
-   - **Windows**：按架构双击 `Drift-Setup-windows-x86_64.exe`（Intel/AMD）或 `Drift-Setup-windows-arm64.exe`（ARM64）完成安装，从桌面或开始菜单打开 **Drift** 原生窗口（无黑框、无浏览器依赖）。
-   - **macOS（Apple Silicon）**：打开 `Drift-macos-arm64.dmg`，将 `Drift.app` 拖入 `Applications`，打开 **Drift** 原生窗口。
-3. **填好中继并一键互联**：在设备 A、B 的 Drift 桌面端「网络与安全」填入 `<RELAY_URL>` 保存并重启；复制设备 A 的固定 `Endpoint ID`，在设备 B 的「概览与快捷连接」中粘贴并点击「连接远端桌面」即可发起低延迟远控。
+   - **Windows**：按架构双击 `MeshDesk-Setup-windows-x86_64.exe`（Intel/AMD）或 `MeshDesk-Setup-windows-arm64.exe`（ARM64）完成安装，从桌面或开始菜单打开 **MeshDesk** 原生窗口（无黑框、无浏览器依赖）。
+   - **macOS（Apple Silicon）**：打开 `MeshDesk-macos-arm64.dmg`，将 `MeshDesk.app` 拖入 `Applications`，打开 **MeshDesk** 原生窗口。
+3. **填好中继并一键互联**：在设备 A、B 的 MeshDesk 桌面端「网络与安全」填入 `<RELAY_URL>` 保存并重启；复制设备 A 的固定 `Endpoint ID`，在设备 B 的「概览与快捷连接」中粘贴并点击「连接远端桌面」即可发起低延迟远控。
 
 > **macOS 首次打开提示「无法验证开发者」或「已损坏」时**（未购 Apple 商业签名证书的正常系统拦截），在终端执行一次解除隔离即可：
 > ```bash
-> xattr -dr com.apple.quarantine /Applications/Drift.app
+> xattr -dr com.apple.quarantine /Applications/MeshDesk.app
 > ```
 
 ---
@@ -90,7 +90,7 @@ flowchart LR
 `docker-compose.yml` 已通过 `dockerfile_inline` 内嵌完整多阶段构建与 B/S 中文管理台，**无需解压压缩包、无需登录私有仓库**，在 Linux 服务器上直接拉取该单文件即可构建运行（要求 Docker Compose v2.17+）：
 
 ```bash
-mkdir -p drift-relay && cd drift-relay
+mkdir -p meshdesk-relay && cd meshdesk-relay
 # 方式 A：从 Release 直接下载（私有仓库可加 -H "Authorization: token <你的GitHub_PAT>"）
 curl -fLO https://github.com/adamhebrew/drift/releases/download/v0.1.0/docker-compose.yml
 # 方式 B：或直接将本地/Release 下载的 docker-compose.yml 上传到当前目录
@@ -116,14 +116,14 @@ ENVEOF
 一键构建镜像并后台启动：
 ```bash
 docker compose up -d --build
-docker compose logs -f drift-relay
+docker compose logs -f meshdesk-relay
 ```
 
-> 如需自行修改中继脚本源码，也可下载完整部署包 `drift-relay-deploy.tar.gz` 解压后修改再构建。
+> 如需自行修改中继脚本源码，也可下载完整部署包 `meshdesk-relay-deploy.tar.gz` 解压后修改再构建。
 
 ### 3. B/S 浏览器管理台能力
 在浏览器打开启动日志中打印的管理台地址（`<你的域名或IP>:8080`），输入 `RELAY_ADMIN_TOKEN` 登录后即可：
-- **概览与发布信息**：实时查看 `iroh-relay` 进程状态、PID、运行时长，一键复制 `relay_url` 与 `drift.toml` 配置片段下发给端侧。
+- **概览与发布信息**：实时查看 `iroh-relay` 进程状态、PID、运行时长，一键复制 `relay_url` 与 `meshdesk.toml` 配置片段下发给端侧。
 - **白名单与限流在线配置**：可视化增删 `Endpoint ID` 白名单、调整单节点限速与突发带宽、开关 UDP 7842 QUIC 地址发现，点击「保存并重载中继」自动写入 `/app/relay.toml` 并平滑重启中继进程（无需重建容器）。
 - **实时日志与配置预览**：直接在浏览器查看最近 300 行 `iroh-relay` 实时日志（支持关键字筛选）与当前 `relay.toml` 内容。
 
@@ -137,14 +137,14 @@ docker compose logs -f drift-relay
 | :--- | :--- | :--- |
 | **原生桌面控制台 + 本机被控（默认双击启动）** | 双击桌面应用或直接运行 | 在同一进程内运行本机被控服务并打开原生桌面控制台，可复制本机 `Endpoint ID`、可视化修改全部配置（保存即热重载）、探测 NAT 延迟、浏览远端文件并一键拉起远控窗口 |
 | **静默无界面被控守护** | 传 `--host-only`（开机自启默认模式） | 纯后台静默运行本机被控服务，不打开任何窗口 |
-| **直接远控窗口（被控 + 主控一体）** | 传 `--peer-id` / `--ticket`，或在 `drift.toml` 填好 `[client].peer_id` | 直接打开远控桌面窗口（默认同时开启本机被控服务，加 `--no-host` 仅作主控） |
+| **直接远控窗口（被控 + 主控一体）** | 传 `--peer-id` / `--ticket`，或在 `meshdesk.toml` 填好 `[client].peer_id` | 直接打开远控桌面窗口（默认同时开启本机被控服务，加 `--no-host` 仅作主控） |
 
 ### 应用数据目录（安装版自动适配）
-为兼容只读安装目录（`/Applications/Drift.app` 与 `C:\Program Files\Drift`），配置文件、私钥、共享文件与截图默认保存在系统标准用户数据目录：
-- **macOS**：`~/Library/Application Support/Drift/`（`drift.toml`、`drift.key`、`drift-shared/`、`screenshots/`）
-- **Windows**：`%APPDATA%\Drift\`（`drift.toml`、`drift.key`、`drift-shared\`、`screenshots\`）
+为兼容只读安装目录（`/Applications/MeshDesk.app` 与 `C:\Program Files\MeshDesk`），配置文件、私钥、共享文件与截图默认保存在系统标准用户数据目录：
+- **macOS**：`~/Library/Application Support/MeshDesk/`（`meshdesk.toml`、`meshdesk.key`、`meshdesk-shared/`、`screenshots/`）
+- **Windows**：`%APPDATA%\MeshDesk\`（`meshdesk.toml`、`meshdesk.key`、`meshdesk-shared\`、`screenshots\`）
 
-> 若当前工作目录已手工放置 `./drift.toml`，仍会自动优先加载以便便携调试。
+> 若当前工作目录已手工放置 `./meshdesk.toml`，仍会自动优先加载以便便携调试。
 
 ---
 
@@ -156,42 +156,42 @@ docker compose logs -f drift-relay
 | 快捷键 | 功能 |
 | :--- | :--- |
 | `右 Ctrl + 1 / 2 / 3 / 4` | 实时切换远端第 1–4 块显示器 |
-| `右 Ctrl + S` | 无损保存当前远控画面到应用数据目录 `screenshots/drift-shot-<时间戳>.bmp` |
+| `右 Ctrl + S` | 无损保存当前远控画面到应用数据目录 `screenshots/meshdesk-shot-<时间戳>.bmp` |
 | `右 Ctrl + V` | 实时切换“操控模式 / 仅观看模式（`[VIEW]`）”，切入仅观看时自动释放已按键鼠防卡键 |
 | `右 Ctrl + M` | 实时切换远控音频“静音（`[MUTE]`）/ 恢复播放” |
 | `右 Ctrl + R` | 立即向远端请求关键帧（IDR）刷新画面 |
 | `右 Ctrl + Esc` | 关闭主控窗口并退出 |
 
 窗口标题栏每秒刷新状态示例：  
-`Drift 远控 (1280×720) [双端互控] | 直连 | 屏#0/2 | 延迟 8.4ms | 30帧 | 丢帧:0`
+`MeshDesk 远控 (1280×720) [双端互控] | 直连 | 屏#0/2 | 延迟 8.4ms | 30帧 | 丢帧:0`
 
 ### 2. 独立 QUIC 高速文件传输
-所有上传与下载均严格限制在远端 `--transfer-dir`（默认位于应用数据目录下的 `drift-shared`）内，内置路径穿越防护与临时文件原子落盘。可在原生桌面端直接浏览远端文件列表，也可通过命令行上传/下载：
+所有上传与下载均严格限制在远端 `--transfer-dir`（默认位于应用数据目录下的 `meshdesk-shared`）内，内置路径穿越防护与临时文件原子落盘。可在原生桌面端直接浏览远端文件列表，也可通过命令行上传/下载：
 
 ```bash
 # 查看远端共享目录文件列表
-/Applications/Drift.app/Contents/MacOS/drift --list-remote-files
+/Applications/MeshDesk.app/Contents/MacOS/meshdesk --list-remote-files
 
 # 上传本地文件到远端共享目录（可选 --remote-name 重命名）
-/Applications/Drift.app/Contents/MacOS/drift --send-file ./report.zip
+/Applications/MeshDesk.app/Contents/MacOS/meshdesk --send-file ./report.zip
 
 # 从远端共享目录下载文件到本地（可选 --out 指定本地保存路径）
-/Applications/Drift.app/Contents/MacOS/drift --pull-file report.zip --out ./downloaded-report.zip
+/Applications/MeshDesk.app/Contents/MacOS/meshdesk --pull-file report.zip --out ./downloaded-report.zip
 ```
 
 ### 3. 常用命令行参数速查
 
 | 参数 | 适用角色 | 说明 |
 | :--- | :--- | :--- |
-| `--config <路径>` | 通用 | 指定配置文件（默认自动读写标准应用数据目录下的 `drift.toml`） |
+| `--config <路径>` | 通用 | 指定配置文件（默认自动读写标准应用数据目录下的 `meshdesk.toml`） |
 | `--host-only` / `--no-host` | 通用 | 仅静默后台被控（无窗口）/ 仅作主控端 |
-| `--relay-url <URL>` | 通用 | 自建中继地址（环境变量 `DRIFT_RELAY_URL`） |
-| `--key-path <路径>` | 通用 | 持久化私钥路径（默认应用数据目录 `drift.key`，环境变量 `DRIFT_KEY_PATH`） |
-| `--access-token <口令>` | 通用 | 会话访问口令（环境变量 `DRIFT_ACCESS_TOKEN`） |
+| `--relay-url <URL>` | 通用 | 自建中继地址（环境变量 `MESHDESK_RELAY_URL`） |
+| `--key-path <路径>` | 通用 | 持久化私钥路径（默认应用数据目录 `meshdesk.key`，环境变量 `MESHDESK_KEY_PATH`） |
+| `--access-token <口令>` | 通用 | 会话访问口令（环境变量 `MESHDESK_ACCESS_TOKEN`） |
 | `--install-autostart` / `--uninstall-autostart` / `--autostart-status` | 通用 | 内置安装、卸载或查询本机开机后台自启状态 |
 | `--list-monitors` | 通用 | 列出本机所有显示器编号与分辨率后退出 |
 | `--allow-peer <ID>` | 被控 | 允许连入的远端 `Endpoint ID` 白名单（可重复传入） |
-| `--transfer-dir <目录>` | 被控 | 文件传输共享目录（默认应用数据目录 `drift-shared`） |
+| `--transfer-dir <目录>` | 被控 | 文件传输共享目录（默认应用数据目录 `meshdesk-shared`） |
 | `--no-input` / `--no-file-transfer` | 被控 | 禁用远端键鼠注入 / 禁用文件传输服务 |
 | `--no-clipboard` / `--no-audio` | 通用 | 禁用双向剪贴板 / 禁用实时音频 |
 | `--max-width <像素>` / `--fps <帧率>` | 主控 | 最大编码宽度（默认 `1280`，`0` 为原生）/ 目标帧率（默认 `30`） |
@@ -203,12 +203,12 @@ docker compose logs -f drift-relay
 
 ## 四、Windows / macOS 后台开机自启（应用内置）
 
-无需任何外部脚本，**Drift** 已内置跨平台后台自启管理（采用交互式图形会话级守护以支持采图与键鼠注入，后台自动以 `--host-only` 静默运行并在异常退出时自动拉起）：
+无需任何外部脚本，**MeshDesk** 已内置跨平台后台自启管理（采用交互式图形会话级守护以支持采图与键鼠注入，后台自动以 `--host-only` 静默运行并在异常退出时自动拉起）：
 
-- **推荐方式**：直接在 Drift 原生桌面客户端的「开机自启与配置」页一键开启或卸载。
+- **推荐方式**：直接在 MeshDesk 原生桌面客户端的「开机自启与配置」页一键开启或卸载。
 - **命令行方式**：
-  - **Windows**（管理员 PowerShell）：`& "C:\Program Files\Drift\drift.exe" --install-autostart` / `--autostart-status` / `--uninstall-autostart`
-  - **macOS**（用户级 LaunchAgent）：`/Applications/Drift.app/Contents/MacOS/drift --install-autostart` / `--autostart-status` / `--uninstall-autostart`（日志位于 `~/Library/Logs/drift/`）
+  - **Windows**（管理员 PowerShell）：`& "C:\Program Files\MeshDesk\meshdesk.exe" --install-autostart` / `--autostart-status` / `--uninstall-autostart`
+  - **macOS**（用户级 LaunchAgent）：`/Applications/MeshDesk.app/Contents/MacOS/meshdesk --install-autostart` / `--autostart-status` / `--uninstall-autostart`（日志位于 `~/Library/Logs/meshdesk/`）
 
 ---
 
@@ -217,8 +217,8 @@ docker compose logs -f drift-relay
 首次在各端运行并获取固定 `Endpoint ID` 后，建议完成以下三层锁定：
 
 1. **中继层白名单（B/S 管理台）**：登录中继 B/S 管理台，将各端 `Endpoint ID` 加入白名单并点击「保存并重载中继」，防止第三方蹭用中继带宽。
-2. **节点层白名单（C/S 客户端）**：在被控端 Drift 的「本机被控服务」页添加允许连入的远端 `Endpoint ID`。
-3. **会话访问口令（C/S 客户端）**：在各端 Drift 的「网络与安全」页配置相同的 `access_token`，实现节点身份 + 访问口令双重校验。
+2. **节点层白名单（C/S 客户端）**：在被控端 MeshDesk 的「本机被控服务」页添加允许连入的远端 `Endpoint ID`。
+3. **会话访问口令（C/S 客户端）**：在各端 MeshDesk 的「网络与安全」页配置相同的 `access_token`，实现节点身份 + 访问口令双重校验。
 
 ---
 
@@ -227,10 +227,10 @@ docker compose logs -f drift-relay
 | 现象 | 原因与解决方法 |
 | :--- | :--- |
 | 标题栏一直显示 `RELAY` 未升级 `DIRECT` | 至少一端处于严格对称 NAT 或公司防火墙屏蔽了出站 UDP；此时自动走 443 TLS 中继兜底，ABR 会自动控流维持低延迟 |
-| macOS 首次打开提示「无法验证开发者 / 已损坏」 | 终端执行 `xattr -dr com.apple.quarantine /Applications/Drift.app` 后重新打开 |
-| macOS 作为被控端黑屏或无法操控键鼠 | 在 **系统设置 → 隐私与安全性** 中为 **Drift** 开启 **屏幕录制** 与 **辅助功能** 权限 |
+| macOS 首次打开提示「无法验证开发者 / 已损坏」 | 终端执行 `xattr -dr com.apple.quarantine /Applications/MeshDesk.app` 后重新打开 |
+| macOS 作为被控端黑屏或无法操控键鼠 | 在 **系统设置 → 隐私与安全性** 中为 **MeshDesk** 开启 **屏幕录制** 与 **辅助功能** 权限 |
 | macOS 作为被控端无系统声音回传 | Windows 默认通过 WASAPI Loopback 零配置采集系统音；macOS 采集默认输入设备，如需回传系统音请安装 BlackHole 等虚拟音频设备并设为默认输入 |
-| Windows 被控端无法点击管理员弹窗（UAC） | 以管理员身份运行 **Drift**，或在第四节中以管理员权限启用内置后台开机自启（已配置最高权限） |
+| Windows 被控端无法点击管理员弹窗（UAC） | 以管理员身份运行 **MeshDesk**，或在第四节中以管理员权限启用内置后台开机自启（已配置最高权限） |
 
 ---
 
@@ -239,17 +239,17 @@ docker compose logs -f drift-relay
 ```text
 .
 ├── crates/
-│   ├── drift/              # 纯原生 C/S 桌面主程序（eframe/egui 控制台 + minifb 远控窗口 + 被控服务 + 内置自启）
-│   ├── drift-proto/        # 协议定义（视频/音频/文件帧、CRC32、访问口令校验）
-│   ├── drift-transport/    # iroh QUIC 传输封装、私钥持久化、标准应用数据目录与 drift.toml 读写
-│   └── drift-media/        # 屏幕采集、OpenH264、ABR、IMA ADPCM 音频、键鼠注入、剪贴板
+│   ├── meshdesk/              # 纯原生 C/S 桌面主程序（eframe/egui 控制台 + minifb 远控窗口 + 被控服务 + 内置自启）
+│   ├── meshdesk-proto/        # 协议定义（视频/音频/文件帧、CRC32、访问口令校验）
+│   ├── meshdesk-transport/    # iroh QUIC 传输封装、私钥持久化、标准应用数据目录与 meshdesk.toml 读写
+│   └── meshdesk-media/        # 屏幕采集、OpenH264、ABR、IMA ADPCM 音频、键鼠注入、剪贴板
 ├── packaging/
 │   ├── generate_icons.py   # 零依赖生成 macOS .icns 与 Windows .ico 应用图标
-│   ├── macos/Info.plist    # macOS Drift.app 应用包元数据与权限声明
-│   └── windows/drift.iss   # Windows Inno Setup 6 图形化安装程序脚本
+│   ├── macos/Info.plist    # macOS MeshDesk.app 应用包元数据与权限声明
+│   └── windows/meshdesk.iss   # Windows Inno Setup 6 图形化安装程序脚本
 ├── deploy/
 │   └── relay/              # Linux 中继容器（Dockerfile、docker-compose.yml、B/S 管理后端 admin_server.py 与前端 admin_ui/）
-├── drift.toml.example      # 统一配置文件模板
+├── meshdesk.toml.example      # 统一配置文件模板
 └── .github/workflows/
     └── release.yml         # GitHub Actions 自动编译打包（Windows x86_64/ARM64 .exe 安装包 + macOS .dmg + Linux 中继容器）
 ```

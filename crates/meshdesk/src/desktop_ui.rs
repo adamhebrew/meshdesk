@@ -4,11 +4,11 @@ use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use drift_media::capture::ScreenCapturer;
-use drift_proto::{
+use meshdesk_media::capture::ScreenCapturer;
+use meshdesk_proto::{
     ALPN, ALPN_FILE, ControlMessage, FileRequest, FileResponse, read_frame, write_frame,
 };
-use drift_transport::{
+use meshdesk_transport::{
     config::{AppConfig, save_app_config},
     format_ticket,
     path::inspect_active_path,
@@ -92,17 +92,17 @@ pub fn run_desktop_console(init: DesktopUiInit) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 700.0])
             .with_min_inner_size([800.0, 540.0])
-            .with_title("Drift · 远程桌面客户端"),
+            .with_title("MeshDesk · 远程桌面客户端"),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Drift",
+        "MeshDesk",
         options,
         Box::new(move |cc| {
             configure_cjk_fonts(&cc.egui_ctx);
             configure_theme(&cc.egui_ctx, true);
-            Ok(Box::new(DriftDesktopApp::new(init)))
+            Ok(Box::new(MeshDeskApp::new(init)))
         }),
     )
     .map_err(|err| anyhow::anyhow!("启动原生桌面界面失败: {err}"))
@@ -181,7 +181,7 @@ fn configure_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_visuals(visuals);
 }
 
-struct DriftDesktopApp {
+struct MeshDeskApp {
     rt_handle: Handle,
     endpoint: Endpoint,
     host_cfg: Arc<RwLock<HostRuntimeConfig>>,
@@ -252,7 +252,7 @@ struct DriftDesktopApp {
     ev_rx: mpsc::Receiver<AsyncEvent>,
 }
 
-impl DriftDesktopApp {
+impl MeshDeskApp {
     fn new(init: DesktopUiInit) -> Self {
         let endpoint_id = init.endpoint.id().to_string();
         let ticket = format_ticket(&init.endpoint).to_string();
@@ -290,7 +290,7 @@ impl DriftDesktopApp {
             host_clipboard: true,
             host_audio: true,
             host_monitor: 0,
-            host_transfer_dir: "drift-shared".to_string(),
+            host_transfer_dir: "meshdesk-shared".to_string(),
             host_bitrate_kbps: 4000,
             host_access_token: String::new(),
             show_host_token: false,
@@ -333,7 +333,7 @@ impl DriftDesktopApp {
             .key_path
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "drift.key".to_string());
+            .unwrap_or_else(|| "meshdesk.key".to_string());
         self.access_token_str = cfg.access_token.clone().unwrap_or_default();
 
         let h = &cfg.host;
@@ -347,7 +347,7 @@ impl DriftDesktopApp {
             .transfer_dir
             .as_ref()
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "drift-shared".to_string());
+            .unwrap_or_else(|| "meshdesk-shared".to_string());
         self.host_bitrate_kbps = h.bitrate_kbps.unwrap_or(4000);
         self.host_access_token = h.access_token.clone().unwrap_or_default();
         self.allow_peers = h.allow_peers.clone();
@@ -385,7 +385,7 @@ impl DriftDesktopApp {
 
         let mut cfg = AppConfig::default();
         cfg.relay_url = opt(&self.relay_url_str);
-        cfg.key_path = opt_path(&self.key_path_str, "drift.key");
+        cfg.key_path = opt_path(&self.key_path_str, "meshdesk.key");
         cfg.access_token = opt(&self.access_token_str);
 
         cfg.host.enabled = Some(self.host_enabled);
@@ -396,7 +396,7 @@ impl DriftDesktopApp {
             .filter(|s| !s.is_empty())
             .collect();
         cfg.host.access_token = opt(&self.host_access_token);
-        cfg.host.transfer_dir = opt_path(&self.host_transfer_dir, "drift-shared");
+        cfg.host.transfer_dir = opt_path(&self.host_transfer_dir, "meshdesk-shared");
         cfg.host.file_transfer = Some(self.host_file_transfer);
         cfg.host.monitor = Some(self.host_monitor);
         cfg.host.bitrate_kbps = Some(self.host_bitrate_kbps);
@@ -441,7 +441,7 @@ impl DriftDesktopApp {
         let rendered = match save_app_config(&self.config_path, &next_cfg) {
             Ok(r) => r,
             Err(err) => {
-                self.set_notice(format!("保存 drift.toml 失败：{err}"), true);
+                self.set_notice(format!("保存 meshdesk.toml 失败：{err}"), true);
                 return;
             }
         };
@@ -456,7 +456,7 @@ impl DriftDesktopApp {
         let next_key = next_cfg
             .key_path
             .clone()
-            .unwrap_or_else(|| PathBuf::from("drift.key"));
+            .unwrap_or_else(|| PathBuf::from("meshdesk.key"));
         let key_changed = next_key != self.active_key_path;
 
         self.saved_cfg = next_cfg.clone();
@@ -465,11 +465,11 @@ impl DriftDesktopApp {
 
         if relay_changed || key_changed {
             self.set_notice(
-                "配置已保存（被控参数已热生效；中继地址或私钥路径变更将在重启 Drift 后生效）",
+                "配置已保存（被控参数已热生效；中继地址或私钥路径变更将在重启 MeshDesk 后生效）",
                 false,
             );
         } else {
-            self.set_notice("配置已保存至 drift.toml，被控端参数已即时热重载！", false);
+            self.set_notice("配置已保存至 meshdesk.toml，被控端参数已即时热重载！", false);
         }
     }
 
@@ -600,7 +600,7 @@ impl DriftDesktopApp {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(err) => {
-                self.set_notice(format!("无法定位 drift 可执行文件：{err}"), true);
+                self.set_notice(format!("无法定位 meshdesk 可执行文件：{err}"), true);
                 return;
             }
         };
@@ -843,14 +843,14 @@ impl DriftDesktopApp {
     }
 
     fn render_sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("drift_sidebar")
+        egui::SidePanel::left("meshdesk_sidebar")
             .resizable(false)
             .exact_width(214.0)
             .show(ctx, |ui| {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
-                    ui.heading(egui::RichText::new("Drift").strong().size(22.0));
+                    ui.heading(egui::RichText::new("MeshDesk").strong().size(22.0));
                     ui.label(
                         egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                             .weak()
@@ -917,7 +917,7 @@ impl DriftDesktopApp {
     }
 
     fn render_topbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("drift_topbar").show(ctx, |ui| {
+        egui::TopBottomPanel::top("meshdesk_topbar").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let (title, sub) = match self.tab {
@@ -939,7 +939,7 @@ impl DriftDesktopApp {
                     ),
                     NavTab::System => (
                         "开机自启与配置",
-                        "管理系统开机后台静默被控与查看 drift.toml 持久化配置",
+                        "管理系统开机后台静默被控与查看 meshdesk.toml 持久化配置",
                     ),
                 };
 
@@ -994,7 +994,7 @@ impl DriftDesktopApp {
             self.notice = None;
         }
         if let Some((msg, is_err, _)) = self.notice.clone() {
-            egui::TopBottomPanel::bottom("drift_notice_bar").show(ctx, |ui| {
+            egui::TopBottomPanel::bottom("meshdesk_notice_bar").show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let color = if is_err {
@@ -1319,7 +1319,7 @@ impl DriftDesktopApp {
             ui.set_width(ui.available_width());
             ui.label(egui::RichText::new("公共网络与身份配置").strong().size(15.0));
             ui.label(
-                egui::RichText::new("修改中继地址或私钥路径后，保存并重启 Drift 生效")
+                egui::RichText::new("修改中继地址或私钥路径后，保存并重启 MeshDesk 生效")
                     .weak()
                     .size(12.0),
             );
@@ -1622,7 +1622,7 @@ impl DriftDesktopApp {
                     [ui.available_width(), 28.0],
                     egui::TextEdit::singleline(&mut self.client_peer_id)
                         .font(egui::TextStyle::Monospace)
-                        .hint_text("留空则启动 Drift 时默认进入桌面控制台"),
+                        .hint_text("留空则启动 MeshDesk 时默认进入桌面控制台"),
                 )
                 .changed()
             {
@@ -1790,11 +1790,11 @@ impl DriftDesktopApp {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("配置文件预览 (drift.toml)").strong().size(15.0));
+                ui.label(egui::RichText::new("配置文件预览 (meshdesk.toml)").strong().size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("复制配置").clicked() {
                         ctx.copy_text(self.toml_preview.clone());
-                        self.set_notice("已复制 drift.toml 配置内容到剪贴板", false);
+                        self.set_notice("已复制 meshdesk.toml 配置内容到剪贴板", false);
                     }
                     if ui.small_button("重新读取").clicked() {
                         self.toml_preview = std::fs::read_to_string(&self.config_path)
@@ -1822,7 +1822,7 @@ impl DriftDesktopApp {
     }
 }
 
-impl eframe::App for DriftDesktopApp {
+impl eframe::App for MeshDeskApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_async_events();
 

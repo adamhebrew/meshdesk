@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Drift 中继 · B/S 管理控制台</title>
+  <title>MeshDesk 中继 · B/S 管理控制台</title>
   <style>
     :root {
       --bg: #080c14;
@@ -358,7 +358,7 @@
   <div class="login-wrap" id="loginView">
     <div class="login-card">
       <div class="brand-badge">R</div>
-      <h2 style="margin:0 0 6px;">Drift 中继管理台</h2>
+      <h2 style="margin:0 0 6px;">MeshDesk 中继管理台</h2>
       <p class="hint" style="margin:0 0 18px;">请输入中继容器启动日志中显示的管理口令（<code class="mono">RELAY_ADMIN_TOKEN</code>）登录管理后台。</p>
       <div class="field">
         <label>管理口令</label>
@@ -377,7 +377,7 @@
       <div class="brand">
         <div class="brand-logo">R</div>
         <div>
-          <div class="brand-title">drift-relay</div>
+          <div class="brand-title">meshdesk-relay</div>
           <div class="brand-sub">B/S 中继管理平台</div>
         </div>
       </div>
@@ -439,7 +439,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">端侧发布信息（供 C/S 客户端填入）</h2>
-                <p class="card-desc">在 Windows（.exe 安装版）或 macOS（.dmg 安装版）Drift 客户端的「网络与安全」页填入以下中继地址即可</p>
+                <p class="card-desc">在 Windows（.exe 安装版）或 macOS（.dmg 安装版）MeshDesk 客户端的「网络与安全」页填入以下中继地址即可</p>
               </div>
               <span class="badge badge-green" id="modeBadge">TLS</span>
             </div>
@@ -453,10 +453,10 @@
             </div>
 
             <div class="field">
-              <label>drift.toml 顶层配置片段</label>
+              <label>meshdesk.toml 顶层配置片段</label>
               <div class="copy-box">
                 <div class="copy-val" id="valTomlSnippet">-</div>
-                <button class="btn" onclick="copyById('valTomlSnippet', 'drift.toml 片段')">复制片段</button>
+                <button class="btn" onclick="copyById('valTomlSnippet', 'meshdesk.toml 片段')">复制片段</button>
               </div>
             </div>
           </div>
@@ -537,8 +537,8 @@
   <div class="toast" id="toast"></div>
 
   <script>
-    const TOKEN_KEY = 'drift_relay_admin_token';
-    const THEME_KEY = 'drift_relay_theme';
+    const TOKEN_KEY = 'meshdesk_relay_admin_token';
+    const THEME_KEY = 'meshdesk_relay_theme';
     const TAB_META = {
       overview: ['概览与发布信息', '查看中继运行状态，并将发布地址下发给 Windows / macOS 原生客户端'],
       access: ['白名单与限流配置', '在线管理中继层节点白名单、QUIC 地址发现与带宽限流并热重启生效'],
@@ -660,7 +660,7 @@
         $('modeBadge').textContent = st.mode_desc;
         $('modeBadge').className = 'badge ' + (st.mode === 'tls' ? 'badge-green' : 'badge-amber');
         $('valRelayUrl').textContent = st.published_url;
-        $('valTomlSnippet').textContent = st.drift_toml_snippet;
+        $('valTomlSnippet').textContent = st.meshdesk_toml_snippet;
 
         allowlist = Array.isArray(st.allowlist) ? [...st.allowlist] : [];
         renderPeers();

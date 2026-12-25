@@ -11,9 +11,9 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use clap::Parser;
-use drift_media::capture::ScreenCapturer;
-use drift_proto::{ALPN, ALPN_AUDIO, ALPN_FILE};
-use drift_transport::{
+use meshdesk_media::capture::ScreenCapturer;
+use meshdesk_proto::{ALPN, ALPN_AUDIO, ALPN_FILE};
+use meshdesk_transport::{
     TransportConfig, bind_endpoint,
     config::{default_data_dir, load_app_config, resolve_config_path, resolve_data_path},
     identity::parse_endpoint_id,
@@ -27,19 +27,19 @@ use crate::client_app::{
 use crate::desktop_ui::{DesktopUiInit, run_desktop_console};
 use crate::host_service::{HostRuntimeConfig, print_host_banner, spawn_host_router};
 
-/// drift 统一原生 C/S 远控应用（Windows / macOS Apple Silicon）
+/// meshdesk 统一原生 C/S 远控应用（Windows / macOS Apple Silicon）
 /// 同一个桌面程序可同时作为被控端与主控端运行（纯原生 C/S 架构，不依赖浏览器）：
 /// - 默认双击启动（未指定远端目标）：开启【本机被控服务 + 原生桌面控制面板】；
 /// - 传 --host-only 时：以静默无界面被控守护模式运行（适合开机后台自启）；
-/// - 传入 --peer-id / --ticket（或在 drift.toml 中配置）时：直接拉起远控桌面窗口（默认同时开启本机被控服务，传 --no-host 可仅作主控）。
+/// - 传入 --peer-id / --ticket（或在 meshdesk.toml 中配置）时：直接拉起远控桌面窗口（默认同时开启本机被控服务，传 --no-host 可仅作主控）。
 #[derive(Debug, Parser)]
-#[command(name = "drift", version)]
+#[command(name = "meshdesk", version)]
 struct Args {
-    /// 可选配置文件路径（不传时默认读写系统应用数据目录中的 drift.toml）
+    /// 可选配置文件路径（不传时默认读写系统应用数据目录中的 meshdesk.toml）
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// 仅作为无界面后台被控端运行（即使 drift.toml 中配置了 client.peer_id 也不打开任何窗口，适合开机后台自启）
+    /// 仅作为无界面后台被控端运行（即使 meshdesk.toml 中配置了 client.peer_id 也不打开任何窗口，适合开机后台自启）
     #[arg(long, default_value_t = false, conflicts_with = "no_host")]
     host_only: bool,
 
@@ -64,15 +64,15 @@ struct Args {
     list_monitors: bool,
 
     /// 自建 iroh-relay URL（同时作用于本机被控服务与主控连接）
-    #[arg(long, env = "DRIFT_RELAY_URL")]
+    #[arg(long, env = "MESHDESK_RELAY_URL")]
     relay_url: Option<RelayUrl>,
 
-    /// 节点持久化私钥路径（固定本机唯一 EndpointId，默认 drift.key）
-    #[arg(long, env = "DRIFT_KEY_PATH")]
+    /// 节点持久化私钥路径（固定本机唯一 EndpointId，默认 meshdesk.key）
+    #[arg(long, env = "MESHDESK_KEY_PATH")]
     key_path: Option<PathBuf>,
 
     /// 会话访问口令（本机被控校验与连接远端校验共用）
-    #[arg(long, env = "DRIFT_ACCESS_TOKEN")]
+    #[arg(long, env = "MESHDESK_ACCESS_TOKEN")]
     access_token: Option<String>,
 
     /// 即使指定了自定义 relay，也同时开启 n0 公共发现服务
@@ -84,8 +84,8 @@ struct Args {
     #[arg(long = "allow-peer")]
     allow_peers: Vec<String>,
 
-    /// 本机文件传输共享目录（默认 drift-shared，所有上传/下载严格限制在该目录内）
-    #[arg(long, env = "DRIFT_TRANSFER_DIR")]
+    /// 本机文件传输共享目录（默认 meshdesk-shared，所有上传/下载严格限制在该目录内）
+    #[arg(long, env = "MESHDESK_TRANSFER_DIR")]
     transfer_dir: Option<PathBuf>,
 
     /// 禁用本机被控端文件传输服务
@@ -102,7 +102,7 @@ struct Args {
     ticket: Option<String>,
 
     /// 远端节点的固定 EndpointId（配合 --relay-url 使用）
-    #[arg(long, env = "DRIFT_PEER_ID", conflicts_with = "ticket")]
+    #[arg(long, env = "MESHDESK_PEER_ID", conflicts_with = "ticket")]
     peer_id: Option<String>,
 
     /// 上传本地文件到远端共享目录（独立 QUIC 通道，不打开桌面窗口）
@@ -178,7 +178,7 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "drift=info,drift_transport=info,drift_media=info".into()),
+                .unwrap_or_else(|_| "meshdesk=info,meshdesk_transport=info,meshdesk_media=info".into()),
         )
         .init();
 
@@ -230,7 +230,7 @@ fn main() -> Result<()> {
             .or(hp.key_path)
             .or(cp.key_path)
             .as_deref()
-            .unwrap_or_else(|| Path::new("drift.key")),
+            .unwrap_or_else(|| Path::new("meshdesk.key")),
     );
 
     let host_token = args
@@ -257,7 +257,7 @@ fn main() -> Result<()> {
             args.transfer_dir
                 .or(hp.transfer_dir)
                 .as_deref()
-                .unwrap_or_else(|| Path::new("drift-shared")),
+                .unwrap_or_else(|| Path::new("meshdesk-shared")),
         )),
         enable_file_transfer: !args.no_file_transfer && hp.file_transfer.unwrap_or(true),
         allow_input: !args.no_input && hp.allow_input.unwrap_or(true),
@@ -332,7 +332,7 @@ fn main() -> Result<()> {
             let router = spawn_host_router(endpoint, shared_host_cfg);
 
             tokio::signal::ctrl_c().await?;
-            info!("shutting down drift host daemon...");
+            info!("shutting down meshdesk host daemon...");
             router.shutdown().await?;
             Ok(())
         });

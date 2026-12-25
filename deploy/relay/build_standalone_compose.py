@@ -2,7 +2,7 @@
 """生成单文件自包含的 deploy/relay/docker-compose.yml。
 
 在 Linux 服务器上只需拉取这一个 docker-compose.yml，即可通过
-`docker compose up -d --build` 直接在本地构建并运行 drift-relay 容器
+`docker compose up -d --build` 直接在本地构建并运行 meshdesk-relay 容器
 （内置 iroh-relay 1.7.0 与 B/S 中文管理控制台，无需解压压缩包、无需登录私有仓库）。
 """
 
@@ -55,19 +55,19 @@ def format_b64_chunks(b64: str, width: int = 76) -> str:
 def render_compose(b64: str) -> str:
     assert "$" not in b64, "base64 payload must not contain '$'"
     chunks = format_b64_chunks(b64)
-    return f"""# Drift Linux 中继服务器 · 单文件自包含 Docker Compose 部署配置
+    return f"""# MeshDesk Linux 中继服务器 · 单文件自包含 Docker Compose 部署配置
 #
 # 使用方式（Linux 服务器只需下载本文件，无需额外脚本或解压部署包）：
 #   1. 编辑下方 environment，或在同目录新建 .env 文件覆盖配置
 #   2. 一键构建并后台启动：
 #        docker compose up -d --build
 #   3. 查看发布地址与 B/S 管理台随机登录口令：
-#        docker compose logs -f drift-relay
+#        docker compose logs -f meshdesk-relay
 
 services:
-  drift-relay:
-    container_name: drift-relay
-    image: drift-relay:local
+  meshdesk-relay:
+    container_name: meshdesk-relay
+    image: meshdesk-relay:local
     restart: unless-stopped
     env_file:
       - path: .env

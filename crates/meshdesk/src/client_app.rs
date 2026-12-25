@@ -8,18 +8,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use arboard::Clipboard;
 use bytes::Bytes;
-use drift_media::{
+use meshdesk_media::{
     audio::{decode_ima_adpcm_mono, spawn_audio_playback_thread},
     clipboard::ClipboardState,
     codec::{DecodedDisplayFrame, H264Decoder},
     freshness::FreshnessSlot,
 };
-use drift_proto::{
+use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioStartRequest, AudioStartResponse,
     ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, InputEvent, KeyCode,
     MouseButtonKind, VideoFrameHeader, read_audio_frame, read_frame, read_video_frame, write_frame,
 };
-use drift_transport::{
+use meshdesk_transport::{
     TransportConfig, bind_endpoint,
     config::default_data_dir,
     path::{ActivePathKind, inspect_active_path},
@@ -102,7 +102,7 @@ fn save_screenshot_bmp(framebuffer: &[u32], width: usize, height: usize) -> Resu
     }
     let shots_dir = default_data_dir().join("screenshots");
     let _ = std::fs::create_dir_all(&shots_dir);
-    let filename = shots_dir.join(format!("drift-shot-{}.bmp", now_secs()));
+    let filename = shots_dir.join(format!("meshdesk-shot-{}.bmp", now_secs()));
     let row_raw = width * 3;
     let row_stride = (row_raw + 3) & !3;
     let pixel_bytes = row_stride * height;
@@ -210,7 +210,7 @@ pub fn run_remote_desktop_gui(
     let dec_out = Arc::clone(&display_slot);
     let dec_ctrl = ctrl_tx.clone();
     std::thread::Builder::new()
-        .name("drift-h264-decoder".to_string())
+        .name("meshdesk-h264-decoder".to_string())
         .spawn(move || {
             let mut decoder = match H264Decoder::new() {
                 Ok(d) => d,
@@ -244,7 +244,7 @@ pub fn run_remote_desktop_gui(
         let clip_state = Arc::clone(&clipboard_state);
         let clip_tx = ctrl_tx.clone();
         std::thread::Builder::new()
-            .name("drift-client-clipboard".to_string())
+            .name("meshdesk-client-clipboard".to_string())
             .spawn(move || {
                 let mut clipboard = match Clipboard::new() {
                     Ok(c) => c,
@@ -274,7 +274,7 @@ pub fn run_remote_desktop_gui(
     let net_cfg = cfg.clone();
 
     std::thread::Builder::new()
-        .name("drift-net-runtime".to_string())
+        .name("meshdesk-net-runtime".to_string())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -311,7 +311,7 @@ pub fn run_remote_desktop_gui(
                 };
                 endpoint.online().await;
                 let my_id = endpoint.id();
-                info!(%my_id, dual_mode = host_service.is_some(), "drift endpoint online");
+                info!(%my_id, dual_mode = host_service.is_some(), "meshdesk endpoint online");
 
                 // 若启用双端模式，在同一 Endpoint 上同步启动本机被控服务
                 let host_router = if let Some(hcfg) = host_service {
@@ -374,7 +374,7 @@ pub fn run_remote_desktop_gui(
                     };
 
                     let initial_path = inspect_active_path(&conn);
-                    info!(path = %initial_path, "connected to remote drift peer");
+                    info!(path = %initial_path, "connected to remote meshdesk peer");
 
                     let Ok((mut ctrl_send, mut ctrl_recv)) = conn.open_bi().await else {
                         continue;
@@ -618,7 +618,7 @@ pub fn run_remote_desktop_gui(
                     }
 
                     if auth_failed.load(Ordering::Relaxed) {
-                        eprintln!("Authentication failed: check --access-token / drift.toml");
+                        eprintln!("Authentication failed: check --access-token / meshdesk.toml");
                         net_stop.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -645,7 +645,7 @@ pub fn run_remote_desktop_gui(
     let mut framebuffer = vec![0x0018_1A1Fu32; width * height];
 
     let mut window = Window::new(
-        "Drift 远控 - 正在连接...",
+        "MeshDesk 远控 - 正在连接...",
         width,
         height,
         WindowOptions {
@@ -769,7 +769,7 @@ pub fn run_remote_desktop_gui(
                 }
             };
             window.set_title(&format!(
-                "Drift 远控 ({}×{}){badges} | {net_info} | {current_fps}帧 | 丢帧:{dropped}{notice} | 右Ctrl+1..4切屏/S截图/V仅观看/M静音/Esc退出",
+                "MeshDesk 远控 ({}×{}){badges} | {net_info} | {current_fps}帧 | 丢帧:{dropped}{notice} | 右Ctrl+1..4切屏/S截图/V仅观看/M静音/Esc退出",
                 width, height
             ));
         }
@@ -816,7 +816,7 @@ pub async fn run_file_transfer_mode(cfg: ClientRuntimeConfig) -> Result<()> {
     let conn = endpoint
         .connect(target, ALPN_FILE)
         .await
-        .context("failed to connect to remote drift file service")?;
+        .context("failed to connect to remote meshdesk file service")?;
     let path = inspect_active_path(&conn);
     println!("Connected file channel | path={path}");
 
@@ -963,7 +963,7 @@ pub async fn run_file_transfer_mode(cfg: ClientRuntimeConfig) -> Result<()> {
         };
 
         let dest_path = cfg.out.unwrap_or_else(|| PathBuf::from(&confirmed_name));
-        let part_path = PathBuf::from(format!("{}.drift.part", dest_path.display()));
+        let part_path = PathBuf::from(format!("{}.meshdesk.part", dest_path.display()));
         let mut file = tokio::fs::File::create(&part_path)
             .await
             .with_context(|| format!("failed to create local file {}", part_path.display()))?;
@@ -1062,7 +1062,7 @@ pub async fn run_diagnostic_mode(cfg: ClientRuntimeConfig) -> Result<()> {
     endpoint.online().await;
 
     let my_id = endpoint.id();
-    info!(%my_id, "drift online (diagnostic mode)");
+    info!(%my_id, "meshdesk online (diagnostic mode)");
 
     let target = resolve_target_addr(
         cfg.ticket.as_deref(),
@@ -1074,7 +1074,7 @@ pub async fn run_diagnostic_mode(cfg: ClientRuntimeConfig) -> Result<()> {
     let conn = endpoint
         .connect(target, ALPN)
         .await
-        .context("failed to connect to remote drift peer")?;
+        .context("failed to connect to remote meshdesk peer")?;
 
     let initial_path = inspect_active_path(&conn);
     println!(

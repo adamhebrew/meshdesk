@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Zero-dependency app icon generator for Drift (macOS .icns + Windows .ico).
-Renders a crisp rounded-square gradient icon with a stylized white 'd' emblem
+Zero-dependency app icon generator for MeshDesk (macOS .icns + Windows .ico).
+Renders a crisp rounded-square gradient icon with a stylized white 'M' emblem
 using only the Python 3 standard library.
 """
 
@@ -80,11 +80,18 @@ def render_icon(size: int) -> bytes:
             g = min(255.0, g + 45.0 * border_band)
             b = min(255.0, b + 55.0 * border_band)
 
-            dist_bowl = math.hypot(nx + 0.06, ny - 0.16)
-            d_bowl_ring = max(dist_bowl - 0.36, 0.17 - dist_bowl)
-            d_stem = sdf_rounded_box(nx - 0.205, ny - 0.0, 0.095, 0.52, 0.06)
+            def sdf_seg(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+                pax, pay = px - ax, py - ay
+                bax, bay = bx - ax, by - ay
+                h = clamp((pax * bax + pay * bay) / (bax * bax + bay * bay))
+                return math.hypot(pax - bax * h, pay - bay * h)
 
-            d_glyph = min(d_bowl_ring, d_stem)
+            stroke = 0.095
+            d_left = sdf_seg(nx, ny, -0.40, 0.42, -0.40, -0.42) - stroke
+            d_right = sdf_seg(nx, ny, 0.40, 0.42, 0.40, -0.42) - stroke
+            d_diag_l = sdf_seg(nx, ny, -0.40, -0.42, 0.0, 0.14) - stroke
+            d_diag_r = sdf_seg(nx, ny, 0.40, -0.42, 0.0, 0.14) - stroke
+            d_glyph = min(d_left, d_right, d_diag_l, d_diag_r)
             alpha_glyph = 1.0 - smoothstep(-aa, aa, d_glyph)
 
             fr = r * (1.0 - alpha_glyph) + 255.0 * alpha_glyph
@@ -170,7 +177,7 @@ def generate_windows_ico(out_path: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate Drift app icons")
+    parser = argparse.ArgumentParser(description="Generate MeshDesk app icons")
     parser.add_argument("--macos-icns", help="Output .icns file path")
     parser.add_argument("--windows-ico", help="Output .ico file path")
     args = parser.parse_args()

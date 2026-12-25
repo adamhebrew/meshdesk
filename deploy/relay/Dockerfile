@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for self-hosted drift-relay (iroh-relay + B/S Web Admin Console)
+# Multi-stage Dockerfile for self-hosted meshdesk-relay (iroh-relay + B/S Web Admin Console)
 FROM rust:1.91-bookworm AS builder
 
 RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /out

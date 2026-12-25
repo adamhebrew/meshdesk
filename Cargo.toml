@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/drift-proto",
-    "crates/drift-transport",
-    "crates/drift-media",
-    "crates/drift",
+    "crates/meshdesk-proto",
+    "crates/meshdesk-transport",
+    "crates/meshdesk-media",
+    "crates/meshdesk",
 ]
 
 [workspace.package]
@@ -32,9 +32,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xcap = "0.10"
 
-drift-proto = { path = "crates/drift-proto" }
-drift-transport = { path = "crates/drift-transport" }
-drift-media = { path = "crates/drift-media" }
+meshdesk-proto = { path = "crates/meshdesk-proto" }
+meshdesk-transport = { path = "crates/meshdesk-transport" }
+meshdesk-media = { path = "crates/meshdesk-media" }
 
 [profile.release]
 lto = "thin"

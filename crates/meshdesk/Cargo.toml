@@ -1,11 +1,11 @@
 [package]
-name = "drift"
+name = "meshdesk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "drift"
+name = "meshdesk"
 path = "src/main.rs"
 
 [dependencies]
@@ -13,9 +13,9 @@ anyhow.workspace = true
 arboard.workspace = true
 bytes.workspace = true
 clap.workspace = true
-drift-media.workspace = true
-drift-proto.workspace = true
-drift-transport.workspace = true
+meshdesk-media.workspace = true
+meshdesk-proto.workspace = true
+meshdesk-transport.workspace = true
 eframe.workspace = true
 iroh.workspace = true
 minifb.workspace = true

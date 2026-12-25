@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use arboard::Clipboard;
-use drift_proto::MAX_CLIPBOARD_BYTES;
+use meshdesk_proto::MAX_CLIPBOARD_BYTES;
 
 /// 带回环抑制的跨平台剪贴板同步器（Windows / macOS）。
 /// 写入远端文本时会记录最近同步值，避免本地轮询线程把同一段文本再反弹回对端。

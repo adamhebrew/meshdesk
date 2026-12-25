@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
-use drift_proto::AUDIO_CODEC_ADPCM_IMA;
+use meshdesk_proto::AUDIO_CODEC_ADPCM_IMA;
 use tracing::{debug, info, warn};
 
 /// 标准 IMA ADPCM 步长表（89 项）。
@@ -289,7 +289,7 @@ pub fn spawn_audio_capture_thread(
     let (pkt_tx, pkt_rx) = mpsc::sync_channel::<EncodedAudioPacket>(32);
 
     std::thread::Builder::new()
-        .name("drift-audio-capture".to_string())
+        .name("meshdesk-audio-capture".to_string())
         .spawn(move || {
             let (device, sample_format, config, source_kind) =
                 match select_capture_device_and_config() {
@@ -415,7 +415,7 @@ pub fn spawn_audio_playback_thread(
     let (init_tx, init_rx) = mpsc::channel::<Result<Arc<AudioRingBuffer>>>();
 
     std::thread::Builder::new()
-        .name("drift-audio-playback".to_string())
+        .name("meshdesk-audio-playback".to_string())
         .spawn(move || {
             let host = cpal::default_host();
             let Some(device) = host.default_output_device() else {

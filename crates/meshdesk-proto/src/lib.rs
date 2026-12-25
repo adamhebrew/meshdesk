@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 远控桌面控制与视频流 ALPN，在 QUIC TLS 握手阶段协商。
-pub const ALPN: &[u8] = b"/drift/v1";
+pub const ALPN: &[u8] = b"/meshdesk/v1";
 
 /// 独立文件传输协议 ALPN（与画面/输入彻底隔离，避免大文件阻塞桌面帧）。
-pub const ALPN_FILE: &[u8] = b"/drift/file/v1";
+pub const ALPN_FILE: &[u8] = b"/meshdesk/file/v1";
 
 /// 独立实时音频流协议 ALPN（与视频/文件彻底隔离，避免关键帧或大文件引起音频卡顿）。
-pub const ALPN_AUDIO: &[u8] = b"/drift/audio/v1";
+pub const ALPN_AUDIO: &[u8] = b"/meshdesk/audio/v1";
 
 /// 文件传输流分块大小（64 KiB）。
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;

@@ -1,10 +1,10 @@
-; Drift Windows 安装程序脚本 (Inno Setup 6)
+; MeshDesk Windows 安装程序脚本 (Inno Setup 6)
 ; 通过 /DTargetArch=x86_64|arm64 同时支持 Windows x86_64 与 ARM64 原生安装包
 
-#define MyAppName "Drift"
+#define MyAppName "MeshDesk"
 #define MyAppVersion "0.1.0"
-#define MyAppPublisher "Drift Remote"
-#define MyAppExeName "drift.exe"
+#define MyAppPublisher "MeshDesk Remote"
+#define MyAppExeName "meshdesk.exe"
 
 #ifndef TargetArch
   #define TargetArch "x86_64"
@@ -14,12 +14,12 @@
   #define RustTarget "aarch64-pc-windows-msvc"
   #define ArchAllowed "arm64"
   #define Arch64Bit "arm64"
-  #define InstallerName "Drift-Setup-windows-arm64"
+  #define InstallerName "MeshDesk-Setup-windows-arm64"
 #else
   #define RustTarget "x86_64-pc-windows-msvc"
   #define ArchAllowed "x64compatible"
   #define Arch64Bit "x64compatible"
-  #define InstallerName "Drift-Setup-windows-x86_64"
+  #define InstallerName "MeshDesk-Setup-windows-x86_64"
 #endif
 
 [Setup]
@@ -37,7 +37,7 @@ PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist
 OutputBaseFilename={#InstallerName}
-SetupIconFile=..\..\dist\Drift.ico
+SetupIconFile=..\..\dist\MeshDesk.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
 SolidCompression=yes
@@ -52,13 +52,13 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\..\target\{#RustTarget}\release\drift.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\dist\Drift.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\drift.toml.example"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\{#RustTarget}\release\meshdesk.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\MeshDesk.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\meshdesk.toml.example"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\Drift.ico"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\Drift.ico"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\MeshDesk.ico"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\MeshDesk.ico"; Tasks: desktopicon
 Name: "{autoprograms}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 
 [Run]

@@ -9,17 +9,17 @@
         <string>zh_CN</string>
     </array>
     <key>CFBundleDisplayName</key>
-    <string>Drift</string>
+    <string>MeshDesk</string>
     <key>CFBundleExecutable</key>
-    <string>drift</string>
+    <string>meshdesk</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.drift.remote</string>
+    <string>com.meshdesk.remote</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Drift</string>
+    <string>MeshDesk</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -33,10 +33,10 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Drift 需要屏幕录制权限以在作为被控端时共享本机桌面画面。</string>
+    <string>MeshDesk 需要屏幕录制权限以在作为被控端时共享本机桌面画面。</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Drift 需要音频输入权限以在作为被控端时回传本机声音。</string>
+    <string>MeshDesk 需要音频输入权限以在作为被控端时回传本机声音。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Drift 需要本地网络权限以实现局域网 P2P 直连打洞。</string>
+    <string>MeshDesk 需要本地网络权限以实现局域网 P2P 直连打洞。</string>
 </dict>
 </plist>

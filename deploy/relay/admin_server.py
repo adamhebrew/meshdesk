@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-drift-relay B/S Web Management Console & Process Supervisor
+meshdesk-relay B/S Web Management Console & Process Supervisor
 Pure Python 3 stdlib (zero external dependencies).
 """
 
@@ -41,7 +41,7 @@ def load_ui_html() -> bytes:
     for p in UI_CANDIDATES:
         if p.is_file():
             return p.read_bytes()
-    return b"<h1>drift-relay admin UI missing</h1>"
+    return b"<h1>meshdesk-relay admin UI missing</h1>"
 
 
 def is_tls_mode() -> bool:
@@ -242,7 +242,7 @@ class RelaySupervisor:
             "published_url": pub_url,
             "config_path": str(CONFIG_PATH),
             "editable_config": is_tls_mode(),
-            "drift_toml_snippet": snippet,
+            "meshdesk_toml_snippet": snippet,
             "allowlist": cfg["allowlist"],
             "enable_quic_addr_discovery": cfg["enable_quic_addr_discovery"],
             "rx_bytes_per_second": cfg["rx_bytes_per_second"],
@@ -259,7 +259,7 @@ UI_HTML_BYTES = load_ui_html()
 
 
 class AdminHandler(BaseHTTPRequestHandler):
-    server_version = "drift-relay-admin/0.1.0"
+    server_version = "meshdesk-relay-admin/0.1.0"
 
     def log_message(self, format: str, *args) -> None:
         return

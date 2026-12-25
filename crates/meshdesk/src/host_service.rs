@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use arboard::Clipboard;
 use bytes::Bytes;
-use drift_media::{
+use meshdesk_media::{
     abr::AdaptiveController,
     audio::{EncodedAudioPacket, spawn_audio_capture_thread},
     capture::ScreenCapturer,
@@ -17,13 +17,13 @@ use drift_media::{
     freshness::FreshnessSlot,
     input::InputInjector,
 };
-use drift_proto::{
+use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
     AudioStartResponse, CODEC_H264, ControlMessage, Crc32, FILE_CHUNK_SIZE, FLAG_KEYFRAME,
     FileRequest, FileResponse, InputEvent, RemoteFileEntry, VideoFrameHeader, constant_time_eq,
     read_frame, write_audio_frame, write_frame, write_video_frame,
 };
-use drift_transport::{
+use meshdesk_transport::{
     config::{AppConfig, resolve_data_path},
     format_ticket,
     identity::parse_endpoint_id,
@@ -76,7 +76,7 @@ impl HostRuntimeConfig {
             transfer_dir: Arc::new(resolve_data_path(
                 hp.transfer_dir
                     .as_deref()
-                    .unwrap_or_else(|| std::path::Path::new("drift-shared")),
+                    .unwrap_or_else(|| std::path::Path::new("meshdesk-shared")),
             )),
             enable_file_transfer: hp.file_transfer.unwrap_or(true),
             allow_input: hp.allow_input.unwrap_or(true),
@@ -117,7 +117,7 @@ pub fn print_host_banner(
 
     println!("============================================================");
     println!(
-        "drift ready [{mode_label}] ({}/{})",
+        "meshdesk ready [{mode_label}] ({}/{})",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -128,7 +128,7 @@ pub fn print_host_banner(
         println!("Relay Mode  : default (n0 public)");
     }
     if cfg.allow_peers.is_empty() {
-        println!("Allowlist   : open (use --allow-peer <ID> or Drift Desktop UI to restrict)");
+        println!("Allowlist   : open (use --allow-peer <ID> or MeshDesk Desktop UI to restrict)");
     } else {
         println!("Allowlist   : {} peer(s)", cfg.allow_peers.len());
     }
@@ -137,7 +137,7 @@ pub fn print_host_banner(
         if cfg.access_token.is_some() {
             "enabled"
         } else {
-            "disabled (use --access-token or Drift Desktop UI to require passphrase)"
+            "disabled (use --access-token or MeshDesk Desktop UI to require passphrase)"
         }
     );
     println!(
@@ -329,7 +329,7 @@ impl ProtocolHandler for SessionHandler {
                         let clip_state = Arc::clone(&clipboard_state);
                         let clip_tx = ctrl_tx.clone();
                         std::thread::Builder::new()
-                            .name("drift-host-clipboard".to_string())
+                            .name("meshdesk-host-clipboard".to_string())
                             .spawn(move || {
                                 let mut clipboard = match Clipboard::new() {
                                     Ok(c) => c,
@@ -410,7 +410,7 @@ impl ProtocolHandler for SessionHandler {
                         let (tx, rx) = mpsc::sync_channel::<InputCommand>(256);
                         input_tx = Some(tx);
                         std::thread::Builder::new()
-                            .name("drift-input-injector".to_string())
+                            .name("meshdesk-input-injector".to_string())
                             .spawn(move || {
                                 let mut injector = match InputInjector::new(screen_w, screen_h) {
                                     Ok(inj) => inj,
@@ -456,7 +456,7 @@ impl ProtocolHandler for SessionHandler {
                     let cap_max_w = Arc::clone(&active_max_width);
 
                     std::thread::Builder::new()
-                        .name("drift-capture-encode".to_string())
+                        .name("meshdesk-capture-encode".to_string())
                         .spawn(move || {
                             let mut capturer = match ScreenCapturer::by_index(mon_idx) {
                                 Ok(c) => c,
@@ -690,7 +690,7 @@ impl ProtocolHandler for SessionHandler {
     }
 }
 
-/// 独立 QUIC 文件传输协议处理器（ALPN = `/drift/file/v1`）。
+/// 独立 QUIC 文件传输协议处理器（ALPN = `/meshdesk/file/v1`）。
 #[derive(Debug, Clone)]
 struct FileTransferHandler {
     cfg: Arc<RwLock<HostRuntimeConfig>>,
@@ -771,7 +771,7 @@ impl ProtocolHandler for FileTransferHandler {
                                 if let Ok(meta) = entry.metadata().await {
                                     if meta.is_file() {
                                         let name = entry.file_name().to_string_lossy().to_string();
-                                        if !name.ends_with(".drift.part") {
+                                        if !name.ends_with(".meshdesk.part") {
                                             files.push(RemoteFileEntry {
                                                 name,
                                                 size: meta.len(),
@@ -827,7 +827,7 @@ impl ProtocolHandler for FileTransferHandler {
                 }
 
                 let final_path = snap.transfer_dir.join(&safe_name);
-                let part_path = snap.transfer_dir.join(format!("{safe_name}.drift.part"));
+                let part_path = snap.transfer_dir.join(format!("{safe_name}.meshdesk.part"));
 
                 let mut file = match tokio::fs::File::create(&part_path).await {
                     Ok(f) => f,
@@ -1040,7 +1040,7 @@ impl ProtocolHandler for FileTransferHandler {
     }
 }
 
-/// 独立 QUIC 实时音频流协议处理器（ALPN = `/drift/audio/v1`）。
+/// 独立 QUIC 实时音频流协议处理器（ALPN = `/meshdesk/audio/v1`）。
 #[derive(Debug, Clone)]
 struct AudioHandler {
     cfg: Arc<RwLock<HostRuntimeConfig>>,

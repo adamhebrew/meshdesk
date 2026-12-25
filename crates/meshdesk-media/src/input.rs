@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow};
-use drift_proto::{InputEvent, KeyCode, MouseButtonKind};
+use meshdesk_proto::{InputEvent, KeyCode, MouseButtonKind};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
 /// 基于 `enigo` 的跨平台键鼠输入注入器（Windows / macOS）。

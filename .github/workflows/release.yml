@@ -29,11 +29,11 @@ jobs:
           - arch: x86_64
             runner: windows-latest
             rust_target: x86_64-pc-windows-msvc
-            artifact: Drift-Setup-windows-x86_64.exe
+            artifact: MeshDesk-Setup-windows-x86_64.exe
           - arch: arm64
             runner: windows-11-arm
             rust_target: aarch64-pc-windows-msvc
-            artifact: Drift-Setup-windows-arm64.exe
+            artifact: MeshDesk-Setup-windows-arm64.exe
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -48,19 +48,19 @@ jobs:
         with:
           key: windows-${{ matrix.arch }}
 
-      - name: Build unified drift (${{ matrix.rust_target }})
-        run: cargo build --release --target ${{ matrix.rust_target }} -p drift
+      - name: Build unified meshdesk (${{ matrix.rust_target }})
+        run: cargo build --release --target ${{ matrix.rust_target }} -p meshdesk
 
       - name: Generate Windows app icon (.ico)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           if (Get-Command python -ErrorAction SilentlyContinue) {
-            python packaging/generate_icons.py --windows-ico dist/Drift.ico
+            python packaging/generate_icons.py --windows-ico dist/MeshDesk.ico
           } elseif (Get-Command python3 -ErrorAction SilentlyContinue) {
-            python3 packaging/generate_icons.py --windows-ico dist/Drift.ico
+            python3 packaging/generate_icons.py --windows-ico dist/MeshDesk.ico
           } else {
-            py -3 packaging/generate_icons.py --windows-ico dist/Drift.ico
+            py -3 packaging/generate_icons.py --windows-ico dist/MeshDesk.ico
           }
 
       - name: Build Windows installer (.exe via Inno Setup 6)
@@ -84,7 +84,7 @@ jobs:
           if (-not $iscc) {
             throw "Inno Setup 6 ISCC.exe not found"
           }
-          & $iscc "/DTargetArch=${{ matrix.arch }}" "packaging\windows\drift.iss"
+          & $iscc "/DTargetArch=${{ matrix.arch }}" "packaging\windows\meshdesk.iss"
           if (-not (Test-Path "dist\${{ matrix.artifact }}")) {
             throw "Expected Windows installer dist\${{ matrix.artifact }} not found"
           }
@@ -110,32 +110,32 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build unified drift
-        run: cargo build --release --target aarch64-apple-darwin -p drift
+      - name: Build unified meshdesk
+        run: cargo build --release --target aarch64-apple-darwin -p meshdesk
 
-      - name: Package Drift.app and create .dmg
+      - name: Package MeshDesk.app and create .dmg
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist/dmg-root/Drift.app/Contents/MacOS
-          mkdir -p dist/dmg-root/Drift.app/Contents/Resources
+          mkdir -p dist/dmg-root/MeshDesk.app/Contents/MacOS
+          mkdir -p dist/dmg-root/MeshDesk.app/Contents/Resources
 
-          python3 packaging/generate_icons.py --macos-icns dist/dmg-root/Drift.app/Contents/Resources/AppIcon.icns
+          python3 packaging/generate_icons.py --macos-icns dist/dmg-root/MeshDesk.app/Contents/Resources/AppIcon.icns
 
-          cp packaging/macos/Info.plist dist/dmg-root/Drift.app/Contents/Info.plist
-          cp target/aarch64-apple-darwin/release/drift dist/dmg-root/Drift.app/Contents/MacOS/drift
-          chmod +x dist/dmg-root/Drift.app/Contents/MacOS/drift
+          cp packaging/macos/Info.plist dist/dmg-root/MeshDesk.app/Contents/Info.plist
+          cp target/aarch64-apple-darwin/release/meshdesk dist/dmg-root/MeshDesk.app/Contents/MacOS/meshdesk
+          chmod +x dist/dmg-root/MeshDesk.app/Contents/MacOS/meshdesk
 
-          codesign --force --deep --sign - dist/dmg-root/Drift.app
+          codesign --force --deep --sign - dist/dmg-root/MeshDesk.app
 
           ln -s /Applications dist/dmg-root/Applications
-          hdiutil create -volname "Drift" -srcfolder dist/dmg-root -ov -format UDZO dist/Drift-macos-arm64.dmg
+          hdiutil create -volname "MeshDesk" -srcfolder dist/dmg-root -ov -format UDZO dist/MeshDesk-macos-arm64.dmg
 
       - name: Upload macOS installer (.dmg)
         uses: actions/upload-artifact@v7
         with:
-          name: Drift-macos-arm64.dmg
-          path: dist/Drift-macos-arm64.dmg
+          name: MeshDesk-macos-arm64.dmg
+          path: dist/MeshDesk-macos-arm64.dmg
 
   build-linux-relay-container:
     name: Build & Push Linux Relay Container (GHCR)
@@ -158,7 +158,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/drift-relay
+          images: ghcr.io/${{ github.repository_owner }}/meshdesk-relay
           tags: |
             type=ref,event=tag
             type=raw,value=latest,enable={{is_default_branch}}
@@ -180,16 +180,16 @@ jobs:
       - name: Package Linux relay deployment config
         run: |
           python3 deploy/relay/build_standalone_compose.py
-          mkdir -p dist/drift-relay-deploy/admin_ui
-          cp deploy/relay/Dockerfile dist/drift-relay-deploy/
-          cp deploy/relay/entrypoint.sh dist/drift-relay-deploy/
-          cp deploy/relay/admin_server.py dist/drift-relay-deploy/
-          cp deploy/relay/admin_ui/index.html dist/drift-relay-deploy/admin_ui/
-          cp deploy/relay/docker-compose.yml dist/drift-relay-deploy/
-          cp deploy/relay/.env.example dist/drift-relay-deploy/
-          cp deploy/relay/relay.toml.example dist/drift-relay-deploy/
-          cp deploy/relay/drift-relay.service dist/drift-relay-deploy/
-          tar -C dist -czf drift-relay-deploy.tar.gz drift-relay-deploy
+          mkdir -p dist/meshdesk-relay-deploy/admin_ui
+          cp deploy/relay/Dockerfile dist/meshdesk-relay-deploy/
+          cp deploy/relay/entrypoint.sh dist/meshdesk-relay-deploy/
+          cp deploy/relay/admin_server.py dist/meshdesk-relay-deploy/
+          cp deploy/relay/admin_ui/index.html dist/meshdesk-relay-deploy/admin_ui/
+          cp deploy/relay/docker-compose.yml dist/meshdesk-relay-deploy/
+          cp deploy/relay/.env.example dist/meshdesk-relay-deploy/
+          cp deploy/relay/relay.toml.example dist/meshdesk-relay-deploy/
+          cp deploy/relay/meshdesk-relay.service dist/meshdesk-relay-deploy/
+          tar -C dist -czf meshdesk-relay-deploy.tar.gz meshdesk-relay-deploy
 
       - name: Upload standalone Linux relay docker-compose.yml
         uses: actions/upload-artifact@v7
@@ -200,8 +200,8 @@ jobs:
       - name: Upload Linux relay deploy config
         uses: actions/upload-artifact@v7
         with:
-          name: drift-relay-deploy.tar.gz
-          path: drift-relay-deploy.tar.gz
+          name: meshdesk-relay-deploy.tar.gz
+          path: meshdesk-relay-deploy.tar.gz
 
   release:
     name: Publish GitHub Release

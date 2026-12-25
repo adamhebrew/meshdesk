@@ -1,17 +1,17 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use drift_transport::config::default_data_dir;
+use meshdesk_transport::config::default_data_dir;
 use serde::Serialize;
 
 #[cfg(target_os = "windows")]
-const WINDOWS_TASK_NAME: &str = "DriftHostAutoStart";
+const WINDOWS_TASK_NAME: &str = "MeshDeskHostAutoStart";
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(target_os = "macos")]
-const MACOS_LABEL: &str = "com.drift.host";
+const MACOS_LABEL: &str = "com.meshdesk.host";
 
 /// 结构化开机后台自启状态（供 CLI 与内置 Web 控制台共用）。
 #[derive(Debug, Clone, Serialize)]
@@ -132,7 +132,7 @@ fn install_windows(
          $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
          $Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; \
          $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; \
-         Register-ScheduledTask -TaskName '{}' -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Description 'Drift remote desktop host autostart' -Force | Out-Null; \
+         Register-ScheduledTask -TaskName '{}' -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Description 'MeshDesk remote desktop host autostart' -Force | Out-Null; \
          Start-ScheduledTask -TaskName '{}'",
         ps_escape(&exe.display().to_string()),
         ps_escape(&args),
@@ -145,7 +145,7 @@ fn install_windows(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!(
-            "注册 Windows 后台自启任务失败（请确认以【管理员身份】运行 Drift）：\n{}",
+            "注册 Windows 后台自启任务失败（请确认以【管理员身份】运行 MeshDesk）：\n{}",
             stderr.trim()
         );
     }
@@ -224,7 +224,7 @@ fn macos_paths() -> Result<(PathBuf, PathBuf)> {
         .join("Library")
         .join("LaunchAgents")
         .join(format!("{MACOS_LABEL}.plist"));
-    let log_dir = home_dir.join("Library").join("Logs").join("drift");
+    let log_dir = home_dir.join("Library").join("Logs").join("meshdesk");
     Ok((plist_path, log_dir))
 }
 
@@ -262,8 +262,8 @@ fn install_macos(
         ));
     }
 
-    let out_log = log_dir.join("drift-host.out.log");
-    let err_log = log_dir.join("drift-host.err.log");
+    let out_log = log_dir.join("meshdesk-host.out.log");
+    let err_log = log_dir.join("meshdesk-host.err.log");
 
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
