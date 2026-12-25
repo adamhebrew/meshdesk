@@ -379,17 +379,17 @@ fn build_visuals(dark: bool) -> egui::Visuals {
     };
     visuals.code_bg_color = p.code_bg;
     visuals.selection.bg_fill = p.accent;
-    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.window_corner_radius = egui::CornerRadius::same(12);
-    visuals.window_stroke = egui::Stroke::new(1.0, p.border);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     visuals.slider_trailing_fill = true;
 
     let r_btn = egui::CornerRadius::same(7);
     visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
     visuals.widgets.noninteractive.bg_fill = p.card_bg;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.border_subtle);
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border_subtle);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
 
     visuals.widgets.inactive.corner_radius = r_btn;
     visuals.widgets.inactive.bg_fill = if dark {
@@ -398,8 +398,8 @@ fn build_visuals(dark: bool) -> egui::Visuals {
         egui::Color32::from_rgb(248, 250, 252)
     };
     visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, p.border);
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
 
     visuals.widgets.hovered.corner_radius = r_btn;
     visuals.widgets.hovered.bg_fill = if dark {
@@ -408,20 +408,20 @@ fn build_visuals(dark: bool) -> egui::Visuals {
         egui::Color32::from_rgb(236, 242, 249)
     };
     visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, p.accent);
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
 
     visuals.widgets.active.corner_radius = r_btn;
     visuals.widgets.active.bg_fill = p.accent;
     visuals.widgets.active.weak_bg_fill = p.accent;
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, p.accent);
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5, egui::Color32::WHITE);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
 
     visuals.widgets.open.corner_radius = r_btn;
     visuals.widgets.open.bg_fill = visuals.widgets.hovered.bg_fill;
     visuals.widgets.open.weak_bg_fill = visuals.widgets.hovered.bg_fill;
-    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, p.accent);
-    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
     visuals
 }
 
@@ -455,7 +455,7 @@ fn card_frame(ui: &egui::Ui, p: UiPalette) -> egui::Frame {
     };
     egui::Frame::group(ui.style())
         .fill(p.card_bg)
-        .stroke(egui::Stroke::new(1.0, p.border))
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
         .corner_radius(egui::CornerRadius::same(11))
         .shadow(shadow)
         .outer_margin(egui::Margin {
@@ -470,7 +470,7 @@ fn card_frame(ui: &egui::Ui, p: UiPalette) -> egui::Frame {
 fn subtle_card_frame(ui: &egui::Ui, p: UiPalette) -> egui::Frame {
     egui::Frame::group(ui.style())
         .fill(p.card_alt_bg)
-        .stroke(egui::Stroke::new(1.0, p.border_subtle))
+        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(12, 10))
 }
@@ -549,7 +549,7 @@ fn draw_brand_emblem(ui: &mut egui::Ui, p: UiPalette) {
     let cx = rect.center().x;
     let mid_y = rect.center().y + 1.5;
 
-    let stroke = egui::Stroke::new(2.6, egui::Color32::WHITE);
+    let stroke = egui::Stroke::new(2.6_f32, egui::Color32::WHITE);
     let p_bl = egui::pos2(l, b);
     let p_tl = egui::pos2(l, t);
     let p_mid = egui::pos2(cx, mid_y);
@@ -1574,7 +1574,7 @@ impl MeshDeskApp {
             .frame(
                 egui::Frame::group(ctx.style().as_ref())
                     .fill(p.sidebar_bg)
-                    .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(egui::Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
@@ -1681,7 +1681,7 @@ impl MeshDeskApp {
             .frame(
                 egui::Frame::group(ctx.style().as_ref())
                     .fill(p.card_bg)
-                    .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
                     .inner_margin(egui::Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
@@ -1801,7 +1801,7 @@ impl MeshDeskApp {
                 .frame(
                     egui::Frame::group(ctx.style().as_ref())
                         .fill(bg)
-                        .stroke(egui::Stroke::new(1.0, fg))
+                        .stroke(egui::Stroke::new(1.0_f32, fg))
                         .inner_margin(egui::Margin::symmetric(16, 7)),
                 )
                 .show(ctx, |ui| {
@@ -3292,7 +3292,7 @@ impl MeshDeskApp {
                     && self.client_bitrate_kbps == br;
                 let mut frame = card_frame(&cols[idx], p);
                 if active {
-                    frame = frame.stroke(egui::Stroke::new(1.5, p.accent));
+                    frame = frame.stroke(egui::Stroke::new(1.5_f32, p.accent));
                 }
                 frame.show(&mut cols[idx], |ui| {
                     ui.set_width(ui.available_width());
@@ -3575,7 +3575,7 @@ impl MeshDeskApp {
 
         // Danger Zone: One-Click Uninstall & Complete Cleanup Card
         card_frame(ui, p)
-            .stroke(egui::Stroke::new(1.0, p.danger))
+            .stroke(egui::Stroke::new(1.0_f32, p.danger))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -3616,7 +3616,7 @@ impl MeshDeskApp {
                 } else {
                     egui::Frame::group(ui.style())
                         .fill(p.danger_soft)
-                        .stroke(egui::Stroke::new(1.0, p.danger))
+                        .stroke(egui::Stroke::new(1.0_f32, p.danger))
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
@@ -3698,7 +3698,7 @@ impl MeshDeskApp {
             ui.add_space(8.0);
             egui::Frame::group(ui.style())
                 .fill(p.code_bg)
-                .stroke(egui::Stroke::new(1.0, p.border))
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {

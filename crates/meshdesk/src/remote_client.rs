@@ -13,7 +13,7 @@ use meshdesk_proto::{
     ALPN, ALPN_FILE, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, read_frame,
     write_frame,
 };
-use meshdesk_transport::path::{ActivePathSnapshot, inspect_active_path};
+use meshdesk_transport::path::{PathSnapshot, inspect_active_path};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -39,7 +39,7 @@ pub struct RemoteFileItem {
 pub struct RemoteDirListing {
     pub dir: String,
     pub files: Vec<RemoteFileItem>,
-    pub path: ActivePathSnapshot,
+    pub path: PathSnapshot,
 }
 
 /// 上传或下载过程中的实时进度快照。
@@ -67,7 +67,7 @@ pub struct TransferReceipt {
     pub bytes: u64,
     pub crc32: u32,
     pub elapsed: Duration,
-    pub path: ActivePathSnapshot,
+    pub path: PathSnapshot,
 }
 
 /// 单次连通性探测样本。
@@ -76,13 +76,13 @@ pub struct ProbeSample {
     pub seq: u64,
     pub payload: String,
     pub rtt: Duration,
-    pub path: ActivePathSnapshot,
+    pub path: PathSnapshot,
     pub host_note: String,
 }
 
 /// 复用同一条 QUIC 控制连接与双向流的持续探测会话，用于观测 NAT 打洞升级（Relay -> Direct）。
 pub trait ProbeSession: Send {
-    fn initial_path(&self) -> ActivePathSnapshot;
+    fn initial_path(&self) -> PathSnapshot;
     fn ping<'a>(&'a mut self, payload: &'a str) -> BoxFuture<'a, Result<ProbeSample>>;
     fn close(self: Box<Self>) -> BoxFuture<'static, ()>;
 }
@@ -144,13 +144,13 @@ struct IrohProbeSession {
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
-    initial_path: ActivePathSnapshot,
+    initial_path: PathSnapshot,
     timeout: Option<Duration>,
     next_seq: u64,
 }
 
 impl ProbeSession for IrohProbeSession {
-    fn initial_path(&self) -> ActivePathSnapshot {
+    fn initial_path(&self) -> PathSnapshot {
         self.initial_path.clone()
     }
 
