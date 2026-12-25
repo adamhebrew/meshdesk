@@ -1,5 +1,6 @@
-# meshdesk 统一配置文件模板（复制为 meshdesk.toml 放到程序同目录即可免参数启动）
-# 命令行参数优先级高于本配置文件。
+# meshdesk 统一配置文件模板
+# 默认读写系统应用数据目录（macOS: ~/Library/Application Support/MeshDesk/meshdesk.toml；Windows: %APPDATA%\MeshDesk\meshdesk.toml）；
+# 若当前工作目录存在 ./meshdesk.toml 也会优先加载。命令行参数优先级高于本配置文件。
 
 # ================= 公共配置（本机被控与主控共用） =================
 # 自建 Linux iroh-relay 地址（替换为中继容器日志输出的发布地址）
@@ -18,7 +19,7 @@ allow_peers = []
 # 文件传输共享目录（上传与下载严格限制在该目录内）
 transfer_dir = "meshdesk-shared"
 file_transfer = true
-# 磁盘配额上限（MiB）：单文件上传上限 256 MiB，共享目录总容量上限 1024 MiB
+# 磁盘配额上限（MiB）：单文件上传 1..=4096（默认 256），共享目录总容量 16..=16384（默认 1024）
 max_upload_file_mb = 256
 max_transfer_dir_mb = 1024
 monitor = 0
@@ -29,10 +30,11 @@ audio = true
 
 # ================= 主控连接配置 =================
 [client]
-# 留空时运行 meshdesk 默认进入【纯被控守护模式】；
-# 填写远端 Endpoint ID 后，运行 meshdesk 将同时开启【本机被控服务 + 远控窗口】
+# 留空时运行 meshdesk 默认打开【原生桌面控制台 + 本机被控】（传 --host-only 进入静默后台被控）；
+# 填写远端 Endpoint ID 后，运行 meshdesk 将直接打开【本机被控服务 + 远控窗口】
 # peer_id = "<REMOTE_ENDPOINT_ID>"
 max_width = 1280
+# 目标帧率 5..=60（默认 30）
 fps = 30
 bitrate_kbps = 4000
 monitor = 0
@@ -40,5 +42,5 @@ view_only = false
 clipboard = true
 audio = true
 auto_reconnect = true
-# 截图目录磁盘配额上限（MiB，超限时自动清理最旧截图）
+# 截图目录磁盘配额上限（MiB），范围 10..=4096（默认 100，超限时自动清理最旧截图）
 max_screenshots_mb = 100

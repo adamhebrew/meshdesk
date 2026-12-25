@@ -1,29 +1,44 @@
-# meshdesk
+# MeshDesk
 
-基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的**自托管、低延迟跨平台远程桌面工具**。  
-采用清晰的**端侧纯原生 C/S + 中继 B/S 管理**架构：
-- **控制端 & 被控端（纯原生 C/S 桌面应用，无浏览器/无本地 Web 服务）**：**macOS（Apple Silicon）提供 `.dmg` 安装镜像**，**Windows（`x86_64` 与 `ARM64`）均提供 `.exe` 向导式安装程序**；安装后的同一个原生桌面客户端可同时作为**被控端**与**主控端**运行。
-- **Linux 中继服务器（B/S Web 管理台）**：一条 `docker compose up -d --build` 即可同时运行 `iroh-relay` 中继与内置 **B/S 浏览器管理控制台（默认 `:8080`）**，支持在线查看状态、复制端侧发布地址、热更新白名单与限流策略、查看实时日志。
+基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的**自托管、低延迟跨平台远程桌面工具**。
 
----
+`v0.1.0` · `Rust Edition 2024` · `MIT OR Apache-2.0` · `Windows x86_64 / ARM64` · `macOS arm64` · `Linux Relay`
+
+采用**端侧纯原生 C/S + 中继 B/S 管理**架构：
+- **原生桌面端（C/S，无浏览器 / 无本地 Web 服务）**：同一原生应用集成本机被控服务与主控控制台，提供 macOS（Apple Silicon）`.dmg` 镜像与 Windows（`x86_64` / `ARM64`）`.exe` 向导式安装程序。
+- **Linux 中继服务器（B/S 管理台）**：单文件 `docker-compose.yml` 一键部署 `iroh-relay` 与内置中文 Web 管理台（默认 `:8080`），支持状态监控、配置片段一键复制、白名单与限流热重载及实时日志查看。
 
 ## 目录
 
-- [架构与流量路径](#架构与流量路径)
-- [发布产物（v0.1.0）](#发布产物v010)
-- [三分钟快速上手](#三分钟快速上手)
-- [一、Linux 中继服务器（B/S 架构）](#一linux-中继服务器bs-架构)
-- [二、Windows / macOS 原生客户端（C/S 架构）](#二windows--macos-原生客户端cs-架构)
-- [三、快捷键、文件传输与命令行参数](#三快捷键文件传输与命令行参数)
-- [四、Windows / macOS 后台开机自启（应用内置）](#四windows--macos-后台开机自启应用内置)
-- [五、资源占用硬限制（内存 / CPU / 磁盘）](#五资源占用硬限制内存--cpu--磁盘)
-- [六、三层安全加固（强烈建议）](#六三层安全加固强烈建议)
-- [七、常见问题排查](#七常见问题排查)
-- [项目结构与云端编译](#项目结构与云端编译)
+- [核心特性](#核心特性)
+- [架构概览](#架构概览)
+- [快速开始](#快速开始)
+- [部署与安装](#部署与安装)
+  - [Linux 中继服务器（B/S）](#linux-中继服务器bs)
+  - [Windows / macOS 原生客户端（C/S）](#windows--macos-原生客户端cs)
+  - [内置后台开机自启](#内置后台开机自启)
+- [使用指南](#使用指南)
+  - [远控窗口快捷键](#远控窗口快捷键)
+  - [独立 QUIC 文件传输](#独立-quic-文件传输)
+  - [配置文件与命令行参数](#配置文件与命令行参数)
+- [安全与资源治理](#安全与资源治理)
+  - [三层安全加固](#三层安全加固)
+  - [资源占用硬限制](#资源占用硬限制)
+- [常见问题排查](#常见问题排查)
+- [开发与构建](#开发与构建)
+  - [项目结构](#项目结构)
+  - [本地测试与静态检查](#本地测试与静态检查)
+  - [云端编译与发布](#云端编译与发布)
+- [开源协议](#开源协议)
 
----
+## 核心特性
 
-## 架构与流量路径
+- **P2P 优先与加密中继兜底**：默认尝试 QUIC 打洞直连（`DIRECT`），受限网络自动回退自建 TLS 中继（`RELAY`）；全程端到端加密，中继无法解密任何画面、音频、文件或键鼠输入。
+- **多通道 ALPN 隔离**：控制/视频、桌面音频、文件传输分别运行在独立通道，避免大文件或音频抖动阻塞画面帧。
+- **开箱即用的桌面体验**：支持多显示器实时切换、自适应码率（ABR）、静态帧自动降频、双向剪贴板、无损截图、仅观看模式与内置开机后台自启。
+- **严格的安全与资源边界**：内置中继/节点双层白名单、常量时间访问口令校验、RAII 并发许可、共享目录与截图配额治理以及 CPU/内存/磁盘硬限制。
+
+## 架构概览
 
 ```mermaid
 flowchart LR
@@ -42,62 +57,60 @@ flowchart LR
 | :--- | :--- | :--- |
 | `/meshdesk/v1` | 控制信令、键鼠输入、剪贴板、H.264 视频帧 | 控制走双向流，每帧视频走独立单向流，无队头阻塞 |
 | `/meshdesk/audio/v1` | 实时桌面音频回传 | 独立连接与单向流，每 20ms 一包 IMA ADPCM，与画面彻底隔离 |
-| `/meshdesk/file/v1` | 共享目录文件上传/下载/列表 | 独立连接，64 KiB 流式分块 + 端到端 CRC32 校验，不阻塞桌面帧 |
+| `/meshdesk/file/v1` | 共享目录文件上传 / 下载 / 列表 | 独立连接，64 KiB 流式分块 + 端到端 CRC32 校验，不阻塞桌面帧 |
 
----
+> 核心领域术语与架构决策见 [`GLOSSARY.md`](GLOSSARY.md) 与 [`docs/adr/0001-remote-client-seam.md`](docs/adr/0001-remote-client-seam.md)。
 
-## 发布产物与下载地址（`v0.1.0`）
+## 快速开始
+
+### 1. 下载发布产物（`v0.1.0`）
 
 - **Release 总览页**：[https://github.com/adamhebrew/meshdesk/releases/tag/v0.1.0](https://github.com/adamhebrew/meshdesk/releases/tag/v0.1.0)
-- **云端构建进度与临时 Artifacts**（手动触发或推送标签后查看）：[https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml](https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml)
+- **云端构建进度**：[https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml](https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml)
 
-| 平台 / 用途 | 文件名与直链下载 | 架构与说明 |
+| 平台 / 用途 | 文件名与直链 | 说明 |
 | :--- | :--- | :--- |
-| **Windows（`x86_64`）** | [`MeshDesk-Setup-windows-x86_64.exe`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/MeshDesk-Setup-windows-x86_64.exe) | **C/S 原生桌面安装程序**（含开始菜单/桌面快捷方式与卸载程序），双端一体 |
-| **Windows（`ARM64`）** | [`MeshDesk-Setup-windows-arm64.exe`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/MeshDesk-Setup-windows-arm64.exe) | **C/S 原生桌面安装程序**（Windows on ARM 原生编译），双端一体 |
-| **macOS Apple Silicon（M 系列）** | [`MeshDesk-macos-arm64.dmg`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/MeshDesk-macos-arm64.dmg) | **C/S 原生磁盘镜像**，内含 `MeshDesk.app` 与拖入「应用程序」快捷入口，双端一体 |
-| **Linux 中继单文件部署（推荐）** | [`docker-compose.yml`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/docker-compose.yml) | **单文件自包含 Compose**（内嵌 Dockerfile 与 B/S 中文管理台，拉取单文件即可直接 `docker compose up -d --build`） |
-| **Linux 中继容器部署包（`x86_64`）** | [`meshdesk-relay-deploy.tar.gz`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/meshdesk-relay-deploy.tar.gz) | **B/S 中继部署包**（含 `Dockerfile`、`docker-compose.yml`、B/S 管理台 `admin_server.py` 与 `admin_ui/`） |
+| **Windows（`x86_64`）** | [`MeshDesk-Setup-windows-x86_64.exe`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/MeshDesk-Setup-windows-x86_64.exe) | C/S 原生桌面安装程序（含快捷方式与卸载程序），双端一体 |
+| **Windows（`ARM64`）** | [`MeshDesk-Setup-windows-arm64.exe`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/MeshDesk-Setup-windows-arm64.exe) | C/S 原生桌面安装程序（Windows on ARM 原生编译），双端一体 |
+| **macOS Apple Silicon** | [`MeshDesk-macos-arm64.dmg`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/MeshDesk-macos-arm64.dmg) | C/S 原生磁盘镜像，内含 `MeshDesk.app` 与拖入「应用程序」快捷入口 |
+| **Linux 中继单文件（推荐）** | [`docker-compose.yml`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/docker-compose.yml) | 单文件自包含 Compose（内嵌 Dockerfile 与 B/S 中文管理台） |
+| **Linux 中继部署包（`x86_64`）** | [`meshdesk-relay-deploy.tar.gz`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/meshdesk-relay-deploy.tar.gz) | 完整源码部署包（含 `Dockerfile`、`docker-compose.yml`、`admin_server.py` 与 `admin_ui/`） |
 | **校验清单** | [`SHA256SUMS.txt`](https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/SHA256SUMS.txt) | 所有发布产物的 SHA-256 校验值 |
 
-> **提示**：私有仓库在浏览器直接点击上述直链前请先登录 GitHub 账号；若刚推送 `v0.1.0` 标签，待 Actions 全部绿灯完成（约 5–8 分钟）后产物会自动更新到上述链接。
+> **提示**：私有仓库在浏览器打开上述直链前请先登录 GitHub；推送 `v0.1.0` 标签后约 5–8 分钟产物会自动更新。
 
----
+### 2. 三步完成互联
 
-## 三分钟快速上手
+1. **部署 Linux 中继**：在服务器拉取 `docker-compose.yml`，配置 `.env` 后执行 `docker compose up -d --build`，通过 `docker compose logs meshdesk-relay` 获取 `<RELAY_URL>` 与 B/S 管理台口令。
+2. **安装原生客户端**：
+   - **Windows**：按架构运行 `MeshDesk-Setup-windows-x86_64.exe` 或 `MeshDesk-Setup-windows-arm64.exe`，从桌面或开始菜单启动 **MeshDesk**。
+   - **macOS（Apple Silicon）**：打开 `MeshDesk-macos-arm64.dmg`，将 `MeshDesk.app` 拖入 `Applications` 后启动。
+3. **填入中继并连接**：在设备 A、B 的「网络与安全」页填入 `<RELAY_URL>` 保存并重启；复制设备 A 的固定 `Endpoint ID`，在设备 B 的「概览与快捷连接」页粘贴并点击「连接远端桌面」。
 
-1. **部署 Linux 中继（B/S）**：在 Linux 服务器只需拉取单个 `docker-compose.yml`，配置环境变量或 `.env` 后直接执行 `docker compose up -d --build`，通过 `docker compose logs meshdesk-relay` 获取发布的 `<RELAY_URL>` 与 B/S 管理台地址/登录口令。
-2. **安装并打开原生客户端（C/S）**：
-   - **Windows**：按架构双击 `MeshDesk-Setup-windows-x86_64.exe`（Intel/AMD）或 `MeshDesk-Setup-windows-arm64.exe`（ARM64）完成安装，从桌面或开始菜单打开 **MeshDesk** 原生窗口（无黑框、无浏览器依赖）。
-   - **macOS（Apple Silicon）**：打开 `MeshDesk-macos-arm64.dmg`，将 `MeshDesk.app` 拖入 `Applications`，打开 **MeshDesk** 原生窗口。
-3. **填好中继并一键互联**：在设备 A、B 的 MeshDesk 桌面端「网络与安全」填入 `<RELAY_URL>` 保存并重启；复制设备 A 的固定 `Endpoint ID`，在设备 B 的「概览与快捷连接」中粘贴并点击「连接远端桌面」即可发起低延迟远控。
-
-> **macOS 首次打开提示「无法验证开发者」或「已损坏」时**（未购 Apple 商业签名证书的正常系统拦截），在终端执行一次解除隔离即可：
+> **macOS 首次打开提示「无法验证开发者」或「已损坏」**（未购 Apple 商业签名证书的正常系统拦截），在终端执行一次解除隔离即可：
 > ```bash
 > xattr -dr com.apple.quarantine /Applications/MeshDesk.app
 > ```
 
----
+## 部署与安装
 
-## 一、Linux 中继服务器（B/S 架构）
+### Linux 中继服务器（B/S）
 
-中继仅负责节点握手协调与打洞失败时的加密转发，**全程端到端 TLS 加密，中继无法解密任何画面、音频、文件或输入数据**；内置 B/S Web 管理台提供可视化运维能力。
-
-### 1. 放行防火墙端口
-- **TLS 生产模式（推荐）**：域名解析至 VPS 公网 IP，放行 **TCP 80**（Let's Encrypt 证书签发）、**TCP 443**（HTTPS 中继）、**UDP 7842**（QUIC 地址发现）、**TCP 8080**（B/S 管理台，可通过 `RELAY_ADMIN_PORT` 修改或仅限内网/防火墙白名单访问）。
+#### 防火墙端口
+- **TLS 生产模式（推荐）**：域名解析至 VPS 公网 IP，放行 **TCP 80**（Let's Encrypt 签发）、**TCP 443**（HTTPS 中继）、**UDP 7842**（QUIC 地址发现）、**TCP 8080**（B/S 管理台，可通过 `RELAY_ADMIN_PORT` 修改或仅限内网/白名单访问）。
 - **无域名联调模式**：放行 **TCP 3340** 与 **TCP 8080**。
 
-### 2. 单文件拉取 `docker-compose.yml` 直接构建并启动（推荐）
-`docker-compose.yml` 已通过 `dockerfile_inline` 内嵌完整多阶段构建与 B/S 中文管理台，**无需解压压缩包、无需登录私有仓库**，在 Linux 服务器上直接拉取该单文件即可构建运行（要求 Docker Compose v2.17+）：
+#### 单文件拉取并启动（推荐）
+`docker-compose.yml` 已通过 `dockerfile_inline` 内嵌完整多阶段构建与 B/S 中文管理台（要求 Docker Compose v2.17+）：
 
 ```bash
 mkdir -p meshdesk-relay && cd meshdesk-relay
-# 方式 A：从 Release 直接下载（私有仓库可加 -H "Authorization: token <你的GitHub_PAT>"）
+# 私有仓库可附加 -H "Authorization: token <你的GitHub_PAT>"
 curl -fLO https://github.com/adamhebrew/meshdesk/releases/download/v0.1.0/docker-compose.yml
-# 方式 B：或直接将本地/Release 下载的 docker-compose.yml 上传到当前目录
 ```
 
-按场景在同目录创建 `.env`（或直接修改 `docker-compose.yml` 中的 `environment`）：
+在同目录创建 `.env`：
+
 ```bash
 # 场景 1：TLS 生产模式（推荐，自动签发 443 证书）
 cat > .env << 'ENVEOF'
@@ -114,60 +127,67 @@ ENVEOF
 # RELAY_PUBLIC_IP=<VPS公网IP>
 ```
 
-一键构建镜像并后台启动：
+构建并后台启动：
+
 ```bash
 docker compose up -d --build
 docker compose logs -f meshdesk-relay
 ```
 
-> 如需自行修改中继脚本源码，也可下载完整部署包 `meshdesk-relay-deploy.tar.gz` 解压后修改再构建。
+> 如需自行定制中继脚本，可下载 `meshdesk-relay-deploy.tar.gz` 解压修改后再构建。
 
-### 3. B/S 浏览器管理台能力
-在浏览器打开启动日志中打印的管理台地址（`<你的域名或IP>:8080`），输入 `RELAY_ADMIN_TOKEN` 登录后即可：
-- **概览与发布信息**：实时查看 `iroh-relay` 进程状态、PID、运行时长，一键复制 `relay_url` 与 `meshdesk.toml` 配置片段下发给端侧。
-- **白名单与限流在线配置**：可视化增删 `Endpoint ID` 白名单、调整单节点限速与突发带宽、开关 UDP 7842 QUIC 地址发现，点击「保存并重载中继」自动写入 `/app/relay.toml` 并平滑重启中继进程（无需重建容器）。
-- **实时日志与配置预览**：直接在浏览器查看最近 300 行 `iroh-relay` 实时日志（支持关键字筛选）与当前 `relay.toml` 内容。
+#### B/S 浏览器管理台能力
+访问 `<域名或IP>:8080` 并使用 `RELAY_ADMIN_TOKEN` 登录后支持：
+- **概览与发布信息**：查看 `iroh-relay` 状态、PID 与运行时长，一键复制 `relay_url` 与 `meshdesk.toml` 配置片段。
+- **白名单与限流热重载**：可视化增删 `Endpoint ID` 白名单、调整单节点限速与突发带宽、开关 UDP 7842，保存后自动重写 `/app/relay.toml` 并平滑重载中继进程。
+- **实时日志与配置预览**：浏览最近 300 行 `iroh-relay` 日志（支持关键字筛选）与当前 `relay.toml`。
 
----
+### Windows / macOS 原生客户端（C/S）
 
-## 二、Windows / macOS 原生客户端（C/S 架构）
-
-端侧彻底移除浏览器与本地 HTTP 服务，采用纯 Rust 原生桌面 GUI（`eframe/egui` + `minifb` 远控渲染窗口），自动加载系统原生中文字体（macOS `PingFang` / Windows `Microsoft YaHei`），支持深浅色主题切换：
+端侧采用纯 Rust 原生 GUI（`eframe/egui` 控制台 + `minifb` 远控渲染窗口），自动加载系统原生中文字体（macOS `PingFang` / Windows `Microsoft YaHei`），支持深浅色主题切换。
 
 | 运行模式 | 触发方式 | 行为说明 |
 | :--- | :--- | :--- |
-| **原生桌面控制台 + 本机被控（默认双击启动）** | 双击桌面应用或直接运行 | 在同一进程内运行本机被控服务并打开原生桌面控制台，可复制本机 `Endpoint ID`、可视化修改全部配置（保存即热重载）、探测 NAT 延迟、浏览远端文件并一键拉起远控窗口 |
-| **静默无界面被控守护** | 传 `--host-only`（开机自启默认模式） | 纯后台静默运行本机被控服务，不打开任何窗口 |
-| **直接远控窗口（被控 + 主控一体）** | 传 `--peer-id` / `--ticket`，或在 `meshdesk.toml` 填好 `[client].peer_id` | 直接打开远控桌面窗口（默认同时开启本机被控服务，加 `--no-host` 仅作主控） |
+| **原生控制台 + 本机被控（默认）** | 双击应用或无参数运行 | 同进程运行本机被控服务并打开原生控制台，支持复制 `Endpoint ID`、可视化修改配置（保存即热重载）、探测 NAT 延迟、浏览远端文件与一键发起远控 |
+| **静默无界面被控守护** | 传入 `--host-only` | 纯后台静默运行本机被控服务，不打开窗口（开机自启默认模式） |
+| **直接远控窗口（双端一体）** | 传入 `--peer-id` / `--ticket`，或配置 `[client].peer_id` | 直接打开远控窗口，默认同时开启本机被控服务（加 `--no-host` 仅作主控） |
 
-### 应用数据目录（安装版自动适配）
-为兼容只读安装目录（`/Applications/MeshDesk.app` 与 `C:\Program Files\MeshDesk`），配置文件、私钥、共享文件与截图默认保存在系统标准用户数据目录：
+#### 标准应用数据目录
+为兼容只读安装目录（`/Applications/MeshDesk.app` 与 `C:\Program Files\MeshDesk`），配置文件、私钥、共享文件与截图默认存放在系统标准用户数据目录：
 - **macOS**：`~/Library/Application Support/MeshDesk/`（`meshdesk.toml`、`meshdesk.key`、`meshdesk-shared/`、`screenshots/`）
 - **Windows**：`%APPDATA%\MeshDesk\`（`meshdesk.toml`、`meshdesk.key`、`meshdesk-shared\`、`screenshots\`）
 
-> 若当前工作目录已手工放置 `./meshdesk.toml`，仍会自动优先加载以便便携调试。
+> 若当前工作目录存在 `./meshdesk.toml`，仍会自动优先加载以便便携调试。
 
----
+### 内置后台开机自启
 
-## 三、快捷键、文件传输与命令行参数
+内置跨平台图形会话级自启管理（支持屏幕采集与键鼠注入，以 `--host-only` 静默运行并在异常退出时自动拉起）：
+- **图形界面**：在客户端「开机自启与配置」页一键安装或卸载。
+- **命令行**：
+  - **Windows**（管理员 PowerShell）：`& "C:\Program Files\MeshDesk\meshdesk.exe" --install-autostart` / `--autostart-status` / `--uninstall-autostart`
+  - **macOS**（用户级 LaunchAgent）：`/Applications/MeshDesk.app/Contents/MacOS/meshdesk --install-autostart` / `--autostart-status` / `--uninstall-autostart`（日志位于 `~/Library/Logs/meshdesk/`）
 
-### 1. 远控窗口内置快捷键
-所有快捷键均以 **右 Ctrl** 为前缀，避免与远端系统快捷键冲突：
+## 使用指南
+
+### 远控窗口快捷键
+
+所有快捷键以 **右 Ctrl** 为前缀，避免与远端系统快捷键冲突：
 
 | 快捷键 | 功能 |
 | :--- | :--- |
 | `右 Ctrl + 1 / 2 / 3 / 4` | 实时切换远端第 1–4 块显示器 |
-| `右 Ctrl + S` | 无损保存当前远控画面到应用数据目录 `screenshots/meshdesk-shot-<时间戳>.bmp` |
-| `右 Ctrl + V` | 实时切换“操控模式 / 仅观看模式（`[VIEW]`）”，切入仅观看时自动释放已按键鼠防卡键 |
-| `右 Ctrl + M` | 实时切换远控音频“静音（`[MUTE]`）/ 恢复播放” |
+| `右 Ctrl + S` | 无损保存当前画面至 `screenshots/meshdesk-shot-<时间戳>.bmp` |
+| `右 Ctrl + V` | 切换「操控模式 / 仅观看模式（`[VIEW]`）」，切入仅观看时自动释放已按键鼠 |
+| `右 Ctrl + M` | 切换远控音频「静音（`[MUTE]`）/ 恢复播放」 |
 | `右 Ctrl + R` | 立即向远端请求关键帧（IDR）刷新画面 |
 | `右 Ctrl + Esc` | 关闭主控窗口并退出 |
 
-窗口标题栏每秒刷新状态示例：  
+窗口标题栏每秒刷新实时状态示例：
 `MeshDesk 远控 (1280×720) [双端互控] | 直连 | 屏#0/2 | 延迟 8.4ms | 30帧 | 丢帧:0`
 
-### 2. 独立 QUIC 高速文件传输
-所有上传与下载均严格限制在远端 `--transfer-dir`（默认位于应用数据目录下的 `meshdesk-shared`）内，内置路径穿越防护与临时文件原子落盘。可在原生桌面端直接浏览远端文件列表，也可通过命令行上传/下载：
+### 独立 QUIC 文件传输
+
+上传与下载均受限于远端 `--transfer-dir`（默认 `meshdesk-shared`），内置文件名清洗、路径穿越拦截、配额校验与临时文件原子落盘。除在桌面控制台直接操作外，也可通过命令行执行：
 
 ```bash
 # 查看远端共享目录文件列表
@@ -176,95 +196,101 @@ docker compose logs -f meshdesk-relay
 # 上传本地文件到远端共享目录（可选 --remote-name 重命名）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --send-file ./report.zip
 
-# 从远端共享目录下载文件到本地（可选 --out 指定本地保存路径）
+# 从远端共享目录下载文件到本地（可选 --out 指定保存路径）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --pull-file report.zip --out ./downloaded-report.zip
 ```
 
-### 3. 常用命令行参数速查
+### 配置文件与命令行参数
+
+完整配置项、默认值与合法边界见 [`meshdesk.toml.example`](meshdesk.toml.example)。命令行参数优先级高于配置文件：
 
 | 参数 | 适用角色 | 说明 |
 | :--- | :--- | :--- |
-| `--config <路径>` | 通用 | 指定配置文件（默认自动读写标准应用数据目录下的 `meshdesk.toml`） |
+| `--config <路径>` | 通用 | 指定配置文件路径（默认读取应用数据目录下 `meshdesk.toml`） |
 | `--host-only` / `--no-host` | 通用 | 仅静默后台被控（无窗口）/ 仅作主控端 |
 | `--relay-url <URL>` | 通用 | 自建中继地址（环境变量 `MESHDESK_RELAY_URL`） |
-| `--key-path <路径>` | 通用 | 持久化私钥路径（默认应用数据目录 `meshdesk.key`，环境变量 `MESHDESK_KEY_PATH`） |
+| `--key-path <路径>` | 通用 | 持久化私钥路径（环境变量 `MESHDESK_KEY_PATH`） |
 | `--access-token <口令>` | 通用 | 会话访问口令（环境变量 `MESHDESK_ACCESS_TOKEN`） |
-| `--install-autostart` / `--uninstall-autostart` / `--autostart-status` | 通用 | 内置安装、卸载或查询本机开机后台自启状态 |
-| `--list-monitors` | 通用 | 列出本机所有显示器编号与分辨率后退出 |
+| `--install-autostart` / `--uninstall-autostart` / `--autostart-status` | 通用 | 安装、卸载或查询开机后台自启状态 |
+| `--list-monitors` | 通用 | 列出本机显示器编号与分辨率后退出 |
 | `--allow-peer <ID>` | 被控 | 允许连入的远端 `Endpoint ID` 白名单（可重复传入） |
-| `--transfer-dir <目录>` | 被控 | 文件传输共享目录（默认应用数据目录 `meshdesk-shared`） |
+| `--transfer-dir <目录>` | 被控 | 文件传输共享目录（默认 `meshdesk-shared`） |
 | `--no-input` / `--no-file-transfer` | 被控 | 禁用远端键鼠注入 / 禁用文件传输服务 |
 | `--no-clipboard` / `--no-audio` | 通用 | 禁用双向剪贴板 / 禁用实时音频 |
-| `--max-width <像素>` / `--fps <帧率>` | 主控 | 最大编码宽度（默认 `1280`，`0` 为原生）/ 目标帧率（默认 `30`） |
+| `--max-width <像素>` / `--fps <帧率>` | 主控 | 最大编码宽度（默认 `1280`，`0` 为原生）/ 目标帧率（`5..=60`，默认 `30`） |
 | `--bitrate-kbps <码率>` / `--monitor <编号>` | 主控 | 直连码率上限（默认 `4000`）/ 初始显示器编号（默认 `0`） |
 | `--view-only` / `--no-reconnect` | 主控 | 启动即仅观看 / 关闭断线自动重连 |
-| `--ping-only` / `--interactive` | 诊断 | 纯网络连通性与打洞延迟探测 / 交互式文本回显测试 |
+| `--ping-only` / `--interactive` | 诊断 | 网络连通性与打洞延迟探测 / 交互式文本回显测试 |
 
----
+## 安全与资源治理
 
-## 四、Windows / macOS 后台开机自启（应用内置）
+### 三层安全加固
 
-无需任何外部脚本，**MeshDesk** 已内置跨平台后台自启管理（采用交互式图形会话级守护以支持采图与键鼠注入，后台自动以 `--host-only` 静默运行并在异常退出时自动拉起）：
+首次在各端获取固定 `Endpoint ID` 后，建议完成三层锁定：
+1. **中继层白名单（B/S 管理台）**：将各端 `Endpoint ID` 加入中继白名单并热重载，防止第三方蹭用带宽。
+2. **节点层白名单（C/S 被控端）**：在「本机被控服务」页配置允许连入的远端 `Endpoint ID`。
+3. **会话访问口令与进程隔离**：在各端配置相同的 `access_token`，由被控端 `AccessGate` 统一执行常量时间校验、功能开关与 RAII 并发许可控制；桌面端拉起独立远控窗口时通过 `stdin` JSON 管道传递会话规格，避免在进程命令行（`argv`）中暴露访问口令。
 
-- **推荐方式**：直接在 MeshDesk 原生桌面客户端的「开机自启与配置」页一键开启或卸载。
-- **命令行方式**：
-  - **Windows**（管理员 PowerShell）：`& "C:\Program Files\MeshDesk\meshdesk.exe" --install-autostart` / `--autostart-status` / `--uninstall-autostart`
-  - **macOS**（用户级 LaunchAgent）：`/Applications/MeshDesk.app/Contents/MacOS/meshdesk --install-autostart` / `--autostart-status` / `--uninstall-autostart`（日志位于 `~/Library/Logs/meshdesk/`）
-
----
-
-## 五、资源占用硬限制（内存 / CPU / 磁盘）
-
-全套程序（桌面端 + Linux 中继容器）内置严格的资源上限，避免长时间驻留后台出现内存泄漏、CPU 空转或磁盘被日志/文件占满：
+### 资源占用硬限制
 
 | 维度 | 桌面端（Windows / macOS 原生 C/S） | Linux 中继（Docker / systemd） |
 | :--- | :--- | :--- |
-| **CPU 占用** | 异步线程池限制为 `1–2` worker + 最多 `4` 阻塞线程；OpenH264 编码限制 `≤2` 线程；静态画面自动跳过转码与编码，静止 >1 秒降频至 ~6.6 Hz；主控渲染按目标 FPS 节流；单路并发视频会话 + 最多 2 路并发文件会话 | `cpus: 1.0`（systemd `CPUQuota=100%`）；`TOKIO_WORKER_THREADS=2`；B/S 管理台并发 HTTP 线程硬限 `8`（超载返回 503） |
-| **内存占用** | 线程栈 `1 MiB`；I420/RGBA 缓冲区零分配复用并在降分辨率后自动 `shrink_to` 归还内存；音频采集零每帧堆分配且队列上限 ~80 ms；协议帧上限收紧（视频 `4 MiB` / 控制 `512 KiB` / 音频 `8 KiB`） | `mem_limit: 256m`（禁 swap，systemd `MemoryMax=256M`）；`pids_limit: 128`；日志内存环上限 `200` 行 × `512` 字符；白名单上限 `256` 条 |
-| **磁盘占用** | Release 开启 `panic=abort` + LTO + strip；共享目录默认单文件 `≤256 MiB`、目录总额 `≤1024 MiB`；截图目录默认 `≤100 MiB`（超限自动清理旧图）；启动自动清理 >1 小时残留 `.meshdesk.part` 并将超 `5 MiB` 日志截断至尾部 `256 KiB` | Docker `json-file` 日志轮转上限 `10m × 3`（最多 `30 MB`）；`/tmp` 限制 `32 MB` tmpfs；`strip` 精简中继二进制并禁用 `.pyc` 写入 |
+| **CPU** | 异步线程池 `1–2` worker + 最多 `4` 阻塞线程；OpenH264 编码 `≤2` 线程；静态画面跳过编码，静止 >1 秒降频至 ~6.6 Hz；主控按目标 FPS 节流；单路并发视频 + 最多 2 路并发上传 | `cpus: 1.0`（systemd `CPUQuota=100%`）；`TOKIO_WORKER_THREADS=2`；B/S 管理台并发 HTTP 线程硬限 `8`（超载返回 503） |
+| **内存** | 线程栈 `1 MiB`；I420/RGBA 缓冲区零分配复用并自动 `shrink_to`；音频采集零每帧堆分配且队列上限 ~80 ms；协议帧上限收紧（视频 `4 MiB` / 控制 `512 KiB` / 音频 `8 KiB`） | `mem_limit: 256m`（禁 swap，systemd `MemoryMax=256M`）；`pids_limit: 128`；日志内存环上限 `200` 行 × `512` 字符；白名单上限 `256` 条 |
+| **磁盘** | Release 开启 `panic=abort` + LTO + strip；共享目录默认单文件 `≤256 MiB`、总额 `≤1024 MiB`；截图目录默认 `≤100 MiB`（超限淘汰旧图）；启动自动清理 >1 小时残留 `.meshdesk.part` 并截断超 `5 MiB` 日志 | Docker `json-file` 日志轮转上限 `10m × 3`（最多 `30 MB`）；`/tmp` 限制 `32 MB` tmpfs；`strip` 精简中继二进制并禁用 `.pyc` 写入 |
 
----
-
-## 六、三层安全加固（强烈建议）
-
-首次在各端运行并获取固定 `Endpoint ID` 后，建议完成以下三层锁定：
-
-1. **中继层白名单（B/S 管理台）**：登录中继 B/S 管理台，将各端 `Endpoint ID` 加入白名单并点击「保存并重载中继」，防止第三方蹭用中继带宽。
-2. **节点层白名单（C/S 客户端）**：在被控端 MeshDesk 的「本机被控服务」页添加允许连入的远端 `Endpoint ID`。
-3. **会话访问口令（C/S 客户端）**：在各端 MeshDesk 的「网络与安全」页配置相同的 `access_token`，实现节点身份 + 访问口令双重校验。
-
----
-
-## 七、常见问题排查
+## 常见问题排查
 
 | 现象 | 原因与解决方法 |
 | :--- | :--- |
-| 标题栏一直显示 `RELAY` 未升级 `DIRECT` | 至少一端处于严格对称 NAT 或公司防火墙屏蔽了出站 UDP；此时自动走 443 TLS 中继兜底，ABR 会自动控流维持低延迟 |
+| 标题栏一直显示 `RELAY` 未升级 `DIRECT` | 至少一端处于严格对称 NAT 或防火墙屏蔽出站 UDP；此时自动走 443 TLS 中继兜底，ABR 自动控流维持低延迟 |
 | macOS 首次打开提示「无法验证开发者 / 已损坏」 | 终端执行 `xattr -dr com.apple.quarantine /Applications/MeshDesk.app` 后重新打开 |
-| macOS 作为被控端黑屏或无法操控键鼠 | 在 **系统设置 → 隐私与安全性** 中为 **MeshDesk** 开启 **屏幕录制** 与 **辅助功能** 权限 |
-| macOS 作为被控端无系统声音回传 | Windows 默认通过 WASAPI Loopback 零配置采集系统音；macOS 采集默认输入设备，如需回传系统音请安装 BlackHole 等虚拟音频设备并设为默认输入 |
-| Windows 被控端无法点击管理员弹窗（UAC） | 以管理员身份运行 **MeshDesk**，或在第四节中以管理员权限启用内置后台开机自启（已配置最高权限） |
+| macOS 被控端黑屏或无法操控键鼠 | 在 **系统设置 → 隐私与安全性** 为 **MeshDesk** 开启 **屏幕录制** 与 **辅助功能** 权限 |
+| macOS 被控端无系统声音回传 | Windows 默认通过 WASAPI Loopback 采集系统音；macOS 采集默认输入设备，可安装 BlackHole 等虚拟音频设备并设为默认输入 |
+| Windows 被控端无法点击管理员弹窗（UAC） | 以管理员身份运行 **MeshDesk**，或以管理员权限启用内置开机自启（已配置最高权限） |
 
----
+## 开发与构建
 
-## 项目结构与云端编译
+### 项目结构
 
 ```text
 .
 ├── crates/
-│   ├── meshdesk/              # 纯原生 C/S 桌面主程序（eframe/egui 控制台 + minifb 远控窗口 + 被控服务 + 内置自启）
-│   ├── meshdesk-proto/        # 协议定义（视频/音频/文件帧、CRC32、访问口令校验）
-│   ├── meshdesk-transport/    # iroh QUIC 传输封装、私钥持久化、标准应用数据目录与 meshdesk.toml 读写
-│   └── meshdesk-media/        # 屏幕采集、OpenH264、ABR、IMA ADPCM 音频、键鼠注入、剪贴板
+│   ├── meshdesk/                  # 纯原生 C/S 桌面主程序（eframe/egui 控制台 + minifb 远控窗口 + 内置自启）
+│   │   └── src/
+│   │       ├── remote_client.rs   # 远端文件传输与连通性探测深模块（文件名清洗、进度回调、超时）
+│   │       ├── runtime_config.rs  # 统一配置优先级解析、边界裁剪与 --session-stdin 会话规格
+│   │       └── host_service/      # 被控端目录模块：access_gate（鉴权/并发闸门）、video_pipeline（采编管线）、mod（协议路由）
+│   ├── meshdesk-proto/            # 协议定义（视频/音频/文件帧、CRC32、访问口令校验）
+│   ├── meshdesk-transport/        # iroh QUIC 传输封装、私钥持久化、meshdesk.toml 读写与 storage 存储治理
+│   └── meshdesk-media/            # 屏幕采集、OpenH264、ABR、IMA ADPCM 音频、键鼠注入、剪贴板
+├── docs/
+│   └── adr/                       # 架构决策记录（0001-remote-client-seam.md）
+├── GLOSSARY.md                    # 项目统一领域词汇表
 ├── packaging/
-│   ├── generate_icons.py   # 零依赖生成 macOS .icns 与 Windows .ico 应用图标
-│   ├── macos/Info.plist    # macOS MeshDesk.app 应用包元数据与权限声明
-│   └── windows/meshdesk.iss   # Windows Inno Setup 6 图形化安装程序脚本
+│   ├── generate_icons.py          # 零依赖生成 macOS .icns 与 Windows .ico 应用图标
+│   ├── macos/Info.plist           # macOS MeshDesk.app 元数据与权限声明
+│   └── windows/meshdesk.iss       # Windows Inno Setup 6 安装程序脚本
 ├── deploy/
-│   └── relay/              # Linux 中继容器（Dockerfile、docker-compose.yml、B/S 管理后端 admin_server.py 与前端 admin_ui/）
-├── meshdesk.toml.example      # 统一配置文件模板
+│   └── relay/                     # Linux 中继容器（Dockerfile、docker-compose.yml、admin_server.py、admin_ui/）
+├── meshdesk.toml.example          # 统一配置文件模板
 └── .github/workflows/
-    └── release.yml         # GitHub Actions 自动编译打包（Windows x86_64/ARM64 .exe 安装包 + macOS .dmg + Linux 中继容器）
+    └── release.yml                # GitHub Actions 全平台自动构建与 Release 发布
 ```
 
-推送版本标签（如 `git push -f origin v0.1.0`）或在 GitHub Actions 页面手动触发 `Build & Release` 即可自动完成全平台云端构建并生成 Release 产物。
+### 本地测试与静态检查
+
+需要 Rust 工具链（`edition = "2024"`）：
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+### 云端编译与发布
+
+推送版本标签（如 `git push -f origin v0.1.0`）或在 GitHub Actions 页面手动触发 `Build & Release` 工作流，即可自动完成 Windows（`x86_64` / `ARM64`）、macOS（`arm64`）与 Linux 中继产物的构建与发布。
+
+## 开源协议
+
+本项目采用 `MIT OR Apache-2.0` 双重许可协议，可按需任选其一。
