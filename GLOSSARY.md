@@ -1,0 +1,54 @@
+# MeshDesk
+
+MeshDesk is a self-hosted remote desktop and virtual mesh networking system connecting **Peers** directly or through a **Relay**.
+
+## Language
+
+**Peer**:
+A MeshDesk node in the mesh network, identified by a persistent cryptographic identity.
+_Avoid_: Target, remote, node
+
+**Host**:
+A **Peer** acting in the controlled role, sharing its desktop, audio, clipboard, or **Shared Directory** with authorized callers.
+_Avoid_: Server, controlled
+
+**Client**:
+A **Peer** acting in the controlling role, initiating remote desktop sessions, **File Transfers**, or **Probes** against a **Host**.
+_Avoid_: Controller
+
+**Relay**:
+An intermediary server that forwards encrypted traffic between **Peers** until a direct peer-to-peer path is established.
+_Avoid_: Proxy, gateway
+
+**Shared Directory**:
+The bounded local folder on a **Host** exposed for listing, uploading, and downloading during a **File Transfer**.
+_Avoid_: Transfer folder, sync folder
+
+**File Transfer**:
+An operation initiated by a **Client** against a **Host** to list the **Shared Directory**, upload a file to it, or download a file from it with end-to-end integrity verification.
+_Avoid_: File sync
+
+**Probe**:
+A connectivity check initiated by a **Client** against a **Host** that measures round-trip latency and observes whether traffic flows directly or through a **Relay**.
+_Avoid_: Healthcheck, ping test
+
+**Probe Session**:
+A persistent **Probe** channel held open by a **Client** across multiple checks to observe path upgrades from **Relay** to direct connectivity.
+
+**Remote Client**:
+The module a **Client** uses to perform **File Transfers** and **Probes** against a **Host** behind a single interface.
+
+**Storage Governance**:
+The module that enforces disk quotas, tracks local directory usage, and runs **Storage Hygiene** across a **Peer**'s **Shared Directory**, screenshots, and logs.
+
+**Storage Hygiene**:
+A cleanup pass that removes abandoned partial transfers, prunes excess screenshots to budget, and trims oversized log files.
+
+**Remote Session Spec**:
+The typed launch specification passed when opening a **Client** remote desktop window, unifying configuration precedence, bounds clamping, and target identity without CLI flag round-trips.
+
+**Access Gate**:
+The **Host** module that centralizes allowlist checks, access-token verification, capability switches, and RAII concurrency permits across desktop, **File Transfer**, and audio channels.
+
+**Video Pipeline**:
+The **Host** lifecycle module that captures frames, encodes H.264 video, applies adaptive bitrate and idle static-frame throttling, and streams frames over QUIC.
