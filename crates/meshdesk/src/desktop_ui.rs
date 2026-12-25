@@ -28,7 +28,8 @@ use tokio::runtime::Handle;
 use tracing::{info, warn};
 
 use crate::autostart::{
-    AutostartStatusInfo, install_autostart, query_autostart_status, uninstall_autostart,
+    AutostartStatusInfo, describe_uninstall_targets, install_autostart, query_autostart_status,
+    uninstall_and_clean_all, uninstall_autostart,
 };
 use crate::host_service::HostRuntimeConfig;
 
@@ -464,6 +465,8 @@ struct MeshDeskApp {
     monitors: Vec<MonitorItem>,
     autostart: AutostartStatusInfo,
     autostart_busy: bool,
+    confirm_uninstall_all: bool,
+    uninstall_busy: bool,
     toml_preview: String,
 
     // Async event channel
@@ -558,6 +561,8 @@ impl MeshDeskApp {
                 detail: String::new(),
             },
             autostart_busy: false,
+            confirm_uninstall_all: false,
+            uninstall_busy: false,
             toml_preview,
             ev_tx,
             ev_rx,
@@ -932,6 +937,26 @@ impl MeshDeskApp {
             };
             let _ = tx.send(AsyncEvent::Autostart { info, notice });
         });
+    }
+
+    fn trigger_uninstall_and_clean_all(&mut self) {
+        if self.uninstall_busy {
+            return;
+        }
+        self.uninstall_busy = true;
+        match uninstall_and_clean_all(Some(&self.config_path)) {
+            Ok(summary) => {
+                self.set_notice(format!("{summary}，程序即将自动退出..."), false);
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(250));
+                    std::process::exit(0);
+                });
+            }
+            Err(err) => {
+                self.uninstall_busy = false;
+                self.set_notice(format!("彻底卸载清理失败：{err}"), true);
+            }
+        }
     }
 
     fn trigger_autostart_uninstall(&mut self) {
@@ -3561,6 +3586,102 @@ impl MeshDeskApp {
                 .size(11.5),
             );
         });
+
+        ui.add_space(12.0);
+
+        // Danger Zone: One-Click Uninstall & Complete Cleanup Card
+        card_frame(ui, p)
+            .stroke(egui::Stroke::new(1.0, p.danger))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("危险操作 · 一键卸载并完全清理")
+                            .strong()
+                            .size(15.0)
+                            .color(p.danger),
+                    );
+                    pill_badge(ui, "不可撤销", p.danger_soft, p.danger);
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "彻底停止并移除后台自启任务、删除所有配置/私钥/设备簿/共享目录/截图/日志，并卸载本机已安装的 MeshDesk 程序本体。",
+                    )
+                    .color(p.text_muted)
+                    .size(12.0),
+                );
+                ui.add_space(8.0);
+
+                if !self.confirm_uninstall_all {
+                    if ui
+                        .add_enabled(
+                            !self.uninstall_busy,
+                            egui::Button::new(
+                                egui::RichText::new("一键卸载并完全清理")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(p.danger)
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(egui::CornerRadius::same(8)),
+                        )
+                        .clicked()
+                    {
+                        self.confirm_uninstall_all = true;
+                    }
+                } else {
+                    egui::Frame::group(ui.style())
+                        .fill(p.danger_soft)
+                        .stroke(egui::Stroke::new(1.0, p.danger))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("请再次确认：以下内容将被永久删除且无法恢复")
+                                    .color(p.danger)
+                                    .strong()
+                                    .size(13.0),
+                            );
+                            ui.add_space(4.0);
+                            for item in describe_uninstall_targets(Some(&self.config_path)) {
+                                ui.label(
+                                    egui::RichText::new(format!("• {item}"))
+                                        .color(p.text_primary)
+                                        .size(12.0),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.uninstall_busy,
+                                        egui::Button::new(
+                                            egui::RichText::new(if self.uninstall_busy {
+                                                "正在彻底清理并退出..."
+                                            } else {
+                                                "确认彻底卸载并退出"
+                                            })
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                        )
+                                        .fill(p.danger)
+                                        .stroke(egui::Stroke::NONE),
+                                    )
+                                    .clicked()
+                                {
+                                    self.trigger_uninstall_and_clean_all();
+                                }
+                                if ui
+                                    .add_enabled(!self.uninstall_busy, egui::Button::new("取消"))
+                                    .clicked()
+                                {
+                                    self.confirm_uninstall_all = false;
+                                }
+                            });
+                        });
+                }
+            });
 
         ui.add_space(12.0);
 

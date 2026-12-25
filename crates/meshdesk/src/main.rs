@@ -64,6 +64,10 @@ struct Args {
     #[arg(long, default_value_t = false, conflicts_with_all = ["install_autostart", "uninstall_autostart"])]
     autostart_status: bool,
 
+    /// 一键彻底卸载并清理本机所有 MeshDesk 服务、配置、私钥、共享文件、日志与程序本体
+    #[arg(long, default_value_t = false)]
+    uninstall_all: bool,
+
     /// 列出本机所有显示器编号与分辨率后退出
     #[arg(long, default_value_t = false)]
     list_monitors: bool,
@@ -230,6 +234,10 @@ fn main() -> Result<()> {
     }
     if args.autostart_status {
         return autostart::autostart_status();
+    }
+    if args.uninstall_all {
+        autostart::uninstall_and_clean_all(args.config.as_deref())?;
+        return Ok(());
     }
 
     if args.list_monitors {

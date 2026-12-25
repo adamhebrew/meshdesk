@@ -94,6 +94,203 @@ pub fn autostart_status() -> Result<()> {
     Ok(())
 }
 
+/// 列出「一键卸载并完全清理」将要移除的全部项目，供桌面端二次确认展示。
+pub fn describe_uninstall_targets(config_path: Option<&std::path::Path>) -> Vec<String> {
+    let mut items = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        items.push(format!("开机后台自启服务（LaunchAgent: {MACOS_LABEL}）"));
+        if let Ok((_, log_dir)) = macos_paths() {
+            items.push(format!("后台运行日志目录：{}", log_dir.display()));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        items.push(format!("开机后台自启计划任务：{WINDOWS_TASK_NAME}"));
+    }
+
+    let data_dir = default_data_dir();
+    items.push(format!(
+        "应用数据目录（配置、私钥、设备簿、共享文件、截图）：{}",
+        data_dir.display()
+    ));
+
+    if let Some(cfg) = config_path
+        && !cfg.starts_with(&data_dir)
+        && cfg.file_name().and_then(|n| n.to_str()) == Some("meshdesk.toml")
+    {
+        items.push(format!("自定义配置文件：{}", cfg.display()));
+    }
+
+    if let Some(app_target) = detect_installed_app_target() {
+        items.push(format!("已安装的应用程序本体：{app_target}"));
+    } else {
+        items.push("退出当前运行中的 MeshDesk 进程（便携版主程序可手动删除）".to_string());
+    }
+    items
+}
+
+/// 一键彻底卸载并完全清理：
+/// 1. 停止并移除开机后台自启服务；
+/// 2. 删除所有配置、私钥、设备簿、共享目录、截图与后台日志；
+/// 3. 触发移除已安装的应用程序本体（macOS `.app` 或 Windows Inno Setup 静默卸载器）。
+pub fn uninstall_and_clean_all(config_path: Option<&std::path::Path>) -> Result<String> {
+    let mut cleaned = Vec::new();
+
+    // 1) 停止并移除开机后台自启（未安装时忽略错误）
+    if uninstall_autostart().is_ok() {
+        cleaned.push("已停止并移除开机后台自启".to_string());
+    }
+
+    // 2) 安全删除标准应用数据目录（强制校验目录名为 MeshDesk / meshdesk，杜绝误删）
+    let data_dir = default_data_dir();
+    if is_safe_meshdesk_dir(&data_dir) && data_dir.exists() {
+        let _ = std::fs::remove_dir_all(&data_dir);
+        cleaned.push(format!("已清理数据目录 {}", data_dir.display()));
+    }
+
+    // 3) 平台专属残留目录清理
+    #[cfg(target_os = "macos")]
+    if let Ok((_, log_dir)) = macos_paths()
+        && is_safe_meshdesk_dir(&log_dir)
+        && log_dir.exists()
+    {
+        let _ = std::fs::remove_dir_all(&log_dir);
+        cleaned.push(format!("已清理日志目录 {}", log_dir.display()));
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.is_empty()
+    {
+        let local_dir = PathBuf::from(local).join("MeshDesk");
+        if local_dir != data_dir && is_safe_meshdesk_dir(&local_dir) && local_dir.exists() {
+            let _ = std::fs::remove_dir_all(&local_dir);
+            cleaned.push(format!("已清理本地缓存 {}", local_dir.display()));
+        }
+    }
+
+    // 4) 若指定了外部自定义 meshdesk.toml，一并移除
+    if let Some(cfg) = config_path
+        && cfg.is_file()
+        && cfg.file_name().and_then(|n| n.to_str()) == Some("meshdesk.toml")
+    {
+        let _ = std::fs::remove_file(cfg);
+        cleaned.push(format!("已删除配置文件 {}", cfg.display()));
+    }
+
+    // 5) 调度延迟卸载应用程序本体（当前进程退出后自动完成移除）
+    if let Some(note) = schedule_app_self_uninstall()? {
+        cleaned.push(note);
+    }
+
+    let summary = if cleaned.is_empty() {
+        "已完成清理，程序即将退出。".to_string()
+    } else {
+        cleaned.join("；")
+    };
+    println!("{summary}");
+    Ok(summary)
+}
+
+fn is_safe_meshdesk_dir(path: &std::path::Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("MeshDesk" | "meshdesk")
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    let name = app_dir.file_name()?.to_str()?;
+    if name.eq_ignore_ascii_case("MeshDesk.app") {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_uninstaller() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let unins = dir.join("unins000.exe");
+    if unins.is_file() {
+        Some(unins)
+    } else {
+        None
+    }
+}
+
+fn detect_installed_app_target() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        return detect_macos_app_bundle().map(|p| p.display().to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return detect_windows_uninstaller().map(|p| {
+            format!(
+                "{}（调用安装程序静默卸载并清理快捷方式与注册表）",
+                p.parent().map(|d| d.display().to_string()).unwrap_or_default()
+            )
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn schedule_app_self_uninstall() -> Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = detect_macos_app_bundle() {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "sleep 1; rm -rf \"$1\"", "_"])
+                .arg(&bundle)
+                .spawn()
+                .with_context(|| format!("failed to schedule removal of {}", bundle.display()))?;
+            return Ok(Some(format!("已调度移除应用包 {}", bundle.display())));
+        }
+        return Ok(None);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(unins) = detect_windows_uninstaller() {
+            let cmd = format!(
+                "ping 127.0.0.1 -n 2 >nul & start \"\" \"{}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
+                unins.display()
+            );
+            std::process::Command::new("cmd.exe")
+                .args(["/C", &cmd])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .context("failed to launch Windows uninstaller")?;
+            return Ok(Some("已拉起 Windows 静默卸载程序移除本体与快捷方式".to_string()));
+        }
+        return Ok(None);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(None)
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn ps_escape(s: &str) -> String {
     s.replace('\'', "''")
