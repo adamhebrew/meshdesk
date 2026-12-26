@@ -12,7 +12,10 @@ use meshdesk_media::{
     abr::{AudioAutoMuteAction, AudioAutoMuteGuard},
     audio::{decode_ima_adpcm_mono, spawn_audio_playback_thread},
     clipboard::ClipboardState,
-    codec::{DecodedDisplayFrame, H264Decoder, RecoveryDecision, VideoRecoveryTracker},
+    codec::{
+        DecodedDisplayFrame, H264Decoder, RecoveryDecision, VideoRecoveryTracker, VideoWatchdog,
+        WatchdogAction,
+    },
     freshness::FreshnessSlot,
 };
 use meshdesk_proto::{
@@ -36,6 +39,9 @@ use crate::host_service::{HostRuntimeConfig, print_host_banner, spawn_host_route
 
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const VIDEO_READ_TIMEOUT: Duration = Duration::from_millis(1500);
+const CTRL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const WATCHDOG_TICK_INTERVAL: Duration = Duration::from_millis(500);
 use crate::remote_client::{
     IrohRemoteClient, PeerTarget, PullDestination, RemoteClient, TransferProgress,
 };
@@ -173,10 +179,15 @@ pub fn run_remote_desktop_gui(
     let auto_muted_flag = Arc::new(AtomicBool::new(false));
     let effective_muted_flag = Arc::new(AtomicBool::new(false));
     let decoder_reset_flag = Arc::new(AtomicBool::new(false));
+    let decoder_awaiting_idr = Arc::new(AtomicBool::new(true));
+    let app_epoch = Instant::now();
+    let last_user_input_ms = Arc::new(AtomicU64::new(0));
     let status_text = Arc::new(Mutex::new("正在连接...".to_string()));
     let shared_notice: Arc<Mutex<Option<(String, Instant)>>> = Arc::new(Mutex::new(None));
     let live_fps = Arc::new(AtomicU32::new(0));
     let clipboard_state = ClipboardState::shared();
+    // 高优先级控制信令通道（IDR 请求、切屏、剪贴板）与高频输入事件通道物理隔离，避免鼠标移动洪泛挤丢关键帧请求
+    let (prio_tx, mut prio_rx) = mpsc::channel::<ControlMessage>(64);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
     let dual_mode = host_service.is_some();
 
@@ -198,7 +209,8 @@ pub fn run_remote_desktop_gui(
     let dec_out = Arc::clone(&display_slot);
     let dec_recycle = Arc::clone(&recycle_slot);
     let dec_reset = Arc::clone(&decoder_reset_flag);
-    let dec_ctrl = ctrl_tx.clone();
+    let dec_awaiting = Arc::clone(&decoder_awaiting_idr);
+    let dec_ctrl = prio_tx.clone();
     std::thread::Builder::new()
         .name("meshdesk-h264-decoder".to_string())
         .spawn(move || {
@@ -213,6 +225,7 @@ pub fn run_remote_desktop_gui(
             while !dec_stop.load(Ordering::Relaxed) {
                 if dec_reset.swap(false, Ordering::Relaxed) {
                     recovery.reset();
+                    dec_awaiting.store(true, Ordering::Relaxed);
                 }
                 let Some(pkt) = dec_in.wait_take_timeout(Duration::from_millis(50)) else {
                     continue;
@@ -221,13 +234,16 @@ pub fn run_remote_desktop_gui(
                 {
                     RecoveryDecision::DropStale => continue,
                     RecoveryDecision::DropAwaitIdr { request_idr } => {
+                        dec_awaiting.store(recovery.is_awaiting_keyframe(), Ordering::Relaxed);
                         if request_idr {
                             debug!(frame_id = pkt.header.frame_id, "frame gap detected; requesting IDR");
                             let _ = dec_ctrl.try_send(ControlMessage::RequestKeyframe);
                         }
                         continue;
                     }
-                    RecoveryDecision::Decode => {}
+                    RecoveryDecision::Decode => {
+                        dec_awaiting.store(recovery.is_awaiting_keyframe(), Ordering::Relaxed);
+                    }
                 }
                 let reuse_buf = dec_recycle.try_take().unwrap_or_default();
                 match decoder.decode_to_display_into(
@@ -242,6 +258,7 @@ pub fn run_remote_desktop_gui(
                     Ok(None) => {}
                     Err(err) => {
                         let req = recovery.on_decode_error(Instant::now());
+                        dec_awaiting.store(recovery.is_awaiting_keyframe(), Ordering::Relaxed);
                         debug!(%err, request_idr = req, "H.264 decode error");
                         if req {
                             let _ = dec_ctrl.try_send(ControlMessage::RequestKeyframe);
@@ -256,7 +273,7 @@ pub fn run_remote_desktop_gui(
     if cfg.enable_clipboard {
         let clip_stop = Arc::clone(&stop_flag);
         let clip_state = Arc::clone(&clipboard_state);
-        let clip_tx = ctrl_tx.clone();
+        let clip_tx = prio_tx.clone();
         std::thread::Builder::new()
             .name("meshdesk-client-clipboard".to_string())
             .spawn(move || {
@@ -289,6 +306,8 @@ pub fn run_remote_desktop_gui(
     let net_auto_muted = Arc::clone(&auto_muted_flag);
     let net_effective_muted = Arc::clone(&effective_muted_flag);
     let net_dec_reset = Arc::clone(&decoder_reset_flag);
+    let net_awaiting_idr = Arc::clone(&decoder_awaiting_idr);
+    let net_last_input_ms = Arc::clone(&last_user_input_ms);
     let net_cfg = cfg.clone();
 
     std::thread::Builder::new()
@@ -587,6 +606,8 @@ pub fn run_remote_desktop_gui(
                     let rx_stop = Arc::clone(&net_stop);
                     let rx_encoded = Arc::clone(&net_encoded);
                     let rx_timings = Arc::clone(&stage_timings);
+                    let last_rx_frame_ms = Arc::new(AtomicU64::new(0));
+                    let rx_frame_ms = Arc::clone(&last_rx_frame_ms);
                     let latest_frame_id = Arc::new(AtomicU64::new(0));
                     let video_rx_sem = Arc::new(Semaphore::new(4));
                     let video_rx_task = tokio::spawn(async move {
@@ -601,11 +622,21 @@ pub fn run_remote_desktop_gui(
                             let slot_ref = Arc::clone(&rx_encoded);
                             let latest_ref = Arc::clone(&latest_frame_id);
                             let timings_ref = Arc::clone(&rx_timings);
+                            let frame_ms_ref = Arc::clone(&rx_frame_ms);
                             let path_conn = rx_conn.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                match read_video_frame(&mut uni).await {
-                                    Ok((header, payload)) => {
+                                match tokio::time::timeout(
+                                    VIDEO_READ_TIMEOUT,
+                                    read_video_frame(&mut uni),
+                                )
+                                .await
+                                {
+                                    Ok(Ok((header, payload))) => {
+                                        frame_ms_ref.store(
+                                            app_epoch.elapsed().as_millis() as u64 + 1,
+                                            Ordering::Relaxed,
+                                        );
                                         let prev =
                                             latest_ref.fetch_max(header.frame_id, Ordering::Relaxed);
                                         if prev == 0
@@ -623,8 +654,12 @@ pub fn run_remote_desktop_gui(
                                             slot_ref.push(RawEncodedVideo { header, payload });
                                         }
                                     }
-                                    Err(err) => {
+                                    Ok(Err(err)) => {
                                         debug!(%err, "failed to read incoming video frame");
+                                    }
+                                    Err(_) => {
+                                        let _ = uni.stop(1u32.into());
+                                        debug!("timed out reading incoming video uni-stream (1.5s); stopped stream");
                                     }
                                 }
                             });
@@ -696,20 +731,99 @@ pub fn run_remote_desktop_gui(
 
                     let mut last_kind = initial_path.kind;
                     let mut feedback_tick = tokio::time::interval(Duration::from_secs(1));
+                    let mut watchdog_tick = tokio::time::interval(WATCHDOG_TICK_INTERVAL);
+                    watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut watchdog = VideoWatchdog::new(Instant::now());
+                    let mut seen_rx_frame_ms = 0u64;
+                    let mut seen_input_ms = net_last_input_ms.load(Ordering::Relaxed);
                     let mut audio_auto_mute = AudioAutoMuteGuard::new();
 
                     while !net_stop.load(Ordering::Relaxed)
                         && !session_ended.load(Ordering::Relaxed)
                     {
                         tokio::select! {
+                            biased;
+                            maybe_prio = prio_rx.recv() => {
+                                let Some(msg) = maybe_prio else {
+                                    net_stop.store(true, Ordering::Relaxed);
+                                    break;
+                                };
+                                match tokio::time::timeout(
+                                    CTRL_WRITE_TIMEOUT,
+                                    write_frame(&mut ctrl_send, &msg),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        warn!(%err, "priority control stream write failed");
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        warn!("priority control stream write timed out");
+                                        break;
+                                    }
+                                }
+                            }
+                            _ = watchdog_tick.tick() => {
+                                let now = Instant::now();
+                                let cur_rx = last_rx_frame_ms.load(Ordering::Relaxed);
+                                if cur_rx != seen_rx_frame_ms {
+                                    seen_rx_frame_ms = cur_rx;
+                                    watchdog.on_frame_received(now);
+                                }
+                                let cur_in = net_last_input_ms.load(Ordering::Relaxed);
+                                if cur_in != seen_input_ms {
+                                    seen_input_ms = cur_in;
+                                    watchdog.on_user_input(now);
+                                }
+                                match watchdog.tick(now, net_awaiting_idr.load(Ordering::Relaxed)) {
+                                    WatchdogAction::Healthy => {}
+                                    WatchdogAction::RequestKeyframe { attempt } => {
+                                        debug!(attempt, "video watchdog requesting IDR keyframe");
+                                        if tokio::time::timeout(
+                                            CTRL_WRITE_TIMEOUT,
+                                            write_frame(&mut ctrl_send, &ControlMessage::RequestKeyframe),
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            warn!("failed to send watchdog keyframe request");
+                                            break;
+                                        }
+                                    }
+                                    WatchdogAction::ForceReconnect { reason } => {
+                                        warn!(reason, "video watchdog forcing session reconnect");
+                                        if let Ok(mut s) = net_status.lock() {
+                                            *s = reason.to_string();
+                                        }
+                                        if let Ok(mut n) = net_notice.lock() {
+                                            *n = Some((reason.to_string(), Instant::now()));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
                             maybe_msg = ctrl_rx.recv() => {
                                 let Some(msg) = maybe_msg else {
                                     net_stop.store(true, Ordering::Relaxed);
                                     break;
                                 };
-                                if let Err(err) = write_frame(&mut ctrl_send, &msg).await {
-                                    warn!(%err, "control stream write failed");
-                                    break;
+                                match tokio::time::timeout(
+                                    CTRL_WRITE_TIMEOUT,
+                                    write_frame(&mut ctrl_send, &msg),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        warn!(%err, "control stream write failed");
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        warn!("control stream write timed out");
+                                        break;
+                                    }
                                 }
                             }
                             _ = feedback_tick.tick() => {
@@ -873,10 +987,10 @@ pub fn run_remote_desktop_gui(
                 };
 
                 if let Some(idx) = switch_mon {
-                    let _ = ctrl_tx.try_send(ControlMessage::SwitchMonitor { monitor_index: idx });
+                    let _ = prio_tx.try_send(ControlMessage::SwitchMonitor { monitor_index: idx });
                     last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::R) {
-                    let _ = ctrl_tx.try_send(ControlMessage::RequestKeyframe);
+                    let _ = prio_tx.try_send(ControlMessage::RequestKeyframe);
                     flash_notice = Some(("已刷新关键帧".to_string(), Instant::now()));
                     last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::V) {
@@ -980,7 +1094,7 @@ pub fn run_remote_desktop_gui(
             .context("failed to present framebuffer")?;
 
         if !view_only && !window.is_key_down(Key::RightCtrl) {
-            forward_window_inputs(
+            let sent_input = forward_window_inputs(
                 &window,
                 width,
                 height,
@@ -989,6 +1103,12 @@ pub fn run_remote_desktop_gui(
                 &mut last_keys,
                 &ctrl_tx,
             );
+            if sent_input {
+                last_user_input_ms.store(
+                    app_epoch.elapsed().as_millis() as u64 + 1,
+                    Ordering::Relaxed,
+                );
+            }
         }
     }
 
@@ -1255,7 +1375,8 @@ fn forward_window_inputs(
     last_buttons: &mut [bool; 3],
     last_keys: &mut HashSet<Key>,
     ctrl_tx: &mpsc::Sender<ControlMessage>,
-) {
+) -> bool {
+    let mut sent = false;
     if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
         let nx = (mx / (buf_w.max(1) as f32)).clamp(0.0, 1.0);
         let ny = (my / (buf_h.max(1) as f32)).clamp(0.0, 1.0);
@@ -1269,6 +1390,7 @@ fn forward_window_inputs(
                 x: nx,
                 y: ny,
             }));
+            sent = true;
         }
     }
 
@@ -1285,6 +1407,7 @@ fn forward_window_inputs(
                 button: *kind,
                 pressed: down,
             }));
+            sent = true;
         }
     }
 
@@ -1293,6 +1416,7 @@ fn forward_window_inputs(
         let dy = sy.round() as i32;
         if dx != 0 || dy != 0 {
             let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseWheel { dx, dy }));
+            sent = true;
         }
     }
 
@@ -1303,6 +1427,7 @@ fn forward_window_inputs(
                 key: code,
                 pressed: true,
             }));
+            sent = true;
         }
     }
     for key in last_keys.difference(&current_keys) {
@@ -1311,9 +1436,11 @@ fn forward_window_inputs(
                 key: code,
                 pressed: false,
             }));
+            sent = true;
         }
     }
     *last_keys = current_keys;
+    sent
 }
 
 fn map_minifb_key(key: Key) -> Option<KeyCode> {

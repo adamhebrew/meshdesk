@@ -149,6 +149,122 @@ impl VideoRecoveryTracker {
     }
 }
 
+/// 客户端视频接收看门狗动作：区分正常静止画面、关键帧自愈与彻底断流重连。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogAction {
+    Healthy,
+    RequestKeyframe { attempt: u8 },
+    ForceReconnect { reason: &'static str },
+}
+
+/// 客户端防画面卡死看门狗状态机：
+/// - 首帧超时：1.2s 触发关键帧重试，5.0s 仍无首帧则触发强制重连；
+/// - 丢帧/解码异常滞留：处于 `awaiting_idr` 时每 800ms 请求一次 IDR，超过 3.5s 未恢复则触发强制重连；
+/// - 静止桌面零误报：画面已同步且无用户交互时不触发误重连；若有键鼠交互后 1.5s 无新帧到达则温和触发一次 IDR 探测。
+#[derive(Debug, Clone)]
+pub struct VideoWatchdog {
+    session_started_at: Instant,
+    last_frame_at: Option<Instant>,
+    last_input_at: Option<Instant>,
+    awaiting_idr_since: Option<Instant>,
+    last_idr_sent_at: Option<Instant>,
+    idr_retries: u8,
+}
+
+impl VideoWatchdog {
+    const FIRST_FRAME_IDR_DELAY: Duration = Duration::from_millis(1200);
+    const FIRST_FRAME_RECONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+    const AWAITING_IDR_RETRY_INTERVAL: Duration = Duration::from_millis(800);
+    const AWAITING_IDR_RECONNECT_TIMEOUT: Duration = Duration::from_millis(3500);
+    const INPUT_STALL_PROBE_DELAY: Duration = Duration::from_millis(1500);
+
+    pub fn new(started_at: Instant) -> Self {
+        Self {
+            session_started_at: started_at,
+            last_frame_at: None,
+            last_input_at: None,
+            awaiting_idr_since: None,
+            last_idr_sent_at: None,
+            idr_retries: 0,
+        }
+    }
+
+    pub fn on_frame_received(&mut self, now: Instant) {
+        self.last_frame_at = Some(now);
+    }
+
+    pub fn on_user_input(&mut self, now: Instant) {
+        self.last_input_at = Some(now);
+    }
+
+    pub fn tick(&mut self, now: Instant, awaiting_idr: bool) -> WatchdogAction {
+        // 1) 尚未收到任何首帧
+        if self.last_frame_at.is_none() {
+            let elapsed = now.saturating_duration_since(self.session_started_at);
+            if elapsed >= Self::FIRST_FRAME_RECONNECT_TIMEOUT {
+                return WatchdogAction::ForceReconnect {
+                    reason: "首帧画面超时未到达，自动重连恢复",
+                };
+            }
+            if elapsed >= Self::FIRST_FRAME_IDR_DELAY {
+                let due = self.last_idr_sent_at.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= Self::FIRST_FRAME_IDR_DELAY
+                });
+                if due {
+                    self.last_idr_sent_at = Some(now);
+                    self.idr_retries = self.idr_retries.saturating_add(1);
+                    return WatchdogAction::RequestKeyframe {
+                        attempt: self.idr_retries,
+                    };
+                }
+            }
+            return WatchdogAction::Healthy;
+        }
+
+        // 2) 解码器正等待关键帧恢复（发生丢帧或解码错误）
+        if awaiting_idr {
+            let since = *self.awaiting_idr_since.get_or_insert(now);
+            let stuck_for = now.saturating_duration_since(since);
+            if stuck_for >= Self::AWAITING_IDR_RECONNECT_TIMEOUT {
+                return WatchdogAction::ForceReconnect {
+                    reason: "关键帧恢复超时，自动重连恢复",
+                };
+            }
+            let due = self.last_idr_sent_at.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= Self::AWAITING_IDR_RETRY_INTERVAL
+            });
+            if due && stuck_for >= Self::AWAITING_IDR_RETRY_INTERVAL {
+                self.last_idr_sent_at = Some(now);
+                self.idr_retries = self.idr_retries.saturating_add(1);
+                return WatchdogAction::RequestKeyframe {
+                    attempt: self.idr_retries,
+                };
+            }
+            return WatchdogAction::Healthy;
+        }
+
+        // 3) 已同步正常画面：清零恢复计数；仅当有新键鼠操作后 1.5s 无帧更新时温和补发一次 IDR
+        self.awaiting_idr_since = None;
+        self.idr_retries = 0;
+
+        if let (Some(frame_at), Some(input_at)) = (self.last_frame_at, self.last_input_at)
+            && input_at > frame_at
+            && now.saturating_duration_since(input_at) >= Self::INPUT_STALL_PROBE_DELAY
+        {
+            let due = self.last_idr_sent_at.is_none_or(|prev| {
+                prev < input_at
+                    && now.saturating_duration_since(prev) >= Self::INPUT_STALL_PROBE_DELAY
+            });
+            if due {
+                self.last_idr_sent_at = Some(now);
+                return WatchdogAction::RequestKeyframe { attempt: 1 };
+            }
+        }
+
+        WatchdogAction::Healthy
+    }
+}
+
 /// 零拷贝 I420 切片视图，直接引用 `H264Encoder` 的复用 scratch 缓冲，避免每帧分配数 MB 堆内存。
 struct ReusableI420<'a> {
     width: usize,
@@ -422,6 +538,71 @@ mod tests {
             }
         }
         buf
+    }
+
+    #[test]
+    fn watchdog_handles_first_frame_timeout_and_escalates_to_reconnect() {
+        let t0 = Instant::now();
+        let mut wd = VideoWatchdog::new(t0);
+
+        assert_eq!(wd.tick(t0 + Duration::from_millis(500), true), WatchdogAction::Healthy);
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(1300), true),
+            WatchdogAction::RequestKeyframe { attempt: 1 }
+        );
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(2600), true),
+            WatchdogAction::RequestKeyframe { attempt: 2 }
+        );
+        assert!(matches!(
+            wd.tick(t0 + Duration::from_millis(5100), true),
+            WatchdogAction::ForceReconnect { .. }
+        ));
+    }
+
+    #[test]
+    fn watchdog_recovers_or_reconnects_when_stuck_awaiting_idr() {
+        let t0 = Instant::now();
+        let mut wd = VideoWatchdog::new(t0);
+        wd.on_frame_received(t0 + Duration::from_millis(100));
+        assert_eq!(wd.tick(t0 + Duration::from_millis(200), false), WatchdogAction::Healthy);
+
+        // 进入 awaiting_idr 状态
+        assert_eq!(wd.tick(t0 + Duration::from_millis(1000), true), WatchdogAction::Healthy);
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(1900), true),
+            WatchdogAction::RequestKeyframe { attempt: 1 }
+        );
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(2800), true),
+            WatchdogAction::RequestKeyframe { attempt: 2 }
+        );
+        assert!(matches!(
+            wd.tick(t0 + Duration::from_millis(4600), true),
+            WatchdogAction::ForceReconnect { .. }
+        ));
+    }
+
+    #[test]
+    fn watchdog_does_not_false_trigger_on_idle_static_desktop_but_probes_after_input() {
+        let t0 = Instant::now();
+        let mut wd = VideoWatchdog::new(t0);
+        wd.on_frame_received(t0 + Duration::from_millis(50));
+
+        // 静止桌面 30 秒无交互，不应误报卡死
+        assert_eq!(wd.tick(t0 + Duration::from_secs(30), false), WatchdogAction::Healthy);
+
+        // 用户产生输入但 1.6s 后仍无新帧，触发一次温和 IDR 探测
+        wd.on_user_input(t0 + Duration::from_secs(31));
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(32_600), false),
+            WatchdogAction::RequestKeyframe { attempt: 1 }
+        );
+        // 同一轮输入不重复刷 IDR
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(35_000), false),
+            WatchdogAction::Healthy
+        );
     }
 
     #[test]
