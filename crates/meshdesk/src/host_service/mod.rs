@@ -21,7 +21,7 @@ use meshdesk_media::{
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
     AudioStartResponse, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse,
-    MAX_CLIPBOARD_BYTES, RemoteFileEntry, read_frame, write_audio_frame, write_frame,
+    MAX_CLIPBOARD_BYTES, PlatformOs, RemoteFileEntry, read_frame, write_audio_frame, write_frame,
 };
 use meshdesk_transport::{
     format_ticket,
@@ -340,6 +340,7 @@ impl ProtocolHandler for SessionHandler {
                             screen_height: layout.screen_height,
                             monitor_index: layout.monitor_index,
                             monitor_count: layout.monitor_count,
+                            host_os: PlatformOs::current(),
                         })
                         .await;
 
@@ -353,7 +354,11 @@ impl ProtocolHandler for SessionHandler {
                                 let mut injector = match InputInjector::new_with_bounds(bounds) {
                                     Ok(inj) => inj,
                                     Err(err) => {
-                                        warn!(%err, "input injector unavailable (check OS accessibility permissions)");
+                                        warn!(
+                                            %err,
+                                            os = %std::env::consts::OS,
+                                            "input injector unavailable (macOS: enable Accessibility in System Settings -> Privacy & Security; Windows: run with matching elevation for UAC windows)"
+                                        );
                                         return;
                                     }
                                 };

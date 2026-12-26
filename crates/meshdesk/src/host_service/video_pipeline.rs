@@ -14,7 +14,8 @@ use meshdesk_media::{
     input::MonitorBounds,
 };
 use meshdesk_proto::{
-    CODEC_H264, ControlMessage, FLAG_KEYFRAME, InputEvent, VideoFrameHeader, write_video_frame,
+    CODEC_H264, ControlMessage, FLAG_KEYFRAME, InputEvent, PlatformOs, VideoFrameHeader,
+    write_video_frame,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
@@ -304,6 +305,7 @@ impl VideoPipeline {
                                     screen_height: sh,
                                     monitor_index: new_cap.monitor_index(),
                                     monitor_count: new_cap.monitor_count(),
+                                    host_os: PlatformOs::current(),
                                 });
                                 cur_mon = new_cap.monitor_index();
                                 capturer = new_cap;
@@ -354,6 +356,7 @@ impl VideoPipeline {
                                             screen_height: sh,
                                             monitor_index: new_cap.monitor_index(),
                                             monitor_count: new_cap.monitor_count(),
+                                            host_os: PlatformOs::current(),
                                         });
                                         cur_mon = new_cap.monitor_index();
                                         capturer = new_cap;
