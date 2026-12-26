@@ -4,12 +4,15 @@ on:
   push:
     tags:
       - "v*"
+  workflow_run:
+    workflows: ["CI Gate"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "可选：手动构建时的版本标签（留空仅产出 Workflow Artifacts，不发布 Release）"
-        required: false
-        default: ""
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 permissions:
   contents: write
@@ -19,8 +22,56 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-version:
+    name: Verify Version Consistency
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Check Cargo.toml, meshdesk.iss, Info.plist and Git tag match
+        shell: bash
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          python3 - << 'EOF'
+          import os, pathlib, plistlib, re, sys
+
+          cargo = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m_cargo = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
+          assert m_cargo, "version not found in Cargo.toml"
+          v_cargo = m_cargo.group(1)
+
+          iss = pathlib.Path("packaging/windows/meshdesk.iss").read_text(encoding="utf-8")
+          m_iss = re.search(r'^#define\s+MyAppVersion\s+"([^"]+)"', iss, re.M)
+          assert m_iss, "MyAppVersion not found in meshdesk.iss"
+          v_iss = m_iss.group(1)
+
+          with open("packaging/macos/Info.plist", "rb") as f:
+              pl = plistlib.load(f)
+          v_plist_short = pl["CFBundleShortVersionString"]
+          v_plist_build = pl["CFBundleVersion"]
+
+          print(f"Versions: Cargo.toml={v_cargo}, meshdesk.iss={v_iss}, Info.plist={v_plist_short}/{v_plist_build}")
+          if not (v_cargo == v_iss == v_plist_short == v_plist_build):
+              print("ERROR: Version mismatch across packaging manifests!", file=sys.stderr)
+              sys.exit(1)
+
+          if os.environ.get("IS_TAG") == "true":
+              tag_ver = os.environ["GITHUB_REF_NAME"].lstrip("v")
+              if tag_ver != v_cargo:
+                  print(f"ERROR: Git tag v{tag_ver} does not match Cargo.toml {v_cargo}!", file=sys.stderr)
+                  sys.exit(1)
+              print(f"Tag v{tag_ver} matches all manifests.")
+          EOF
+
   build-windows:
     name: Build Windows Installer (.exe, ${{ matrix.arch }})
+    needs: [verify-version]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -37,6 +88,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -97,10 +150,13 @@ jobs:
 
   build-macos:
     name: Build macOS Installer (.dmg, Apple Silicon arm64)
+    needs: [verify-version]
     runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -139,10 +195,13 @@ jobs:
 
   build-linux-relay-container:
     name: Build & Push Linux Relay Container (GHCR)
+    needs: [verify-version]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -161,8 +220,8 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/meshdesk-relay
           tags: |
             type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=main,enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
             type=sha,prefix=sha-
 
       - name: Build and push Linux relay image
