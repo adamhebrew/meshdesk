@@ -158,11 +158,6 @@ struct SessionHandler {
 impl ProtocolHandler for SessionHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let peer_id = connection.remote_id();
-        if let Err(denial) = self.gate.check_peer(peer_id) {
-            warn!(%peer_id, "rejected unauthorized peer not in allowlist");
-            return Err(permission_denied(&denial));
-        }
-
         let initial_path = inspect_active_path(&connection);
         info!(%peer_id, path = %initial_path, "remote peer connected to local host service");
 
@@ -187,6 +182,7 @@ impl ProtocolHandler for SessionHandler {
         let mut _video_permit: Option<VideoSessionPermit> = None;
         let mut pipeline: Option<VideoPipeline> = None;
         let mut input_tx: Option<mpsc::SyncSender<InputCommand>> = None;
+        let mut rejected = false;
 
         loop {
             let msg = match read_frame::<_, ControlMessage>(&mut recv).await {
@@ -222,6 +218,16 @@ impl ProtocolHandler for SessionHandler {
                     sent_at_us,
                     payload,
                 } => {
+                    if let Err(denial) = self.gate.check_peer(peer_id) {
+                        warn!(%peer_id, reason = denial.message(), "rejected Ping from unauthorized peer");
+                        let _ = ctrl_tx
+                            .send(ControlMessage::AuthFailed {
+                                reason: denial.message().to_string(),
+                            })
+                            .await;
+                        rejected = true;
+                        break;
+                    }
                     let _ = ctrl_tx
                         .send(ControlMessage::Pong {
                             seq,
@@ -255,6 +261,7 @@ impl ProtocolHandler for SessionHandler {
                                     reason: denial.message().to_string(),
                                 })
                                 .await;
+                            rejected = true;
                             break;
                         }
                     };
@@ -300,6 +307,12 @@ impl ProtocolHandler for SessionHandler {
                         Ok(l) => l,
                         Err(err) => {
                             error!(%peer_id, %err, "failed to prepare host monitor layout");
+                            let _ = ctrl_tx
+                                .send(ControlMessage::AuthFailed {
+                                    reason: format!("被控端画面采集初始化失败：{err}"),
+                                })
+                                .await;
+                            rejected = true;
                             break;
                         }
                     };
@@ -417,6 +430,9 @@ impl ProtocolHandler for SessionHandler {
         drop(input_tx);
         drop(ctrl_tx);
         let _ = send_task.await;
+        if rejected {
+            let _ = tokio::time::timeout(Duration::from_millis(500), connection.closed()).await;
+        }
         info!(%peer_id, "host session ended");
         Ok(())
     }

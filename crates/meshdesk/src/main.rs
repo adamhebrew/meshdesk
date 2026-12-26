@@ -2,6 +2,7 @@
 
 mod autostart;
 mod client_app;
+mod connect_diag;
 mod console_state;
 mod console_tasks;
 mod desktop_ui;
@@ -11,6 +12,7 @@ mod runtime_config;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
@@ -22,7 +24,7 @@ use meshdesk_transport::{
     config::{default_data_dir, load_app_config, resolve_config_path},
     storage::{HygieneMode, StorageGovernance},
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::client_app::{run_diagnostic_mode, run_file_transfer_mode, run_remote_desktop_gui};
 use crate::desktop_ui::{DesktopUiInit, run_desktop_console};
@@ -208,8 +210,16 @@ fn main() -> Result<()> {
 
     if args.session_stdin {
         let _ = std::fs::create_dir_all(default_data_dir());
-        let spec = RemoteSessionSpec::read_from_stdin()?;
-        return run_remote_desktop_gui(spec, None);
+        let res = RemoteSessionSpec::read_from_stdin()
+            .and_then(|spec| run_remote_desktop_gui(spec, None));
+        if let Err(ref err) = res {
+            let diag = connect_diag::classify_error(
+                connect_diag::ConnectStage::EndpointInit,
+                &format!("{err:#}"),
+            );
+            eprintln!("{}", diag.to_stderr_line());
+        }
+        return res;
     }
 
     if args.install_autostart {
@@ -333,7 +343,12 @@ fn main() -> Result<()> {
                 alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()],
             };
             let endpoint = bind_endpoint(&transport_cfg).await?;
-            endpoint.online().await;
+            if tokio::time::timeout(Duration::from_secs(6), endpoint.online())
+                .await
+                .is_err()
+            {
+                warn!("endpoint.online() timed out after 6s; opening desktop console anyway");
+            }
             let shared_host_cfg = Arc::new(RwLock::new(host_cfg.clone()));
             print_host_banner(&endpoint, relay_url.as_ref(), &host_cfg, "HOST+GUI");
             let router = spawn_host_router(endpoint.clone(), Arc::clone(&shared_host_cfg));

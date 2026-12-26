@@ -4,12 +4,30 @@ pub mod path;
 pub mod storage;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, endpoint::presets,
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl,
+    endpoint::{IdleTimeout, QuicTransportConfig, presets},
 };
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use iroh_tickets::endpoint::EndpointTicket;
+
+/// NAT 保活探测周期（15 秒）：防止家用/企业路由器在静止画面期间回收 UDP NAT 映射。
+pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// QUIC 连接最大空闲超时（45 秒）：覆盖短暂网络切换窗口，同时避免死连接永久挂起。
+pub const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// 构造 MeshDesk 统一的 QUIC 传输参数（强化 NAT 保活与死连接收敛）。
+pub fn default_quic_transport_config() -> QuicTransportConfig {
+    let mut builder = QuicTransportConfig::builder().keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL);
+    if let Ok(idle) = IdleTimeout::try_from(QUIC_MAX_IDLE_TIMEOUT) {
+        builder = builder.max_idle_timeout(Some(idle));
+    }
+    builder.build()
+}
 
 /// 构建 `iroh::Endpoint` 的统一配置。
 #[derive(Debug, Clone)]
@@ -32,13 +50,16 @@ pub async fn bind_endpoint(cfg: &TransportConfig) -> Result<Endpoint> {
     };
 
     let mut builder = if cfg.relay_url.is_some() && !cfg.enable_n0_discovery {
-        // 严格私有模式：不启用 n0 公共发现服务，仅通过自建 Relay 完成握手与打洞协调
+        // 严格私有模式：不外连 n0 公共发现服务，仅通过自建 Relay + 局域网 mDNS 完成发现与打洞
         Endpoint::builder(presets::Minimal)
     } else {
         Endpoint::builder(presets::N0)
     };
 
-    builder = builder.secret_key(secret_key);
+    builder = builder
+        .secret_key(secret_key)
+        .transport_config(default_quic_transport_config())
+        .address_lookup(MdnsAddressLookup::builder());
 
     if let Some(relay_url) = &cfg.relay_url {
         let relay_map = RelayMap::from_iter([relay_url.clone()]);
@@ -82,4 +103,31 @@ pub fn resolve_target_addr(
         None => EndpointAddr::new(id),
     };
     Ok(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_quic_transport_config_builds_cleanly() {
+        let _cfg = default_quic_transport_config();
+        assert!(QUIC_KEEP_ALIVE_INTERVAL < QUIC_MAX_IDLE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn bind_endpoint_in_private_mode_succeeds_with_mdns_and_keepalive() -> Result<()> {
+        let relay_str = format!("http://{}:{}", "127.0.0.1", 3340);
+        let relay: RelayUrl = relay_str.parse()?;
+        let ep = bind_endpoint(&TransportConfig {
+            key_path: None,
+            relay_url: Some(relay),
+            enable_n0_discovery: false,
+            alpns: vec![b"/meshdesk/test".to_vec()],
+        })
+        .await?;
+        let _ticket = format_ticket(&ep);
+        ep.close().await;
+        Ok(())
+    }
 }

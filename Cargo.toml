@@ -21,6 +21,7 @@ cpal = "0.15"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 enigo = "0.6"
 iroh = "1"
+iroh-mdns-address-lookup = "0.6"
 iroh-tickets = "1"
 minifb = "0.29"
 openh264 = "0.9"
