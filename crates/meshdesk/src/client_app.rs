@@ -467,10 +467,10 @@ pub fn run_remote_desktop_gui(
                                     }
                                 }
                                 ControlMessage::ClipboardText { text } => {
-                                    if clip_enabled {
-                                        if let Err(err) = recv_clip.apply_remote_text(text) {
-                                            debug!(%err, "failed to apply host clipboard");
-                                        }
+                                    if clip_enabled
+                                        && let Err(err) = recv_clip.apply_remote_text(text)
+                                    {
+                                        debug!(%err, "failed to apply host clipboard");
                                     }
                                 }
                                 _ => {}
@@ -564,12 +564,13 @@ pub fn run_remote_desktop_gui(
                                 let Ok(mut uni) = audio_conn.accept_uni().await else {
                                     break;
                                 };
-                                if let Ok((hdr, payload)) = read_audio_frame(&mut uni).await {
-                                    if hdr.seq > latest_seq && hdr.codec == AUDIO_CODEC_ADPCM_IMA {
-                                        latest_seq = hdr.seq;
-                                        let pcm = decode_ima_adpcm_mono(&payload);
-                                        a_ring.push_mono(&pcm, hdr.sample_rate);
-                                    }
+                                if let Ok((hdr, payload)) = read_audio_frame(&mut uni).await
+                                    && hdr.seq > latest_seq
+                                    && hdr.codec == AUDIO_CODEC_ADPCM_IMA
+                                {
+                                    latest_seq = hdr.seq;
+                                    let pcm = decode_ima_adpcm_mono(&payload);
+                                    a_ring.push_mono(&pcm, hdr.sample_rate);
                                 }
                             }
                             audio_conn.close(0u32.into(), b"audio ended");
@@ -639,10 +640,10 @@ pub fn run_remote_desktop_gui(
                                             let manual = net_manual_muted.load(Ordering::Relaxed);
                                             net_effective_muted.store(manual, Ordering::Relaxed);
                                             info!(rtt_ms, "latency recovered; auto-resuming remote audio");
-                                            if !manual {
-                                                if let Ok(mut n) = net_notice.lock() {
-                                                    *n = Some(("延迟恢复，音频已恢复".to_string(), Instant::now()));
-                                                }
+                                            if !manual
+                                                && let Ok(mut n) = net_notice.lock()
+                                            {
+                                                *n = Some(("延迟恢复，音频已恢复".to_string(), Instant::now()));
                                             }
                                         }
                                         AudioAutoMuteAction::Unchanged => {}
@@ -778,10 +779,10 @@ pub fn run_remote_desktop_gui(
                     manual_muted_flag.store(now_muted, Ordering::Relaxed);
                     let effective = now_muted || auto_muted_flag.load(Ordering::Relaxed);
                     effective_muted_flag.store(effective, Ordering::Relaxed);
-                    if effective {
-                        if let Some(ring) = &audio_ring {
-                            ring.clear();
-                        }
+                    if effective
+                        && let Some(ring) = &audio_ring
+                    {
+                        ring.clear();
                     }
                     info!(muted = now_muted, "toggled remote audio mute");
                     flash_notice = Some((
@@ -824,10 +825,10 @@ pub fn run_remote_desktop_gui(
             } else if auto_muted_flag.load(Ordering::Relaxed) {
                 badges.push_str(" [高延迟静音]");
             }
-            if let Ok(mut shared) = shared_notice.lock() {
-                if let Some((msg, at)) = shared.take() {
-                    flash_notice = Some((msg, at));
-                }
+            if let Ok(mut shared) = shared_notice.lock()
+                && let Some((msg, at)) = shared.take()
+            {
+                flash_notice = Some((msg, at));
             }
             let notice = match &flash_notice {
                 Some((msg, at)) if at.elapsed() < Duration::from_secs(3) => format!(" | {msg}"),

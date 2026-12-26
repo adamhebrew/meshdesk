@@ -108,8 +108,7 @@ pub fn rgba_to_i420_scaled_into(
             let dy1 = dy0 + 1;
             let srow0 = &rgba[dy0 * src_stride..(dy0 + 1) * src_stride];
             let srow1 = &rgba[dy1 * src_stride..(dy1 + 1) * src_stride];
-            let yrow0 = &mut y_plane[dy0 * dst_w..(dy0 + 1) * dst_w];
-            let yrow1 = &mut y_plane[dy1 * dst_w..(dy1 + 1) * dst_w];
+            let (yrow0, yrow1) = y_plane[dy0 * dst_w..(dy1 + 1) * dst_w].split_at_mut(dst_w);
             let urow = &mut u_plane[by * uv_w..(by + 1) * uv_w];
             let vrow = &mut v_plane[by * uv_w..(by + 1) * uv_w];
 
@@ -157,8 +156,7 @@ pub fn rgba_to_i420_scaled_into(
 
         let srow0 = &rgba[sy0 * src_stride..(sy0 + 1) * src_stride];
         let srow1 = &rgba[sy1 * src_stride..(sy1 + 1) * src_stride];
-        let yrow0 = &mut y_plane[dy0 * dst_w..(dy0 + 1) * dst_w];
-        let yrow1 = &mut y_plane[dy1 * dst_w..(dy1 + 1) * dst_w];
+        let (yrow0, yrow1) = y_plane[dy0 * dst_w..(dy1 + 1) * dst_w].split_at_mut(dst_w);
         let urow = &mut u_plane[by * uv_w..(by + 1) * uv_w];
         let vrow = &mut v_plane[by * uv_w..(by + 1) * uv_w];
 
