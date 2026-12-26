@@ -1,40 +1,25 @@
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use eframe::egui;
 use iroh::{Endpoint, RelayUrl};
-use meshdesk_media::capture::ScreenCapturer;
 use meshdesk_transport::{
-    config::{
-        AppConfig, DEFAULT_MAX_SCREENSHOTS_MB, DEFAULT_MAX_TRANSFER_DIR_MB,
-        DEFAULT_MAX_UPLOAD_FILE_MB, MAX_SAVED_DEVICES, SavedDevice, default_data_dir,
-        resolve_data_path, save_app_config,
-    },
-    format_ticket, resolve_target_addr,
-    storage::{HygieneMode, StorageGovernance, StoragePolicy},
+    config::{AppConfig, MAX_SAVED_DEVICES, default_data_dir},
+    format_ticket,
 };
 use tokio::runtime::Handle;
 use tracing::{info, warn};
 
-use crate::autostart::{
-    AutostartStatusInfo, describe_uninstall_targets, install_autostart, query_autostart_status,
-    uninstall_and_clean_all, uninstall_autostart,
+use crate::autostart::{describe_uninstall_targets, uninstall_and_clean_all};
+use crate::console_state::{ConsoleState, DeviceDraft, FileRow, format_bytes};
+use crate::console_tasks::{
+    ConsoleTaskCoordinator, MAX_TRANSFER_HISTORY, ProbeOutcome, RemoteFilesState, RepaintHook,
 };
 use crate::host_service::HostRuntimeConfig;
-use crate::remote_client::{
-    IrohRemoteClient, PeerTarget, PullDestination, RemoteClient, TransferProgress,
-};
-use crate::runtime_config::{
-    CliOverrides, DEFAULT_BITRATE_KBPS, DEFAULT_FPS, DEFAULT_KEY_FILE, DEFAULT_MAX_WIDTH,
-    DEFAULT_MONITOR, DEFAULT_TRANSFER_DIR, build_session_spec_from_app, clamp_fps,
-    clamp_screenshots_mb, clamp_transfer_dir_mb, clamp_upload_file_mb, resolve_host_config,
-};
-
-const MAX_TRANSFER_HISTORY: usize = 30;
+use crate::remote_client::{IrohRemoteClient, RemoteClient};
 
 /// 启动参数上下文（传递给原生 C/S 桌面主窗口）。
 pub struct DesktopUiInit {
@@ -135,69 +120,9 @@ impl UiPalette {
     }
 }
 
-#[derive(Debug, Clone)]
-struct MonitorItem {
-    index: usize,
-    name: String,
-    width: u16,
-    height: u16,
-    is_primary: bool,
-}
-
-#[derive(Debug, Clone)]
-struct FileRow {
-    name: String,
-    size: u64,
-}
-
-#[derive(Debug, Clone)]
-struct TransferRecord {
-    is_upload: bool,
-    filename: String,
-    bytes: u64,
-    elapsed_secs: f64,
-    ok: bool,
-    detail: String,
-}
-
-#[derive(Debug, Clone)]
-enum ProbeOutcome {
-    Idle,
-    Loading(String),
-    PingOk {
-        path_kind: String,
-        path_detail: String,
-        rtt_ms: f64,
-        host_note: String,
-    },
-    Err(String),
-}
-
-#[derive(Debug, Clone)]
-enum RemoteFilesState {
-    Idle,
-    Loading(String),
-    Loaded { dir: String, files: Vec<FileRow> },
-    Err(String),
-}
-
-enum AsyncEvent {
-    Probe(ProbeOutcome),
-    RemoteFiles(RemoteFilesState),
-    TransferProgress {
-        transferred_bytes: u64,
-        total_bytes: u64,
-        status: String,
-    },
-    TransferDone {
-        record: TransferRecord,
-        notice: (String, bool),
-    },
-    Autostart {
-        info: AutostartStatusInfo,
-        notice: Option<(String, bool)>,
-    },
-    Monitors(Vec<MonitorItem>),
+fn repaint_hook(ctx: &egui::Context) -> RepaintHook {
+    let repaint = ctx.clone();
+    Arc::new(move || repaint.request_repaint())
 }
 
 /// 在主线程启动纯原生 C/S 桌面控制端/被控端统一界面（无浏览器、无本地 HTTP 服务）。
@@ -569,33 +494,17 @@ fn draw_brand_emblem(ui: &mut egui::Ui, p: UiPalette) {
 }
 
 struct MeshDeskApp {
-    rt_handle: Handle,
-    remote_client: Arc<dyn RemoteClient>,
-    host_cfg: Arc<RwLock<HostRuntimeConfig>>,
-    config_path: PathBuf,
+    state: ConsoleState,
+    tasks: ConsoleTaskCoordinator,
     explicit_config: Option<PathBuf>,
-    active_relay_url: Option<RelayUrl>,
-    active_key_path: PathBuf,
-
     endpoint_id: String,
     ticket: String,
-    saved_cfg: AppConfig,
 
-    // UI navigation & theme
+    // Pure UI ephemeral state
     tab: NavTab,
     dark_mode: bool,
     show_ticket: bool,
-    dirty: bool,
-
-    // Notice banner (message, is_error, created_at)
     notice: Option<(String, bool, Instant)>,
-
-    // Quick connect & probe
-    quick_target: String,
-    probe: ProbeOutcome,
-
-    // Device address book
-    devices: Vec<SavedDevice>,
     device_search: String,
     device_group_filter: String,
     editing_device_idx: Option<usize>,
@@ -604,73 +513,21 @@ struct MeshDeskApp {
     dev_form_group: String,
     dev_form_note: String,
     dev_form_pinned: bool,
-
-    // File transfer center
-    remote_files: RemoteFilesState,
     remote_file_filter: String,
-    local_files: Vec<FileRow>,
-    local_shared_bytes: u64,
-    screenshots_bytes: u64,
     custom_upload_path: String,
-    transfer_busy: bool,
-    transfer_status: String,
-    transfer_progress: Option<(u64, u64)>,
-    transfer_history: VecDeque<TransferRecord>,
-
-    // Form fields - common
-    relay_url_str: String,
-    key_path_str: String,
-    access_token_str: String,
     show_access_token: bool,
-
-    // Form fields - host
-    host_enabled: bool,
-    host_allow_input: bool,
-    host_file_transfer: bool,
-    host_clipboard: bool,
-    host_audio: bool,
-    host_monitor: usize,
-    host_transfer_dir: String,
-    host_max_upload_mb: u64,
-    host_max_transfer_dir_mb: u64,
-    host_bitrate_kbps: u32,
-    host_access_token: String,
     show_host_token: bool,
-    allow_peers: Vec<String>,
     new_allow_peer: String,
-
-    // Form fields - client
-    client_peer_id: String,
-    client_access_token: String,
     show_client_token: bool,
-    client_max_width: u16,
-    client_fps: u8,
-    client_bitrate_kbps: u32,
-    client_monitor: usize,
-    client_view_only: bool,
-    client_clipboard: bool,
-    client_audio: bool,
-    client_auto_reconnect: bool,
-    client_max_screenshots_mb: u64,
-
-    // System info
-    monitors: Vec<MonitorItem>,
-    autostart: AutostartStatusInfo,
-    autostart_busy: bool,
     confirm_uninstall_all: bool,
     uninstall_busy: bool,
     toml_preview: String,
-
-    // Async event channel
-    ev_tx: mpsc::Sender<AsyncEvent>,
-    ev_rx: mpsc::Receiver<AsyncEvent>,
 }
 
 impl MeshDeskApp {
     fn new(init: DesktopUiInit) -> Self {
         let endpoint_id = init.endpoint.id().to_string();
         let ticket = format_ticket(&init.endpoint).to_string();
-        let (ev_tx, ev_rx) = mpsc::channel();
 
         let toml_preview = truncate_utf8(
             std::fs::read_to_string(&init.config_path)
@@ -679,25 +536,29 @@ impl MeshDeskApp {
         );
 
         let remote_client: Arc<dyn RemoteClient> = Arc::new(IrohRemoteClient::new(init.endpoint));
-        let mut app = Self {
-            rt_handle: init.rt_handle,
-            remote_client,
-            host_cfg: init.host_cfg,
-            config_path: init.config_path,
+        let mut state = ConsoleState::new(
+            init.app_cfg,
+            init.host_cfg,
+            init.config_path,
+            init.active_relay_url,
+            init.active_key_path,
+        );
+        state.refresh_local_storage_stats();
+
+        let tasks = ConsoleTaskCoordinator::new(init.rt_handle, remote_client);
+        tasks.refresh_monitors_async(None);
+        tasks.refresh_autostart_async(None);
+
+        Self {
+            state,
+            tasks,
             explicit_config: init.explicit_config,
-            active_relay_url: init.active_relay_url,
-            active_key_path: init.active_key_path,
             endpoint_id,
             ticket,
-            saved_cfg: init.app_cfg.clone(),
             tab: NavTab::Overview,
             dark_mode: true,
             show_ticket: false,
-            dirty: false,
             notice: None,
-            quick_target: init.app_cfg.client.peer_id.clone().unwrap_or_default(),
-            probe: ProbeOutcome::Idle,
-            devices: Vec::new(),
             device_search: String::new(),
             device_group_filter: "全部".to_string(),
             editing_device_idx: None,
@@ -706,245 +567,15 @@ impl MeshDeskApp {
             dev_form_group: "默认".to_string(),
             dev_form_note: String::new(),
             dev_form_pinned: false,
-            remote_files: RemoteFilesState::Idle,
             remote_file_filter: String::new(),
-            local_files: Vec::new(),
-            local_shared_bytes: 0,
-            screenshots_bytes: 0,
             custom_upload_path: String::new(),
-            transfer_busy: false,
-            transfer_status: String::new(),
-            transfer_progress: None,
-            transfer_history: VecDeque::with_capacity(MAX_TRANSFER_HISTORY),
-            relay_url_str: String::new(),
-            key_path_str: String::new(),
-            access_token_str: String::new(),
             show_access_token: false,
-            host_enabled: true,
-            host_allow_input: true,
-            host_file_transfer: true,
-            host_clipboard: true,
-            host_audio: true,
-            host_monitor: 0,
-            host_transfer_dir: "meshdesk-shared".to_string(),
-            host_max_upload_mb: DEFAULT_MAX_UPLOAD_FILE_MB,
-            host_max_transfer_dir_mb: DEFAULT_MAX_TRANSFER_DIR_MB,
-            host_bitrate_kbps: 4000,
-            host_access_token: String::new(),
             show_host_token: false,
-            allow_peers: Vec::new(),
             new_allow_peer: String::new(),
-            client_peer_id: String::new(),
-            client_access_token: String::new(),
             show_client_token: false,
-            client_max_width: 1280,
-            client_fps: 30,
-            client_bitrate_kbps: 4000,
-            client_monitor: 0,
-            client_view_only: false,
-            client_clipboard: true,
-            client_audio: true,
-            client_auto_reconnect: true,
-            client_max_screenshots_mb: DEFAULT_MAX_SCREENSHOTS_MB,
-            monitors: Vec::new(),
-            autostart: AutostartStatusInfo {
-                supported: true,
-                installed: false,
-                running: false,
-                state: "检测中...".to_string(),
-                detail: String::new(),
-            },
-            autostart_busy: false,
             confirm_uninstall_all: false,
             uninstall_busy: false,
             toml_preview,
-            ev_tx,
-            ev_rx,
-        };
-
-        app.load_form_from_config(&init.app_cfg);
-        app.refresh_local_storage_stats();
-        app.refresh_monitors_async();
-        app.refresh_autostart_async();
-        app
-    }
-
-    fn load_form_from_config(&mut self, cfg: &AppConfig) {
-        self.relay_url_str = cfg.relay_url.clone().unwrap_or_default();
-        self.key_path_str = cfg
-            .key_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| DEFAULT_KEY_FILE.to_string());
-        self.access_token_str = cfg.access_token.clone().unwrap_or_default();
-
-        let h = &cfg.host;
-        self.host_enabled = h.enabled.unwrap_or(true);
-        self.host_allow_input = h.allow_input.unwrap_or(true);
-        self.host_file_transfer = h.file_transfer.unwrap_or(true);
-        self.host_clipboard = h.clipboard.unwrap_or(true);
-        self.host_audio = h.audio.unwrap_or(true);
-        self.host_monitor = h.monitor.unwrap_or(DEFAULT_MONITOR);
-        self.host_transfer_dir = h
-            .transfer_dir
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| DEFAULT_TRANSFER_DIR.to_string());
-        self.host_max_upload_mb =
-            clamp_upload_file_mb(h.max_upload_file_mb.unwrap_or(DEFAULT_MAX_UPLOAD_FILE_MB));
-        self.host_max_transfer_dir_mb =
-            clamp_transfer_dir_mb(h.max_transfer_dir_mb.unwrap_or(DEFAULT_MAX_TRANSFER_DIR_MB));
-        self.host_bitrate_kbps = h.bitrate_kbps.unwrap_or(DEFAULT_BITRATE_KBPS);
-        self.host_access_token = h.access_token.clone().unwrap_or_default();
-        self.allow_peers = h.allow_peers.clone();
-
-        let c = &cfg.client;
-        self.client_peer_id = c.peer_id.clone().unwrap_or_default();
-        if self.quick_target.trim().is_empty() && !self.client_peer_id.is_empty() {
-            self.quick_target = self.client_peer_id.clone();
-        }
-        self.client_access_token = c.access_token.clone().unwrap_or_default();
-        self.client_max_width = c.max_width.unwrap_or(DEFAULT_MAX_WIDTH);
-        self.client_fps = clamp_fps(c.fps.unwrap_or(DEFAULT_FPS));
-        self.client_bitrate_kbps = c.bitrate_kbps.unwrap_or(DEFAULT_BITRATE_KBPS);
-        self.client_monitor = c.monitor.unwrap_or(DEFAULT_MONITOR);
-        self.client_view_only = c.view_only.unwrap_or(false);
-        self.client_clipboard = c.clipboard.unwrap_or(true);
-        self.client_audio = c.audio.unwrap_or(true);
-        self.client_auto_reconnect = c.auto_reconnect.unwrap_or(true);
-        self.client_max_screenshots_mb =
-            clamp_screenshots_mb(c.max_screenshots_mb.unwrap_or(DEFAULT_MAX_SCREENSHOTS_MB));
-
-        self.devices = cfg.devices.iter().take(MAX_SAVED_DEVICES).cloned().collect();
-        self.dirty = false;
-    }
-
-    fn collect_config(&self) -> AppConfig {
-        let opt = |s: &str| {
-            let t = s.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t.to_string())
-            }
-        };
-        let opt_path = |s: &str, default: &str| {
-            let t = s.trim();
-            Some(PathBuf::from(if t.is_empty() { default } else { t }))
-        };
-
-        let mut cfg = AppConfig::default();
-        cfg.relay_url = opt(&self.relay_url_str);
-        cfg.key_path = opt_path(&self.key_path_str, DEFAULT_KEY_FILE);
-        cfg.access_token = opt(&self.access_token_str);
-
-        cfg.host.enabled = Some(self.host_enabled);
-        cfg.host.allow_peers = self
-            .allow_peers
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        cfg.host.access_token = opt(&self.host_access_token);
-        cfg.host.transfer_dir = opt_path(&self.host_transfer_dir, DEFAULT_TRANSFER_DIR);
-        cfg.host.file_transfer = Some(self.host_file_transfer);
-        cfg.host.max_upload_file_mb = Some(clamp_upload_file_mb(self.host_max_upload_mb));
-        cfg.host.max_transfer_dir_mb = Some(clamp_transfer_dir_mb(self.host_max_transfer_dir_mb));
-        cfg.host.monitor = Some(self.host_monitor);
-        cfg.host.bitrate_kbps = Some(self.host_bitrate_kbps);
-        cfg.host.allow_input = Some(self.host_allow_input);
-        cfg.host.clipboard = Some(self.host_clipboard);
-        cfg.host.audio = Some(self.host_audio);
-
-        cfg.client.peer_id = opt(&self.client_peer_id);
-        cfg.client.access_token = opt(&self.client_access_token);
-        cfg.client.max_width = Some(self.client_max_width);
-        cfg.client.fps = Some(clamp_fps(self.client_fps));
-        cfg.client.bitrate_kbps = Some(self.client_bitrate_kbps);
-        cfg.client.monitor = Some(self.client_monitor);
-        cfg.client.view_only = Some(self.client_view_only);
-        cfg.client.clipboard = Some(self.client_clipboard);
-        cfg.client.audio = Some(self.client_audio);
-        cfg.client.auto_reconnect = Some(self.client_auto_reconnect);
-        cfg.client.max_screenshots_mb = Some(clamp_screenshots_mb(self.client_max_screenshots_mb));
-
-        cfg.devices = self
-            .devices
-            .iter()
-            .take(MAX_SAVED_DEVICES)
-            .cloned()
-            .collect();
-        cfg
-    }
-
-    fn resolved_transfer_dir(&self) -> PathBuf {
-        let raw = self.host_transfer_dir.trim();
-        let rel = if raw.is_empty() {
-            "meshdesk-shared"
-        } else {
-            raw
-        };
-        resolve_data_path(Path::new(rel))
-    }
-
-    fn storage_governance(&self) -> StorageGovernance {
-        StorageGovernance::new(StoragePolicy::from_mb(
-            self.resolved_transfer_dir(),
-            self.host_max_upload_mb,
-            self.host_max_transfer_dir_mb,
-            self.client_max_screenshots_mb,
-        ))
-    }
-
-    fn resolved_screenshots_dir(&self) -> PathBuf {
-        self.storage_governance().screenshots_dir().to_path_buf()
-    }
-
-    fn refresh_local_storage_stats(&mut self) {
-        let gov = self.storage_governance();
-        let shared_dir = gov.shared_dir().to_path_buf();
-        let _ = std::fs::create_dir_all(&shared_dir);
-        let usage = gov.usage();
-        self.local_shared_bytes = usage.shared_dir_bytes;
-        self.screenshots_bytes = usage.screenshots_bytes;
-
-        let mut rows = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&shared_dir) {
-            for entry in rd.flatten() {
-                if let Ok(meta) = entry.metadata()
-                    && meta.is_file()
-                    && let Some(name) = entry.file_name().to_str()
-                {
-                    if name.ends_with(".meshdesk.part") {
-                        continue;
-                    }
-                    rows.push(FileRow {
-                        name: name.to_string(),
-                        size: meta.len(),
-                    });
-                }
-            }
-        }
-        rows.sort_by(|a, b| a.name.cmp(&b.name));
-        self.local_files = rows;
-    }
-
-    fn run_manual_cleanup(&mut self) {
-        let report = self.storage_governance().run_hygiene(HygieneMode::Manual);
-        self.refresh_local_storage_stats();
-        if report.total_actions() == 0 {
-            self.set_notice("检查完成，当前没有可清理的残留分片、超限截图或超大日志", false);
-        } else {
-            self.set_notice(
-                format!(
-                    "清理完成：移除 {} 个残留分片、裁剪 {} 张旧截图、截断 {} 个超大日志，共释放 {}",
-                    report.removed_part_files,
-                    report.pruned_screenshots,
-                    report.truncated_logs,
-                    format_bytes(report.reclaimed_bytes)
-                ),
-                false,
-            );
         }
     }
 
@@ -953,181 +584,40 @@ impl MeshDeskApp {
     }
 
     fn save_config(&mut self) {
-        let next_cfg = self.collect_config();
-        if let Some(raw) = &next_cfg.relay_url
-            && let Err(err) = raw.parse::<RelayUrl>()
-        {
-            self.set_notice(format!("中继地址无效：{err}"), true);
-            return;
-        }
-
-        let next_host_runtime = match resolve_host_config(&next_cfg, &CliOverrides::default()) {
-            Ok(h) => h,
-            Err(err) => {
-                self.set_notice(format!("被控端配置校验失败：{err}"), true);
-                return;
+        match self.state.save() {
+            Ok(outcome) => {
+                self.toml_preview = truncate_utf8(outcome.rendered_toml, 65536);
+                self.set_notice(outcome.message, false);
             }
-        };
-
-        let rendered = match save_app_config(&self.config_path, &next_cfg) {
-            Ok(r) => r,
-            Err(err) => {
-                self.set_notice(format!("保存 meshdesk.toml 失败：{err}"), true);
-                return;
-            }
-        };
-
-        {
-            let mut guard = self.host_cfg.write().unwrap_or_else(|e| e.into_inner());
-            *guard = next_host_runtime;
-        }
-
-        let active_relay_str = self.active_relay_url.as_ref().map(|u| u.to_string());
-        let relay_changed = next_cfg.relay_url.as_deref() != active_relay_str.as_deref();
-        let next_key = next_cfg
-            .key_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("meshdesk.key"));
-        let key_changed = next_key != self.active_key_path;
-
-        self.saved_cfg = next_cfg.clone();
-        self.toml_preview = truncate_utf8(rendered, 65536);
-        self.dirty = false;
-        self.refresh_local_storage_stats();
-
-        if relay_changed || key_changed {
-            self.set_notice(
-                "配置已保存（被控参数已热生效；中继地址或私钥路径变更将在重启 MeshDesk 后生效）",
-                false,
-            );
-        } else {
-            self.set_notice("配置已保存至 meshdesk.toml，被控端参数已即时热重载！", false);
+            Err(err) => self.set_notice(err.to_string(), true),
         }
     }
 
-    fn touch_device_connected(&mut self, target: &str) {
-        let now = now_unix_secs();
-        if let Some(dev) = self.devices.iter_mut().find(|d| d.peer_id == target) {
-            dev.last_connected_unix = now;
-            let cfg = self.collect_config();
-            if let Ok(rendered) = save_app_config(&self.config_path, &cfg) {
-                self.saved_cfg = cfg;
-                self.toml_preview = truncate_utf8(rendered, 65536);
-            }
-        }
+    fn run_manual_cleanup(&mut self) {
+        let outcome = self.state.run_manual_cleanup();
+        self.set_notice(outcome.message, false);
     }
 
     fn save_device_form(&mut self) {
-        let name = self.dev_form_name.trim().to_string();
-        let peer_id = self.dev_form_peer_id.trim().to_string();
-        let group = {
-            let g = self.dev_form_group.trim();
-            if g.is_empty() {
-                "默认".to_string()
-            } else {
-                g.to_string()
-            }
+        let draft = DeviceDraft {
+            name: self.dev_form_name.clone(),
+            peer_id: self.dev_form_peer_id.clone(),
+            group: self.dev_form_group.clone(),
+            note: self.dev_form_note.clone(),
+            pinned: self.dev_form_pinned,
         };
-        let note = self.dev_form_note.trim().to_string();
-
-        if name.is_empty() || peer_id.is_empty() {
-            self.set_notice("请填写设备别名与远端节点 ID", true);
-            return;
+        match self.state.upsert_device(self.editing_device_idx, draft) {
+            Ok((name, outcome)) => {
+                self.editing_device_idx = None;
+                self.dev_form_name.clear();
+                self.dev_form_peer_id.clear();
+                self.dev_form_note.clear();
+                self.dev_form_pinned = false;
+                self.toml_preview = truncate_utf8(outcome.rendered_toml, 65536);
+                self.set_notice(format!("已保存设备「{name}」到设备簿"), false);
+            }
+            Err(err) => self.set_notice(err.to_string(), true),
         }
-
-        if let Some(idx) = self.editing_device_idx {
-            if let Some(d) = self.devices.get_mut(idx) {
-                d.name = name.clone();
-                d.peer_id = peer_id;
-                d.group = group;
-                d.note = note;
-                d.pinned = self.dev_form_pinned;
-            }
-            self.editing_device_idx = None;
-        } else {
-            if self.devices.len() >= MAX_SAVED_DEVICES {
-                self.set_notice(
-                    format!("设备簿已达到上限（{MAX_SAVED_DEVICES} 台），请先清理旧设备"),
-                    true,
-                );
-                return;
-            }
-            if let Some(existing) = self.devices.iter_mut().find(|d| d.peer_id == peer_id) {
-                existing.name = name.clone();
-                existing.group = group;
-                existing.note = note;
-                existing.pinned = self.dev_form_pinned;
-            } else {
-                self.devices.push(SavedDevice {
-                    name: name.clone(),
-                    peer_id,
-                    group,
-                    note,
-                    pinned: self.dev_form_pinned,
-                    last_connected_unix: 0,
-                });
-            }
-        }
-
-        self.dev_form_name.clear();
-        self.dev_form_peer_id.clear();
-        self.dev_form_note.clear();
-        self.dev_form_pinned = false;
-        self.save_config();
-        self.set_notice(format!("已保存设备「{name}」到设备簿"), false);
-    }
-
-    fn refresh_monitors_async(&self) {
-        let tx = self.ev_tx.clone();
-        std::thread::spawn(move || {
-            let list = ScreenCapturer::list_monitors()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|m| MonitorItem {
-                    index: m.index,
-                    name: m.name,
-                    width: m.width,
-                    height: m.height,
-                    is_primary: m.is_primary,
-                })
-                .collect();
-            let _ = tx.send(AsyncEvent::Monitors(list));
-        });
-    }
-
-    fn refresh_autostart_async(&self) {
-        let tx = self.ev_tx.clone();
-        std::thread::spawn(move || {
-            let info = query_autostart_status().unwrap_or_else(|err| AutostartStatusInfo {
-                supported: true,
-                installed: false,
-                running: false,
-                state: "查询失败".to_string(),
-                detail: err.to_string(),
-            });
-            let _ = tx.send(AsyncEvent::Autostart { info, notice: None });
-        });
-    }
-
-    fn trigger_autostart_install(&mut self) {
-        self.autostart_busy = true;
-        let tx = self.ev_tx.clone();
-        let cfg_opt = self.explicit_config.clone();
-        std::thread::spawn(move || {
-            let res = install_autostart(cfg_opt.as_ref());
-            let info = query_autostart_status().unwrap_or_else(|err| AutostartStatusInfo {
-                supported: true,
-                installed: false,
-                running: false,
-                state: "查询失败".to_string(),
-                detail: err.to_string(),
-            });
-            let notice = match res {
-                Ok(()) => Some(("开机后台自启已安装并启动！".to_string(), false)),
-                Err(err) => Some((format!("开启自启失败：{err}"), true)),
-            };
-            let _ = tx.send(AsyncEvent::Autostart { info, notice });
-        });
     }
 
     fn trigger_uninstall_and_clean_all(&mut self) {
@@ -1135,7 +625,7 @@ impl MeshDeskApp {
             return;
         }
         self.uninstall_busy = true;
-        match uninstall_and_clean_all(Some(&self.config_path)) {
+        match uninstall_and_clean_all(Some(self.state.config_path())) {
             Ok(summary) => {
                 self.set_notice(format!("{summary}，程序即将自动退出..."), false);
                 std::thread::spawn(|| {
@@ -1150,70 +640,12 @@ impl MeshDeskApp {
         }
     }
 
-    fn trigger_autostart_uninstall(&mut self) {
-        self.autostart_busy = true;
-        let tx = self.ev_tx.clone();
-        std::thread::spawn(move || {
-            let res = uninstall_autostart();
-            let info = query_autostart_status().unwrap_or_else(|err| AutostartStatusInfo {
-                supported: true,
-                installed: false,
-                running: false,
-                state: "查询失败".to_string(),
-                detail: err.to_string(),
-            });
-            let notice = match res {
-                Ok(()) => Some(("已停止并卸载开机后台自启。".to_string(), false)),
-                Err(err) => Some((format!("卸载自启失败：{err}"), true)),
-            };
-            let _ = tx.send(AsyncEvent::Autostart { info, notice });
-        });
-    }
-
-    fn effective_relay_url(&self) -> Result<Option<RelayUrl>> {
-        let raw = self.relay_url_str.trim();
-        if !raw.is_empty() {
-            Ok(Some(raw.parse::<RelayUrl>().context("中继地址格式无效")?))
-        } else {
-            Ok(self.active_relay_url.clone())
-        }
-    }
-
-    fn effective_client_token(&self) -> Option<String> {
-        let c = self.client_access_token.trim();
-        if !c.is_empty() {
-            return Some(c.to_string());
-        }
-        let g = self.access_token_str.trim();
-        if !g.is_empty() {
-            return Some(g.to_string());
-        }
-        None
-    }
-
-    fn active_target_str(&self) -> String {
-        let q = self.quick_target.trim();
-        if !q.is_empty() {
-            q.to_string()
-        } else {
-            self.client_peer_id.trim().to_string()
-        }
-    }
-
     fn launch_remote_desktop(&mut self, override_target: Option<&str>, force_view_only: bool) {
-        let target = match override_target {
-            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
-            _ => self.active_target_str(),
-        };
-        let draft_cfg = self.collect_config();
-        let spec = match build_session_spec_from_app(
-            &draft_cfg,
-            &target,
-            force_view_only,
-            self.active_relay_url.as_ref(),
-            Some(&self.active_key_path),
-        ) {
-            Ok(s) => s,
+        let (target, spec) = match self
+            .state
+            .build_session_spec(override_target, force_view_only)
+        {
+            Ok(pair) => pair,
             Err(err) => {
                 self.set_notice(format!("{err}"), true);
                 return;
@@ -1223,7 +655,9 @@ impl MeshDeskApp {
         match spec.spawn_child_window() {
             Ok(pid) => {
                 info!(pid, %target, "launched native remote desktop window via session spec");
-                self.touch_device_connected(&target);
+                if let Some(rendered) = self.state.touch_device_connected(&target) {
+                    self.toml_preview = truncate_utf8(rendered, 65536);
+                }
                 let mode_tag = if spec.view_only {
                     "仅观看"
                 } else {
@@ -1240,330 +674,74 @@ impl MeshDeskApp {
         }
     }
 
-    fn resolve_peer_target(
-        &mut self,
-        override_target: Option<&str>,
-        timeout: Option<Duration>,
-    ) -> Option<PeerTarget> {
-        let target = match override_target {
-            Some(t) if !t.trim().is_empty() => t.trim().to_string(),
-            _ => self.active_target_str(),
-        };
-        if target.is_empty() {
-            self.set_notice("请先输入远端节点 ID 或连接凭证", true);
-            return None;
-        }
-        let relay = match self.effective_relay_url() {
-            Ok(r) => r,
-            Err(err) => {
-                self.set_notice(format!("{err}"), true);
-                return None;
-            }
-        };
-        let addr = match parse_target_auto(&target, relay.as_ref()) {
-            Ok((_, addr)) => addr,
-            Err(err) => {
-                self.set_notice(format!("目标地址无效：{err}"), true);
-                return None;
-            }
-        };
-        Some(PeerTarget {
-            addr,
-            access_token: self.effective_client_token(),
-            timeout,
-        })
-    }
-
     fn trigger_ping_probe(&mut self, ctx: &egui::Context, override_target: Option<&str>) {
-        let Some(target) = self.resolve_peer_target(override_target, Some(Duration::from_secs(12)))
-        else {
-            return;
-        };
-
-        self.probe = ProbeOutcome::Loading("正在探测远端节点连通性与 NAT 打洞状态...".to_string());
-        let client = Arc::clone(&self.remote_client);
-        let tx = self.ev_tx.clone();
-        let repaint = ctx.clone();
-
-        self.rt_handle.spawn(async move {
-            let outcome = match client.ping_once(&target, "desktop-probe").await {
-                Ok(sample) => {
-                    let rtt_ms = (sample.rtt.as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
-                    ProbeOutcome::PingOk {
-                        path_kind: sample.path.kind.to_string(),
-                        path_detail: sample.path.to_string(),
-                        rtt_ms,
-                        host_note: sample.host_note,
-                    }
-                }
-                Err(err) => ProbeOutcome::Err(format!("探测失败：{err}")),
-            };
-            let _ = tx.send(AsyncEvent::Probe(outcome));
-            repaint.request_repaint();
-        });
+        match self
+            .state
+            .resolve_peer_target(override_target, Some(Duration::from_secs(12)))
+        {
+            Ok(target) => self.tasks.start_ping_probe(target, repaint_hook(ctx)),
+            Err(err) => self.set_notice(err.to_string(), true),
+        }
     }
 
     fn trigger_list_files(&mut self, ctx: &egui::Context, override_target: Option<&str>) {
-        let Some(target) = self.resolve_peer_target(override_target, Some(Duration::from_secs(12)))
-        else {
-            return;
-        };
-
-        self.remote_files = RemoteFilesState::Loading("正在读取远端共享目录...".to_string());
-        self.remote_file_filter.clear();
-        let client = Arc::clone(&self.remote_client);
-        let tx = self.ev_tx.clone();
-        let repaint = ctx.clone();
-
-        self.rt_handle.spawn(async move {
-            let state = match client.list_files(&target).await {
-                Ok(listing) => RemoteFilesState::Loaded {
-                    dir: listing.dir,
-                    files: listing
-                        .files
-                        .into_iter()
-                        .map(|f| FileRow {
-                            name: f.name,
-                            size: f.size,
-                        })
-                        .collect(),
-                },
-                Err(err) => RemoteFilesState::Err(format!("读取失败：{err}")),
-            };
-            let _ = tx.send(AsyncEvent::RemoteFiles(state));
-            repaint.request_repaint();
-        });
+        match self
+            .state
+            .resolve_peer_target(override_target, Some(Duration::from_secs(12)))
+        {
+            Ok(target) => {
+                self.remote_file_filter.clear();
+                self.tasks.start_list_files(target, repaint_hook(ctx));
+            }
+            Err(err) => self.set_notice(err.to_string(), true),
+        }
     }
 
     fn trigger_pull_file(&mut self, ctx: &egui::Context, remote_name: String) {
-        if self.transfer_busy {
-            self.set_notice("当前已有文件传输任务正在进行，请稍候", true);
-            return;
-        }
-        let Some(target) = self.resolve_peer_target(None, None) else {
-            return;
-        };
-
-        let dest_dir = self.resolved_transfer_dir();
-        let _ = std::fs::create_dir_all(&dest_dir);
-
-        self.transfer_busy = true;
-        self.transfer_progress = Some((0, 0));
-        self.transfer_status = format!("正在下载：{remote_name} ...");
-
-        let client = Arc::clone(&self.remote_client);
-        let tx = self.ev_tx.clone();
-        let repaint = ctx.clone();
-
-        self.rt_handle.spawn(async move {
-            let start = Instant::now();
-            let prog_tx = tx.clone();
-            let prog_repaint = repaint.clone();
-            let prog_name = remote_name.clone();
-            let on_progress = Arc::new(move |p: TransferProgress| {
-                let mbps = (p.transferred_bytes as f64 / (1024.0 * 1024.0))
-                    / p.elapsed.as_secs_f64().max(0.001);
-                let _ = prog_tx.send(AsyncEvent::TransferProgress {
-                    transferred_bytes: p.transferred_bytes,
-                    total_bytes: p.total_bytes,
-                    status: format!(
-                        "正在下载：{}（{} / {} · {:.2} MiB/s）",
-                        prog_name,
-                        format_bytes(p.transferred_bytes),
-                        format_bytes(p.total_bytes),
-                        mbps
-                    ),
-                });
-                prog_repaint.request_repaint();
-            });
-
-            let res = client
-                .pull_file(
-                    &target,
-                    &remote_name,
-                    PullDestination::IntoDir(dest_dir),
-                    Some(on_progress),
-                )
-                .await;
-
-            let ev = match res {
-                Ok(receipt) => {
-                    let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
-                    let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
-                    let saved = receipt
-                        .saved_path
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| receipt.filename.clone());
-                    AsyncEvent::TransferDone {
-                        record: TransferRecord {
-                            is_upload: false,
-                            filename: remote_name.clone(),
-                            bytes: receipt.bytes,
-                            elapsed_secs: elapsed,
-                            ok: true,
-                            detail: format!("{mbps:.2} MiB/s · CRC32 {:08x}", receipt.crc32),
-                        },
-                        notice: (format!("下载完成：{}（已保存至 {}）", remote_name, saved), false),
-                    }
-                }
-                Err(err) => AsyncEvent::TransferDone {
-                    record: TransferRecord {
-                        is_upload: false,
-                        filename: remote_name.clone(),
-                        bytes: 0,
-                        elapsed_secs: start.elapsed().as_secs_f64().max(0.001),
-                        ok: false,
-                        detail: err.to_string(),
-                    },
-                    notice: (format!("下载 {remote_name} 失败：{err}"), true),
-                },
-            };
-            let _ = tx.send(ev);
-            repaint.request_repaint();
-        });
-    }
-
-    fn trigger_push_file(&mut self, ctx: &egui::Context, local_path: PathBuf) {
-        if self.transfer_busy {
-            self.set_notice("当前已有文件传输任务正在进行，请稍候", true);
-            return;
-        }
-        let Some(target) = self.resolve_peer_target(None, None) else {
-            return;
-        };
-
-        let filename = match local_path.file_name().and_then(|n| n.to_str()) {
-            Some(n) if !n.is_empty() => n.to_string(),
-            _ => {
-                self.set_notice("无效的本地文件路径", true);
+        let target = match self.state.resolve_peer_target(None, None) {
+            Ok(t) => t,
+            Err(err) => {
+                self.set_notice(err.to_string(), true);
                 return;
             }
         };
-
-        self.transfer_busy = true;
-        self.transfer_progress = Some((0, 0));
-        self.transfer_status = format!("正在上传：{filename} ...");
-
-        let client = Arc::clone(&self.remote_client);
-        let tx = self.ev_tx.clone();
-        let repaint = ctx.clone();
-
-        self.rt_handle.spawn(async move {
-            let start = Instant::now();
-            let prog_tx = tx.clone();
-            let prog_repaint = repaint.clone();
-            let prog_name = filename.clone();
-            let on_progress = Arc::new(move |p: TransferProgress| {
-                let mbps = (p.transferred_bytes as f64 / (1024.0 * 1024.0))
-                    / p.elapsed.as_secs_f64().max(0.001);
-                let _ = prog_tx.send(AsyncEvent::TransferProgress {
-                    transferred_bytes: p.transferred_bytes,
-                    total_bytes: p.total_bytes,
-                    status: format!(
-                        "正在上传：{}（{} / {} · {:.2} MiB/s）",
-                        prog_name,
-                        format_bytes(p.transferred_bytes),
-                        format_bytes(p.total_bytes),
-                        mbps
-                    ),
-                });
-                prog_repaint.request_repaint();
-            });
-
-            let res = client
-                .push_file(&target, &local_path, None, Some(on_progress))
-                .await;
-
-            let ev = match res {
-                Ok(receipt) => {
-                    let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
-                    let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
-                    AsyncEvent::TransferDone {
-                        record: TransferRecord {
-                            is_upload: true,
-                            filename: filename.clone(),
-                            bytes: receipt.bytes,
-                            elapsed_secs: elapsed,
-                            ok: true,
-                            detail: format!("{mbps:.2} MiB/s · CRC32 {:08x}", receipt.crc32),
-                        },
-                        notice: (
-                            format!("上传完成：{}（{}）", filename, format_bytes(receipt.bytes)),
-                            false,
-                        ),
-                    }
-                }
-                Err(err) => AsyncEvent::TransferDone {
-                    record: TransferRecord {
-                        is_upload: true,
-                        filename: filename.clone(),
-                        bytes: 0,
-                        elapsed_secs: start.elapsed().as_secs_f64().max(0.001),
-                        ok: false,
-                        detail: err.to_string(),
-                    },
-                    notice: (format!("上传 {filename} 失败：{err}"), true),
-                },
-            };
-            let _ = tx.send(ev);
-            repaint.request_repaint();
-        });
-    }
-
-    fn drain_async_events(&mut self) {
-        while let Ok(ev) = self.ev_rx.try_recv() {
-            match ev {
-                AsyncEvent::Probe(outcome) => self.probe = outcome,
-                AsyncEvent::RemoteFiles(state) => self.remote_files = state,
-                AsyncEvent::TransferProgress {
-                    transferred_bytes,
-                    total_bytes,
-                    status,
-                } => {
-                    self.transfer_progress = Some((transferred_bytes, total_bytes));
-                    self.transfer_status = status;
-                }
-                AsyncEvent::TransferDone { record, notice } => {
-                    self.transfer_busy = false;
-                    self.transfer_progress = None;
-                    self.transfer_status.clear();
-                    if self.transfer_history.len() >= MAX_TRANSFER_HISTORY {
-                        self.transfer_history.pop_back();
-                    }
-                    self.transfer_history.push_front(record);
-                    self.refresh_local_storage_stats();
-                    self.set_notice(notice.0, notice.1);
-                }
-                AsyncEvent::Autostart { info, notice } => {
-                    self.autostart = info;
-                    self.autostart_busy = false;
-                    if let Some((msg, is_err)) = notice {
-                        self.set_notice(msg, is_err);
-                    }
-                }
-                AsyncEvent::Monitors(list) => {
-                    self.monitors = list;
-                }
-            }
+        let dest_dir = self.state.resolved_transfer_dir();
+        if let Err(err) = self
+            .tasks
+            .start_pull_file(target, remote_name, dest_dir, repaint_hook(ctx))
+        {
+            self.set_notice(err.to_string(), true);
         }
     }
 
-    fn security_score(&self) -> (usize, bool, bool, bool) {
-        let has_relay = !self.relay_url_str.trim().is_empty();
-        let has_token =
-            !self.access_token_str.trim().is_empty() || !self.host_access_token.trim().is_empty();
-        let has_allowlist = !self.allow_peers.is_empty();
-        let score = usize::from(has_relay) + usize::from(has_token) + usize::from(has_allowlist);
-        (score, has_relay, has_token, has_allowlist)
+    fn trigger_push_file(&mut self, ctx: &egui::Context, local_path: PathBuf) {
+        let target = match self.state.resolve_peer_target(None, None) {
+            Ok(t) => t,
+            Err(err) => {
+                self.set_notice(err.to_string(), true);
+                return;
+            }
+        };
+        if let Err(err) = self
+            .tasks
+            .start_push_file(target, local_path, repaint_hook(ctx))
+        {
+            self.set_notice(err.to_string(), true);
+        }
+    }
+
+    fn drain_async_events(&mut self) {
+        let report = self.tasks.drain();
+        if report.transfer_finished {
+            self.state.refresh_local_storage_stats();
+        }
+        for (msg, is_err) in report.notices {
+            self.set_notice(msg, is_err);
+        }
     }
 
     fn apply_preset(&mut self, mw: u16, fps: u8, br: u32, view_only: bool, label: &str) {
-        self.client_max_width = mw;
-        self.client_fps = fps;
-        self.client_bitrate_kbps = br;
-        self.client_view_only = view_only;
-        self.dirty = true;
+        self.state.apply_preset(mw, fps, br, view_only);
         self.set_notice(format!("已切换至「{label}」画质档位"), false);
     }
 
@@ -1624,7 +802,7 @@ impl MeshDeskApp {
                     if nav_item_button(ui, p, selected, icon, label).clicked() {
                         self.tab = tab;
                         if tab == NavTab::Files || tab == NavTab::System {
-                            self.refresh_local_storage_stats();
+                            self.state.refresh_local_storage_stats();
                         }
                     }
                     ui.add_space(2.0);
@@ -1665,7 +843,7 @@ impl MeshDeskApp {
                                 egui::RichText::new(format!(
                                     "{os_name} · {} · {} 台已存设备",
                                     std::env::consts::ARCH,
-                                    self.devices.len()
+                                    self.state.devices().len()
                                 ))
                                 .color(p.text_muted)
                                 .size(11.0),
@@ -1728,7 +906,7 @@ impl MeshDeskApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let save_label = if self.dirty {
+                        let save_label = if self.state.dirty() {
                             "保存配置 •"
                         } else {
                             "保存配置"
@@ -1751,13 +929,12 @@ impl MeshDeskApp {
                             self.save_config();
                         }
 
-                        if self.dirty
+                        if self.state.dirty()
                             && ui
                                 .add_sized([80.0, 32.0], egui::Button::new("放弃修改"))
                                 .clicked()
                         {
-                            let prev = self.saved_cfg.clone();
-                            self.load_form_from_config(&prev);
+                            self.state.discard_changes();
                             self.set_notice("已恢复为上次保存的配置", false);
                         }
 
@@ -1820,30 +997,30 @@ impl MeshDeskApp {
 
     fn render_overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: UiPalette) {
         // 4 KPI summary cards
-        let (sec_score, _, _, _) = self.security_score();
-        let (relay_title, relay_bg, relay_fg) = if self.active_relay_url.is_some() {
+        let sec_score = self.state.security_posture().score;
+        let (relay_title, relay_bg, relay_fg) = if self.state.active_relay_url().is_some() {
             ("私有中继", p.success_soft, p.success)
         } else {
             ("公共中继", p.warning_soft, p.warning)
         };
-        let mon_text = if self.monitors.is_empty() {
+        let mon_text = if self.tasks.monitors().is_empty() {
             "默认主屏".to_string()
         } else {
             let m = self
                 .monitors
                 .iter()
                 .find(|m| m.is_primary)
-                .unwrap_or(&self.monitors[0]);
-            format!("{} 屏 · {}×{}", self.monitors.len(), m.width, m.height)
+                .unwrap_or(&self.tasks.monitors()[0]);
+            format!("{} 屏 · {}×{}", self.tasks.monitors().len(), m.width, m.height)
         };
         let (sec_bg, sec_fg) = if sec_score == 3 {
             (p.success_soft, p.success)
         } else {
             (p.warning_soft, p.warning)
         };
-        let (auto_text, auto_bg, auto_fg) = if self.autostart.running {
+        let (auto_text, auto_bg, auto_fg) = if self.tasks.autostart().running {
             ("运行中", p.success_soft, p.success)
-        } else if self.autostart.installed {
+        } else if self.tasks.autostart().installed {
             ("已安装", p.warning_soft, p.warning)
         } else {
             ("未开启", p.accent_soft, p.accent)
@@ -1859,7 +1036,7 @@ impl MeshDeskApp {
                     });
                 });
                 ui.add_space(6.0);
-                let sub = if self.active_relay_url.is_some() {
+                let sub = if self.state.active_relay_url().is_some() {
                     "已连接自建节点"
                 } else {
                     "建议配置私有中继"
@@ -1923,7 +1100,7 @@ impl MeshDeskApp {
                 ui.label(
                     egui::RichText::new(format!(
                         "共享已用 {}",
-                        format_bytes(self.local_shared_bytes)
+                        format_bytes(self.state.local_shared_bytes())
                     ))
                     .strong()
                     .size(13.5),
@@ -1947,13 +1124,13 @@ impl MeshDeskApp {
                         ui,
                         &format!(
                             "{}px · {}帧 · {}kbps",
-                            if self.client_max_width == 0 {
+                            if self.state.draft.client_max_width == 0 {
                                 "原生".to_string()
                             } else {
-                                self.client_max_width.to_string()
+                                self.state.draft.client_max_width.to_string()
                             },
-                            self.client_fps,
-                            self.client_bitrate_kbps
+                            self.state.draft.client_fps,
+                            self.state.draft.client_bitrate_kbps
                         ),
                         p.accent_soft,
                         p.accent,
@@ -1970,7 +1147,7 @@ impl MeshDeskApp {
             ui.horizontal(|ui| {
                 let edit = ui.add_sized(
                     [ui.available_width() - 232.0, 34.0],
-                    egui::TextEdit::singleline(&mut self.quick_target)
+                    egui::TextEdit::singleline(&mut self.state.draft.quick_target)
                         .font(egui::TextStyle::Monospace)
                         .hint_text("输入远端节点 ID 或连接凭证..."),
                 );
@@ -2024,17 +1201,17 @@ impl MeshDeskApp {
                 }
                 if ui.small_button("打开文件传输").clicked() {
                     self.tab = NavTab::Files;
-                    self.refresh_local_storage_stats();
+                    self.state.refresh_local_storage_stats();
                     self.trigger_list_files(ctx, None);
                 }
                 if ui.small_button("★ 收藏到设备簿").clicked() {
-                    let target = self.active_target_str();
+                    let target = self.state.active_target_str();
                     if target.is_empty() {
                         self.set_notice("请先输入远端节点 ID 再收藏", true);
                     } else {
                         self.dev_form_peer_id = target;
                         if self.dev_form_name.trim().is_empty() {
-                            self.dev_form_name = format!("远端设备 {}", self.devices.len() + 1);
+                            self.dev_form_name = format!("远端设备 {}", self.state.devices().len() + 1);
                         }
                         self.editing_device_idx = None;
                         self.tab = NavTab::Devices;
@@ -2044,7 +1221,7 @@ impl MeshDeskApp {
             });
 
             // Inline NAT Probe Result
-            match self.probe.clone() {
+            match self.tasks.probe().clone() {
                 ProbeOutcome::Idle => {}
                 ProbeOutcome::Loading(msg) => {
                     ui.add_space(10.0);
@@ -2112,17 +1289,9 @@ impl MeshDeskApp {
         });
 
         // Quick-launch Pinned / Recent Devices Strip
-        if !self.devices.is_empty() {
+        if !self.state.devices().is_empty() {
             ui.add_space(12.0);
-            let mut top_indices: Vec<usize> = (0..self.devices.len()).collect();
-            top_indices.sort_by(|&a, &b| {
-                let da = &self.devices[a];
-                let db = &self.devices[b];
-                db.pinned
-                    .cmp(&da.pinned)
-                    .then_with(|| db.last_connected_unix.cmp(&da.last_connected_unix))
-            });
-            top_indices.truncate(4);
+            let top_indices = self.state.top_device_indices(4);
 
             let mut quick_action: Option<(String, bool, bool)> = None;
             card_frame(ui, p).show(ui, |ui| {
@@ -2139,7 +1308,7 @@ impl MeshDeskApp {
                 let count = top_indices.len();
                 ui.columns(count, |cols| {
                     for (slot, &idx) in top_indices.iter().enumerate() {
-                        let dev = &self.devices[idx];
+                        let dev = &self.state.devices()[idx];
                         subtle_card_frame(&cols[slot], p).show(&mut cols[slot], |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
@@ -2190,10 +1359,10 @@ impl MeshDeskApp {
             });
 
             if let Some((peer, view_only, open_files)) = quick_action {
-                self.quick_target = peer.clone();
+                self.state.draft.quick_target = peer.clone();
                 if open_files {
                     self.tab = NavTab::Files;
-                    self.refresh_local_storage_stats();
+                    self.state.refresh_local_storage_stats();
                     self.trigger_list_files(ctx, Some(&peer));
                 } else {
                     self.launch_remote_desktop(Some(&peer), view_only);
@@ -2257,7 +1426,7 @@ impl MeshDeskApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     pill_badge(
                         ui,
-                        &format!("{} / {} 台", self.devices.len(), MAX_SAVED_DEVICES),
+                        &format!("{} / {} 台", self.state.devices().len(), MAX_SAVED_DEVICES),
                         p.accent_soft,
                         p.accent,
                     );
@@ -2329,12 +1498,7 @@ impl MeshDeskApp {
         ui.add_space(12.0);
 
         // Filter bar + Device list
-        let mut groups: Vec<String> = vec!["全部".to_string(), "★ 置顶".to_string()];
-        for d in &self.devices {
-            if !d.group.is_empty() && !groups.iter().any(|g| g == &d.group) {
-                groups.push(d.group.clone());
-            }
-        }
+        let groups = self.state.device_groups();
 
         enum DeviceAction {
             Connect(String, bool),
@@ -2378,35 +1542,7 @@ impl MeshDeskApp {
             });
             ui.add_space(8.0);
 
-            let kw = self.device_search.trim().to_ascii_lowercase();
-            let mut visible_indices: Vec<usize> = self
-                .devices
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| {
-                    let group_ok = match self.device_group_filter.as_str() {
-                        "全部" => true,
-                        "★ 置顶" => d.pinned,
-                        other => d.group == other,
-                    };
-                    let kw_ok = kw.is_empty()
-                        || d.name.to_ascii_lowercase().contains(&kw)
-                        || d.peer_id.to_ascii_lowercase().contains(&kw)
-                        || d.group.to_ascii_lowercase().contains(&kw)
-                        || d.note.to_ascii_lowercase().contains(&kw);
-                    group_ok && kw_ok
-                })
-                .map(|(i, _)| i)
-                .collect();
-
-            visible_indices.sort_by(|&a, &b| {
-                let da = &self.devices[a];
-                let db = &self.devices[b];
-                db.pinned
-                    .cmp(&da.pinned)
-                    .then_with(|| db.last_connected_unix.cmp(&da.last_connected_unix))
-                    .then_with(|| da.name.cmp(&db.name))
-            });
+            let visible_indices = self.state.visible_device_indices(&self.device_group_filter, &self.device_search);
 
             if visible_indices.is_empty() {
                 subtle_card_frame(ui, p).show(ui, |ui| {
@@ -2418,7 +1554,7 @@ impl MeshDeskApp {
                 });
             } else {
                 for idx in visible_indices {
-                    let dev = &self.devices[idx];
+                    let dev = &self.state.devices()[idx];
                     subtle_card_frame(ui, p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -2521,41 +1657,41 @@ impl MeshDeskApp {
         if let Some(act) = action {
             match act {
                 DeviceAction::Connect(peer, view_only) => {
-                    self.quick_target = peer.clone();
+                    self.state.draft.quick_target = peer.clone();
                     self.launch_remote_desktop(Some(&peer), view_only);
                 }
                 DeviceAction::Ping(peer) => {
-                    self.quick_target = peer.clone();
+                    self.state.draft.quick_target = peer.clone();
                     self.tab = NavTab::Overview;
                     self.trigger_ping_probe(ctx, Some(&peer));
                 }
                 DeviceAction::Files(peer) => {
-                    self.quick_target = peer.clone();
+                    self.state.draft.quick_target = peer.clone();
                     self.tab = NavTab::Files;
-                    self.refresh_local_storage_stats();
+                    self.state.refresh_local_storage_stats();
                     self.trigger_list_files(ctx, Some(&peer));
                 }
-                DeviceAction::AllowPeer(peer) => {
-                    if !self.allow_peers.iter().any(|x| x == &peer) {
-                        self.allow_peers.push(peer);
-                        self.save_config();
+                DeviceAction::AllowPeer(peer) => match self.state.add_allow_peer_and_save(peer) {
+                    Ok(Some(outcome)) => {
+                        self.toml_preview = truncate_utf8(outcome.rendered_toml, 65536);
                         self.set_notice("已将该设备加入本机被控白名单并热生效", false);
-                    } else {
-                        self.set_notice("该设备已在本机白名单中", false);
                     }
+                    Ok(None) => self.set_notice("该设备已在本机白名单中", false),
+                    Err(err) => self.set_notice(err.to_string(), true),
                 }
                 DeviceAction::CopyId(peer) => {
                     ctx.copy_text(peer);
                     self.set_notice("已复制设备节点 ID 到剪贴板", false);
                 }
-                DeviceAction::TogglePin(idx) => {
-                    if let Some(d) = self.devices.get_mut(idx) {
-                        d.pinned = !d.pinned;
+                DeviceAction::TogglePin(idx) => match self.state.toggle_device_pin(idx) {
+                    Ok(Some(outcome)) => {
+                        self.toml_preview = truncate_utf8(outcome.rendered_toml, 65536);
                     }
-                    self.save_config();
+                    Ok(None) => {}
+                    Err(err) => self.set_notice(err.to_string(), true),
                 }
                 DeviceAction::Edit(idx) => {
-                    if let Some(d) = self.devices.get(idx).cloned() {
+                    if let Some(d) = self.state.devices().get(idx).cloned() {
                         self.editing_device_idx = Some(idx);
                         self.dev_form_name = d.name;
                         self.dev_form_peer_id = d.peer_id;
@@ -2564,15 +1700,16 @@ impl MeshDeskApp {
                         self.dev_form_pinned = d.pinned;
                     }
                 }
-                DeviceAction::Delete(idx) => {
-                    if idx < self.devices.len() {
-                        let removed = self.devices.remove(idx);
+                DeviceAction::Delete(idx) => match self.state.delete_device(idx) {
+                    Ok(Some((name, outcome))) => {
                         if self.editing_device_idx == Some(idx) {
                             self.editing_device_idx = None;
                         }
-                        self.save_config();
-                        self.set_notice(format!("已从设备簿移除「{}」", removed.name), false);
+                        self.toml_preview = truncate_utf8(outcome.rendered_toml, 65536);
+                        self.set_notice(format!("已从设备簿移除「{name}」"), false);
                     }
+                    Ok(None) => {}
+                    Err(err) => self.set_notice(err.to_string(), true),
                 }
             }
         }
@@ -2584,32 +1721,36 @@ impl MeshDeskApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("目标远端节点").strong().size(14.5));
-                if !self.devices.is_empty() {
+                if !self.state.devices().is_empty() {
                     egui::ComboBox::from_id_salt("files_device_picker")
                         .selected_text("从设备簿快选...")
                         .width(170.0)
                         .show_ui(ui, |ui| {
-                            for dev in &self.devices {
+                            let mut picked_peer: Option<String> = None;
+                            for dev in self.state.devices() {
                                 if ui
                                     .selectable_label(
-                                        self.quick_target == dev.peer_id,
+                                        self.state.draft.quick_target == dev.peer_id,
                                         format!("{} ({})", dev.name, short_id(&dev.peer_id)),
                                     )
                                     .clicked()
                                 {
-                                    self.quick_target = dev.peer_id.clone();
+                                    picked_peer = Some(dev.peer_id.clone());
                                 }
+                            }
+                            if let Some(peer_id) = picked_peer {
+                                self.state.draft.quick_target = peer_id;
                             }
                         });
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("打开本机共享目录").clicked() {
-                        let dir = self.resolved_transfer_dir();
+                        let dir = self.state.resolved_transfer_dir();
                         let _ = std::fs::create_dir_all(&dir);
                         open_in_file_manager(&dir);
                     }
                     if ui.small_button("刷新本机列表").clicked() {
-                        self.refresh_local_storage_stats();
+                        self.state.refresh_local_storage_stats();
                     }
                 });
             });
@@ -2618,7 +1759,7 @@ impl MeshDeskApp {
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [ui.available_width() - 146.0, 30.0],
-                    egui::TextEdit::singleline(&mut self.quick_target)
+                    egui::TextEdit::singleline(&mut self.state.draft.quick_target)
                         .font(egui::TextStyle::Monospace)
                         .hint_text("输入远端节点 ID 或连接凭证"),
                 );
@@ -2639,15 +1780,15 @@ impl MeshDeskApp {
                 }
             });
 
-            if self.transfer_busy {
+            if self.tasks.transfer_busy() {
                 ui.add_space(8.0);
                 subtle_card_frame(ui, p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(egui::RichText::new(&self.transfer_status).strong());
+                        ui.label(egui::RichText::new(self.tasks.transfer_status()).strong());
                     });
-                    if let Some((done, total)) = self.transfer_progress
+                    if let Some((done, total)) = self.tasks.transfer_progress()
                         && total > 0
                     {
                         ui.add_space(4.0);
@@ -2666,9 +1807,9 @@ impl MeshDeskApp {
 
         let mut download_req: Option<String> = None;
         let mut upload_req: Option<PathBuf> = None;
-        let shared_dir = self.resolved_transfer_dir();
-        let quota_bytes = self.host_max_transfer_dir_mb.max(16) * 1024 * 1024;
-        let used_ratio = (self.local_shared_bytes as f32 / quota_bytes as f32).clamp(0.0, 1.0);
+        let shared_dir = self.state.resolved_transfer_dir();
+        let quota_bytes = self.state.draft.host_max_transfer_dir_mb.max(16) * 1024 * 1024;
+        let used_ratio = (self.state.local_shared_bytes() as f32 / quota_bytes as f32).clamp(0.0, 1.0);
 
         ui.columns(2, |cols| {
             // Left: Remote shared directory
@@ -2686,7 +1827,7 @@ impl MeshDeskApp {
                 });
                 ui.add_space(6.0);
 
-                match self.remote_files.clone() {
+                match self.tasks.remote_files().clone() {
                     RemoteFilesState::Idle => {
                         ui.label(
                             egui::RichText::new("点击上方「刷新远端目录」查看远端共享文件。")
@@ -2750,7 +1891,7 @@ impl MeshDeskApp {
                                                     |ui| {
                                                         if ui
                                                             .add_enabled(
-                                                                !self.transfer_busy,
+                                                                !self.tasks.transfer_busy(),
                                                                 egui::Button::new("下载"),
                                                             )
                                                             .clicked()
@@ -2778,8 +1919,8 @@ impl MeshDeskApp {
                     egui::ProgressBar::new(used_ratio)
                         .text(format!(
                             "共享配额：{} / {} MiB",
-                            format_bytes(self.local_shared_bytes),
-                            self.host_max_transfer_dir_mb
+                            format_bytes(self.state.local_shared_bytes()),
+                            self.state.draft.host_max_transfer_dir_mb
                         ))
                         .desired_height(16.0),
                 );
@@ -2793,7 +1934,7 @@ impl MeshDeskApp {
                             .hint_text("或输入任意本地文件路径直接上传..."),
                     );
                     if ui
-                        .add_enabled(!self.transfer_busy, egui::Button::new("上传文件"))
+                        .add_enabled(!self.tasks.transfer_busy(), egui::Button::new("上传文件"))
                         .clicked()
                     {
                         let p_str = self.custom_upload_path.trim().trim_matches('"');
@@ -2808,7 +1949,7 @@ impl MeshDeskApp {
                     .id_salt("local_files_scroll")
                     .max_height(230.0)
                     .show(ui, |ui| {
-                        if self.local_files.is_empty() {
+                        if self.state.local_files().is_empty() {
                             ui.label(
                                 egui::RichText::new(
                                     "本机共享目录为空，可将待发送文件放入共享目录后点击上传。",
@@ -2816,7 +1957,7 @@ impl MeshDeskApp {
                                 .color(p.text_muted),
                             );
                         } else {
-                            for f in &self.local_files {
+                            for f in self.state.local_files() {
                                 subtle_card_frame(ui, p).show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
@@ -2837,7 +1978,7 @@ impl MeshDeskApp {
                                             |ui| {
                                                 if ui
                                                     .add_enabled(
-                                                        !self.transfer_busy,
+                                                        !self.tasks.transfer_busy(),
                                                         egui::Button::new("上传"),
                                                     )
                                                     .clicked()
@@ -2875,16 +2016,16 @@ impl MeshDeskApp {
                     .size(14.5),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.transfer_history.is_empty() && ui.small_button("清空记录").clicked() {
-                        self.transfer_history.clear();
+                    if !self.tasks.transfer_history().is_empty() && ui.small_button("清空记录").clicked() {
+                        self.tasks.clear_transfer_history();
                     }
                 });
             });
             ui.add_space(6.0);
-            if self.transfer_history.is_empty() {
+            if self.tasks.transfer_history().is_empty() {
                 ui.label(egui::RichText::new("本次会话尚无文件传输记录。").color(p.text_muted));
             } else {
-                for rec in &self.transfer_history {
+                for rec in self.tasks.transfer_history() {
                     ui.horizontal_wrapped(|ui| {
                         let (dir_lbl, bg, fg) = if rec.is_upload {
                             ("↑ 上传", p.accent_soft, p.accent)
@@ -2914,7 +2055,8 @@ impl MeshDeskApp {
     }
 
     fn render_network(&mut self, ui: &mut egui::Ui, p: UiPalette) {
-        let (_, has_relay, has_token, has_allowlist) = self.security_score();
+        let posture = self.state.security_posture();
+        let (has_relay, has_token, has_allowlist) = (posture.has_relay, posture.has_token, posture.has_allowlist);
         ui.columns(3, |cols| {
             for (idx, (ok, title, desc)) in [
                 (
@@ -2982,13 +2124,13 @@ impl MeshDeskApp {
             if ui
                 .add_sized(
                     [ui.available_width(), 30.0],
-                    egui::TextEdit::singleline(&mut self.relay_url_str)
+                    egui::TextEdit::singleline(&mut self.state.draft.relay_url_str)
                         .font(egui::TextStyle::Monospace)
                         .hint_text("填写 Linux 中继管理台发布的中继地址，留空则使用公共中继"),
                 )
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             ui.add_space(10.0);
 
@@ -2996,12 +2138,12 @@ impl MeshDeskApp {
             if ui
                 .add_sized(
                     [ui.available_width(), 30.0],
-                    egui::TextEdit::singleline(&mut self.key_path_str)
+                    egui::TextEdit::singleline(&mut self.state.draft.key_path_str)
                         .font(egui::TextStyle::Monospace),
                 )
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             ui.label(
                 egui::RichText::new("相对路径自动保存在系统标准应用数据目录内")
@@ -3015,14 +2157,14 @@ impl MeshDeskApp {
                 if ui
                     .add_sized(
                         [ui.available_width() - 172.0, 30.0],
-                        egui::TextEdit::singleline(&mut self.access_token_str)
+                        egui::TextEdit::singleline(&mut self.state.draft.access_token_str)
                             .password(!self.show_access_token)
                             .font(egui::TextStyle::Monospace)
                             .hint_text("留空表示不启用口令校验"),
                     )
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
                 if ui
                     .button(if self.show_access_token { "隐藏" } else { "显示" })
@@ -3031,9 +2173,9 @@ impl MeshDeskApp {
                     self.show_access_token = !self.show_access_token;
                 }
                 if ui.button("随机生成").clicked() {
-                    self.access_token_str = generate_random_token(24);
+                    self.state.draft.access_token_str = generate_random_token(24);
                     self.show_access_token = true;
-                    self.dirty = true;
+                    self.state.mark_dirty();
                     self.set_notice("已生成 24 位随机强口令，请点击【保存配置】", false);
                 }
             });
@@ -3050,34 +2192,34 @@ impl MeshDeskApp {
             ui.add_space(8.0);
 
             if ui
-                .checkbox(&mut self.host_enabled, "主控连接时同步开启本机被控服务（双向互控）")
+                .checkbox(&mut self.state.draft.host_enabled, "主控连接时同步开启本机被控服务（双向互控）")
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             if ui
-                .checkbox(&mut self.host_allow_input, "允许远端键鼠输入控制（关闭则仅观看）")
+                .checkbox(&mut self.state.draft.host_allow_input, "允许远端键鼠输入控制（关闭则仅观看）")
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             if ui
-                .checkbox(&mut self.host_file_transfer, "启用独立 QUIC 文件传输服务（带 CRC32 校验）")
+                .checkbox(&mut self.state.draft.host_file_transfer, "启用独立 QUIC 文件传输服务（带 CRC32 校验）")
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             if ui
-                .checkbox(&mut self.host_clipboard, "启用双向剪贴板文本同步")
+                .checkbox(&mut self.state.draft.host_clipboard, "启用双向剪贴板文本同步")
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             if ui
-                .checkbox(&mut self.host_audio, "启用实时桌面音频采集回传")
+                .checkbox(&mut self.state.draft.host_audio, "启用实时桌面音频采集回传")
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
         });
 
@@ -3088,7 +2230,7 @@ impl MeshDeskApp {
                 ui.label(egui::RichText::new("画面、共享目录配额与白名单").strong().size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("刷新显示器").clicked() {
-                        self.refresh_monitors_async();
+                        self.tasks.refresh_monitors_async(None);
                         self.set_notice("正在刷新本机显示器列表...", false);
                     }
                 });
@@ -3100,7 +2242,7 @@ impl MeshDeskApp {
                 let selected_label = self
                     .monitors
                     .iter()
-                    .find(|m| m.index == self.host_monitor)
+                    .find(|m| m.index == self.state.draft.host_monitor)
                     .map(|m| {
                         format!(
                             "[{}] {} ({}×{}){}",
@@ -3111,21 +2253,21 @@ impl MeshDeskApp {
                             if m.is_primary { " · 主屏" } else { "" }
                         )
                     })
-                    .unwrap_or_else(|| format!("[{}] 默认显示器", self.host_monitor));
+                    .unwrap_or_else(|| format!("[{}] 默认显示器", self.state.draft.host_monitor));
 
                 egui::ComboBox::from_id_salt("host_monitor_combo")
                     .selected_text(selected_label)
                     .width(340.0)
                     .show_ui(ui, |ui| {
-                        if self.monitors.is_empty() {
+                        if self.tasks.monitors().is_empty() {
                             if ui
-                                .selectable_value(&mut self.host_monitor, 0, "[0] 默认主显示器")
+                                .selectable_value(&mut self.state.draft.host_monitor, 0, "[0] 默认主显示器")
                                 .changed()
                             {
-                                self.dirty = true;
+                                self.state.mark_dirty();
                             }
                         } else {
-                            for m in &self.monitors {
+                            for m in self.tasks.monitors() {
                                 let text = format!(
                                     "[{}] {} ({}×{}){}",
                                     m.index,
@@ -3135,10 +2277,10 @@ impl MeshDeskApp {
                                     if m.is_primary { " · 主屏" } else { "" }
                                 );
                                 if ui
-                                    .selectable_value(&mut self.host_monitor, m.index, text)
+                                    .selectable_value(&mut self.state.draft.host_monitor, m.index, text)
                                     .changed()
                                 {
-                                    self.dirty = true;
+                                    self.state.mark_dirty();
                                 }
                             }
                         }
@@ -3150,12 +2292,12 @@ impl MeshDeskApp {
                 ui.label("默认最大编码码率：");
                 if ui
                     .add(
-                        egui::Slider::new(&mut self.host_bitrate_kbps, 500..=20000)
+                        egui::Slider::new(&mut self.state.draft.host_bitrate_kbps, 500..=20000)
                             .suffix(" kbps"),
                     )
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
             });
             ui.add_space(8.0);
@@ -3164,37 +2306,37 @@ impl MeshDeskApp {
             if ui
                 .add_sized(
                     [ui.available_width(), 28.0],
-                    egui::TextEdit::singleline(&mut self.host_transfer_dir)
+                    egui::TextEdit::singleline(&mut self.state.draft.host_transfer_dir)
                         .font(egui::TextStyle::Monospace),
                 )
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("单文件上传上限：");
                 if ui
                     .add(
-                        egui::DragValue::new(&mut self.host_max_upload_mb)
+                        egui::DragValue::new(&mut self.state.draft.host_max_upload_mb)
                             .range(1..=4096)
                             .suffix(" MiB"),
                     )
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
                 ui.add_space(16.0);
                 ui.label("共享目录磁盘配额：");
                 if ui
                     .add(
-                        egui::DragValue::new(&mut self.host_max_transfer_dir_mb)
+                        egui::DragValue::new(&mut self.state.draft.host_max_transfer_dir_mb)
                             .range(16..=16384)
                             .suffix(" MiB"),
                     )
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
             });
             ui.add_space(8.0);
@@ -3204,13 +2346,13 @@ impl MeshDeskApp {
                 if ui
                     .add_sized(
                         [ui.available_width() - 78.0, 28.0],
-                        egui::TextEdit::singleline(&mut self.host_access_token)
+                        egui::TextEdit::singleline(&mut self.state.draft.host_access_token)
                             .password(!self.show_host_token)
                             .font(egui::TextStyle::Monospace),
                     )
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
                 if ui
                     .button(if self.show_host_token { "隐藏" } else { "显示" })
@@ -3223,7 +2365,7 @@ impl MeshDeskApp {
 
             ui.label(format!(
                 "允许连入本机的节点白名单（当前 {} 个）",
-                self.allow_peers.len()
+                self.state.allow_peers().len()
             ));
             ui.horizontal(|ui| {
                 let edit = ui.add_sized(
@@ -3234,19 +2376,12 @@ impl MeshDeskApp {
                 );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if enter || ui.button("添加").clicked() {
-                    let raw = self.new_allow_peer.trim().to_string();
-                    for item in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-                        let s = item.trim();
-                        if !s.is_empty() && !self.allow_peers.iter().any(|p| p == s) {
-                            self.allow_peers.push(s.to_string());
-                            self.dirty = true;
-                        }
-                    }
+                    self.state.add_allow_peers_raw(&self.new_allow_peer);
                     self.new_allow_peer.clear();
                 }
             });
 
-            if self.allow_peers.is_empty() {
+            if self.state.allow_peers().is_empty() {
                 ui.label(
                     egui::RichText::new("白名单为空时不限制来源节点（建议至少配置访问口令）")
                         .color(p.text_muted)
@@ -3256,7 +2391,7 @@ impl MeshDeskApp {
                 ui.add_space(6.0);
                 let mut remove_idx = None;
                 ui.horizontal_wrapped(|ui| {
-                    for (idx, peer) in self.allow_peers.iter().enumerate() {
+                    for (idx, peer) in self.state.allow_peers().iter().enumerate() {
                         subtle_card_frame(ui, p).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(peer).monospace().size(12.0));
@@ -3268,8 +2403,7 @@ impl MeshDeskApp {
                     }
                 });
                 if let Some(idx) = remove_idx {
-                    self.allow_peers.remove(idx);
-                    self.dirty = true;
+                    self.state.remove_allow_peer(idx);
                 }
             }
         });
@@ -3287,9 +2421,9 @@ impl MeshDeskApp {
             .into_iter()
             .enumerate()
             {
-                let active = self.client_max_width == mw
-                    && self.client_fps == fps
-                    && self.client_bitrate_kbps == br;
+                let active = self.state.draft.client_max_width == mw
+                    && self.state.draft.client_fps == fps
+                    && self.state.draft.client_bitrate_kbps == br;
                 let mut frame = card_frame(&cols[idx], p);
                 if active {
                     frame = frame.stroke(egui::Stroke::new(1.5_f32, p.accent));
@@ -3319,13 +2453,13 @@ impl MeshDeskApp {
             if ui
                 .add_sized(
                     [ui.available_width(), 28.0],
-                    egui::TextEdit::singleline(&mut self.client_peer_id)
+                    egui::TextEdit::singleline(&mut self.state.draft.client_peer_id)
                         .font(egui::TextStyle::Monospace)
                         .hint_text("留空则启动 MeshDesk 时默认进入桌面控制台"),
                 )
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             ui.add_space(8.0);
 
@@ -3334,13 +2468,13 @@ impl MeshDeskApp {
                 if ui
                     .add_sized(
                         [ui.available_width() - 78.0, 28.0],
-                        egui::TextEdit::singleline(&mut self.client_access_token)
+                        egui::TextEdit::singleline(&mut self.state.draft.client_access_token)
                             .password(!self.show_client_token)
                             .font(egui::TextStyle::Monospace),
                     )
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
                 if ui
                     .button(if self.show_client_token { "隐藏" } else { "显示" })
@@ -3353,7 +2487,7 @@ impl MeshDeskApp {
 
             ui.horizontal_wrapped(|ui| {
                 ui.label("最大编码宽度：");
-                let width_label = match self.client_max_width {
+                let width_label = match self.state.draft.client_max_width {
                     0 => "0（远端原生分辨率）".to_string(),
                     w => format!("{w} px"),
                 };
@@ -3368,10 +2502,10 @@ impl MeshDeskApp {
                             (2560, "2560 px（2K 超清）"),
                         ] {
                             if ui
-                                .selectable_value(&mut self.client_max_width, val, label)
+                                .selectable_value(&mut self.state.draft.client_max_width, val, label)
                                 .changed()
                             {
-                                self.dirty = true;
+                                self.state.mark_dirty();
                             }
                         }
                     });
@@ -3379,23 +2513,23 @@ impl MeshDeskApp {
                 ui.add_space(12.0);
                 ui.label("初始远端显示器编号：");
                 if ui
-                    .add(egui::DragValue::new(&mut self.client_monitor).range(0..=15))
+                    .add(egui::DragValue::new(&mut self.state.draft.client_monitor).range(0..=15))
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
 
                 ui.add_space(12.0);
                 ui.label("截图目录磁盘配额：");
                 if ui
                     .add(
-                        egui::DragValue::new(&mut self.client_max_screenshots_mb)
+                        egui::DragValue::new(&mut self.state.draft.client_max_screenshots_mb)
                             .range(10..=4096)
                             .suffix(" MiB"),
                     )
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
             });
             ui.add_space(8.0);
@@ -3403,10 +2537,10 @@ impl MeshDeskApp {
             ui.horizontal(|ui| {
                 ui.label("目标帧率：");
                 if ui
-                    .add(egui::Slider::new(&mut self.client_fps, 5..=60).suffix(" 帧/秒"))
+                    .add(egui::Slider::new(&mut self.state.draft.client_fps, 5..=60).suffix(" 帧/秒"))
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
             });
             ui.add_space(6.0);
@@ -3415,39 +2549,39 @@ impl MeshDeskApp {
                 ui.label("初始码率上限：");
                 if ui
                     .add(
-                        egui::Slider::new(&mut self.client_bitrate_kbps, 500..=20000)
+                        egui::Slider::new(&mut self.state.draft.client_bitrate_kbps, 500..=20000)
                             .suffix(" kbps"),
                     )
                     .changed()
                 {
-                    self.dirty = true;
+                    self.state.mark_dirty();
                 }
             });
             ui.add_space(10.0);
 
             if ui
-                .checkbox(&mut self.client_view_only, "默认仅观看模式（不发送键鼠事件）")
+                .checkbox(&mut self.state.draft.client_view_only, "默认仅观看模式（不发送键鼠事件）")
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             if ui
-                .checkbox(&mut self.client_clipboard, "启用双向剪贴板同步")
+                .checkbox(&mut self.state.draft.client_clipboard, "启用双向剪贴板同步")
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             if ui
-                .checkbox(&mut self.client_audio, "接收并播放远端实时音频")
+                .checkbox(&mut self.state.draft.client_audio, "接收并播放远端实时音频")
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
             if ui
-                .checkbox(&mut self.client_auto_reconnect, "断线自动重连")
+                .checkbox(&mut self.state.draft.client_auto_reconnect, "断线自动重连")
                 .changed()
             {
-                self.dirty = true;
+                self.state.mark_dirty();
             }
         });
     }
@@ -3458,14 +2592,14 @@ impl MeshDeskApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("系统开机后台自启").strong().size(15.0));
-                let (bg, fg) = if self.autostart.running {
+                let (bg, fg) = if self.tasks.autostart().running {
                     (p.success_soft, p.success)
-                } else if self.autostart.installed {
+                } else if self.tasks.autostart().installed {
                     (p.warning_soft, p.warning)
                 } else {
                     (p.accent_soft, p.accent)
                 };
-                pill_badge(ui, &self.autostart.state, bg, fg);
+                pill_badge(ui, &self.tasks.autostart().state, bg, fg);
             });
             ui.label(
                 egui::RichText::new("在图形桌面会话中静默运行后台被控服务，无窗口弹窗，异常退出自动重启")
@@ -3473,13 +2607,13 @@ impl MeshDeskApp {
                     .size(12.0),
             );
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(&self.autostart.detail).size(12.5));
+            ui.label(egui::RichText::new(&self.tasks.autostart().detail).size(12.5));
             ui.add_space(10.0);
 
             ui.horizontal(|ui| {
-                let can_install = self.autostart.supported && !self.autostart_busy;
+                let can_install = self.tasks.autostart().supported && !self.tasks.autostart_busy();
                 let can_uninstall =
-                    self.autostart.supported && self.autostart.installed && !self.autostart_busy;
+                    self.tasks.autostart().supported && self.tasks.autostart().installed && !self.tasks.autostart_busy();
 
                 if ui
                     .add_enabled(
@@ -3494,16 +2628,16 @@ impl MeshDeskApp {
                     )
                     .clicked()
                 {
-                    self.trigger_autostart_install();
+                    self.tasks.start_autostart_install(self.explicit_config.clone(), repaint_hook(ctx));
                 }
                 if ui
                     .add_enabled(can_uninstall, egui::Button::new("停止并卸载后台自启"))
                     .clicked()
                 {
-                    self.trigger_autostart_uninstall();
+                    self.tasks.start_autostart_uninstall(repaint_hook(ctx));
                 }
                 if ui.button("刷新状态").clicked() {
-                    self.refresh_autostart_async();
+                    self.tasks.refresh_autostart_async(Some(repaint_hook(ctx)));
                 }
             });
         });
@@ -3511,10 +2645,10 @@ impl MeshDeskApp {
         ui.add_space(12.0);
 
         // Storage & Resource Governance Card
-        let shared_quota = self.host_max_transfer_dir_mb.max(16) * 1024 * 1024;
-        let shared_ratio = (self.local_shared_bytes as f32 / shared_quota as f32).clamp(0.0, 1.0);
-        let shots_quota = self.client_max_screenshots_mb.max(10) * 1024 * 1024;
-        let shots_ratio = (self.screenshots_bytes as f32 / shots_quota as f32).clamp(0.0, 1.0);
+        let shared_quota = self.state.draft.host_max_transfer_dir_mb.max(16) * 1024 * 1024;
+        let shared_ratio = (self.state.local_shared_bytes() as f32 / shared_quota as f32).clamp(0.0, 1.0);
+        let shots_quota = self.state.draft.client_max_screenshots_mb.max(10) * 1024 * 1024;
+        let shots_ratio = (self.state.screenshots_bytes() as f32 / shots_quota as f32).clamp(0.0, 1.0);
 
         card_frame(ui, p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3531,7 +2665,7 @@ impl MeshDeskApp {
                         open_in_file_manager(&d);
                     }
                     if ui.small_button("打开截图目录").clicked() {
-                        let d = self.resolved_screenshots_dir();
+                        let d = self.state.resolved_screenshots_dir();
                         let _ = std::fs::create_dir_all(&d);
                         open_in_file_manager(&d);
                     }
@@ -3543,8 +2677,8 @@ impl MeshDeskApp {
                 cols[0].label(
                     egui::RichText::new(format!(
                         "共享文件目录：{} / {} MiB",
-                        format_bytes(self.local_shared_bytes),
-                        self.host_max_transfer_dir_mb
+                        format_bytes(self.state.local_shared_bytes()),
+                        self.state.draft.host_max_transfer_dir_mb
                     ))
                     .size(12.5),
                 );
@@ -3553,8 +2687,8 @@ impl MeshDeskApp {
                 cols[1].label(
                     egui::RichText::new(format!(
                         "本地截图目录：{} / {} MiB",
-                        format_bytes(self.screenshots_bytes),
-                        self.client_max_screenshots_mb
+                        format_bytes(self.state.screenshots_bytes()),
+                        self.state.draft.client_max_screenshots_mb
                     ))
                     .size(12.5),
                 );
@@ -3628,7 +2762,7 @@ impl MeshDeskApp {
                                     .size(13.0),
                             );
                             ui.add_space(4.0);
-                            for item in describe_uninstall_targets(Some(&self.config_path)) {
+                            for item in describe_uninstall_targets(Some(self.state.config_path())) {
                                 ui.label(
                                     egui::RichText::new(format!("• {item}"))
                                         .color(p.text_primary)
@@ -3681,8 +2815,8 @@ impl MeshDeskApp {
                     }
                     if ui.small_button("重新读取").clicked() {
                         self.toml_preview = truncate_utf8(
-                            std::fs::read_to_string(&self.config_path).unwrap_or_else(|_| {
-                                toml::to_string_pretty(&self.saved_cfg).unwrap_or_default()
+                            std::fs::read_to_string(self.state.config_path()).unwrap_or_else(|_| {
+                                toml::to_string_pretty(self.state.saved_cfg()).unwrap_or_default()
                             }),
                             65536,
                         );
@@ -3690,7 +2824,7 @@ impl MeshDeskApp {
                 });
             });
             ui.label(
-                egui::RichText::new(self.config_path.display().to_string())
+                egui::RichText::new(self.state.config_path().display().to_string())
                     .monospace()
                     .color(p.text_muted)
                     .size(11.5),
@@ -3756,20 +2890,6 @@ impl eframe::App for MeshDeskApp {
     }
 }
 
-fn parse_target_auto(
-    raw_target: &str,
-    relay_url: Option<&RelayUrl>,
-) -> Result<(bool, iroh::EndpointAddr)> {
-    let trimmed = raw_target.trim();
-    if trimmed.is_empty() {
-        bail!("请先填写远端节点 ID 或连接凭证");
-    }
-    if let Ok(addr) = resolve_target_addr(Some(trimmed), None, relay_url) {
-        return Ok((true, addr));
-    }
-    let addr = resolve_target_addr(None, Some(trimmed), relay_url)?;
-    Ok((false, addr))
-}
 
 fn open_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]
@@ -3830,17 +2950,6 @@ fn format_relative_time(ts: u64) -> String {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1_073_741_824 {
-        format!("{:.2} GiB", bytes as f64 / 1_073_741_824.0)
-    } else if bytes >= 1_048_576 {
-        format!("{:.2} MiB", bytes as f64 / 1_048_576.0)
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
-}
 
 fn generate_random_token(len: usize) -> String {
     const CHARS: &[u8] =

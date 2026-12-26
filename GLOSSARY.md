@@ -52,3 +52,9 @@ The **Host** module that centralizes allowlist checks, access-token verification
 
 **Video Pipeline**:
 The **Host** lifecycle module that captures frames, encodes H.264 video, applies adaptive bitrate and idle static-frame throttling, and streams frames over QUIC.
+
+**Console State**:
+The GUI-free desktop console domain module that owns configuration drafts, TOML persistence with live **Host** hot-reload, the **Peer** address book, **Access Gate** allowlist editing, **Storage Governance** statistics, and **Remote Session Spec** construction.
+
+**Console Task Coordinator**:
+The GUI-free desktop console async module layered over the **Remote Client** seam that schedules **Probes**, **File Transfers**, monitor discovery, and autostart actions while enforcing transfer busy-guards and bounded history via main-thread `drain()` polling.

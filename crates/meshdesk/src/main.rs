@@ -2,6 +2,8 @@
 
 mod autostart;
 mod client_app;
+mod console_state;
+mod console_tasks;
 mod desktop_ui;
 mod host_service;
 mod remote_client;
