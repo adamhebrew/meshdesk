@@ -39,6 +39,7 @@ impl StoragePolicy {
         max_screenshots_mb: u64,
     ) -> Self {
         let data_dir = default_data_dir();
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut log_dirs = vec![data_dir.join("logs")];
         #[cfg(target_os = "macos")]
         if let Ok(home) = std::env::var("HOME")
