@@ -604,7 +604,7 @@ mod tests {
     use std::sync::RwLock;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use iroh::{RelayMode, endpoint::Builder, protocol::Router};
+    use iroh::{RelayMode, endpoint::presets, protocol::Router};
 
     use crate::host_service::{HostRuntimeConfig, spawn_host_router};
 
@@ -628,7 +628,7 @@ mod tests {
             let host_dir = temp_root.join("host-shared");
             tokio::fs::create_dir_all(&host_dir).await?;
 
-            let host_ep = Builder::empty()
+            let host_ep = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
                 .alpns(vec![ALPN.to_vec(), ALPN_FILE.to_vec()])
                 .bind()
@@ -651,7 +651,7 @@ mod tests {
 
             let router = spawn_host_router(host_ep, Arc::new(RwLock::new(host_cfg)));
 
-            let client_ep = Builder::empty()
+            let client_ep = Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
                 .bind()
                 .await?;

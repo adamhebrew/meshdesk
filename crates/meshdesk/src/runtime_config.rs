@@ -382,8 +382,8 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
                 remote_name: cli.remote_name.clone(),
             },
         })
-    } else if let Some(remote_name) = cli.pull_file.clone() {
-        Some(FileTransferJob {
+    } else {
+        cli.pull_file.clone().map(|remote_name| FileTransferJob {
             ticket: ticket.clone(),
             peer_id: peer_id.clone(),
             relay_url: relay_url.clone(),
@@ -395,8 +395,6 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
                 out: cli.out.clone(),
             },
         })
-    } else {
-        None
     };
 
     let diagnostic = if cli.interactive {
@@ -521,9 +519,11 @@ mod tests {
         let top_relay = local_relay_str(3340);
         let cli_relay = local_relay_str(3341);
 
-        let mut app = AppConfig::default();
-        app.relay_url = Some(top_relay);
-        app.access_token = Some("top-secret".to_string());
+        let mut app = AppConfig {
+            relay_url: Some(top_relay),
+            access_token: Some("top-secret".to_string()),
+            ..AppConfig::default()
+        };
         app.host.access_token = Some("host-secret".to_string());
         app.host.allow_peers = vec![peer_a.clone()];
         app.host.max_upload_file_mb = Some(999_999);
@@ -610,8 +610,10 @@ mod tests {
         let fallback_relay: RelayUrl = fallback_str.parse().unwrap();
         let fallback_key = PathBuf::from("/tmp/custom.key");
 
-        let mut app = AppConfig::default();
-        app.access_token = Some("shared-pass".to_string());
+        let mut app = AppConfig {
+            access_token: Some("shared-pass".to_string()),
+            ..AppConfig::default()
+        };
         app.client.max_width = Some(2560);
         app.client.fps = Some(60);
         app.client.max_screenshots_mb = Some(512);

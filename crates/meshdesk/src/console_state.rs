@@ -48,6 +48,7 @@ pub struct DeviceDraft {
 
 #[derive(Debug, Clone)]
 pub struct SaveOutcome {
+    #[allow(dead_code)]
     pub restart_required: bool,
     pub rendered_toml: String,
     pub message: String,
@@ -55,9 +56,13 @@ pub struct SaveOutcome {
 
 #[derive(Debug, Clone)]
 pub struct CleanupOutcome {
+    #[allow(dead_code)]
     pub removed_part_files: usize,
+    #[allow(dead_code)]
     pub pruned_screenshots: usize,
+    #[allow(dead_code)]
     pub truncated_logs: usize,
+    #[allow(dead_code)]
     pub reclaimed_bytes: u64,
     pub message: String,
 }
@@ -291,10 +296,12 @@ impl ConsoleState {
             Some(PathBuf::from(if t.is_empty() { default } else { t }))
         };
 
-        let mut cfg = AppConfig::default();
-        cfg.relay_url = opt(&self.draft.relay_url_str);
-        cfg.key_path = opt_path(&self.draft.key_path_str, DEFAULT_KEY_FILE);
-        cfg.access_token = opt(&self.draft.access_token_str);
+        let mut cfg = AppConfig {
+            relay_url: opt(&self.draft.relay_url_str),
+            key_path: opt_path(&self.draft.key_path_str, DEFAULT_KEY_FILE),
+            access_token: opt(&self.draft.access_token_str),
+            ..AppConfig::default()
+        };
 
         cfg.host.enabled = Some(self.draft.host_enabled);
         cfg.host.allow_peers = self

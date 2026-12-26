@@ -114,9 +114,7 @@ fn save_screenshot_bmp(
             out.push(g);
             out.push(r);
         }
-        for _ in 0..pad {
-            out.push(0);
-        }
+        out.resize(out.len() + pad, 0);
     }
 
     let mut f = std::fs::File::create(&filename)

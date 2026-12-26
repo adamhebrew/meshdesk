@@ -236,16 +236,16 @@ fn detect_windows_uninstaller() -> Option<PathBuf> {
 fn detect_installed_app_target() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        return detect_macos_app_bundle().map(|p| p.display().to_string());
+        detect_macos_app_bundle().map(|p| p.display().to_string())
     }
     #[cfg(target_os = "windows")]
     {
-        return detect_windows_uninstaller().map(|p| {
+        detect_windows_uninstaller().map(|p| {
             format!(
                 "{}（调用安装程序静默卸载并清理快捷方式与注册表）",
                 p.parent().map(|d| d.display().to_string()).unwrap_or_default()
             )
-        });
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -264,7 +264,7 @@ fn schedule_app_self_uninstall() -> Result<Option<String>> {
                 .with_context(|| format!("failed to schedule removal of {}", bundle.display()))?;
             return Ok(Some(format!("已调度移除应用包 {}", bundle.display())));
         }
-        return Ok(None);
+        Ok(None)
     }
 
     #[cfg(target_os = "windows")]
@@ -282,7 +282,7 @@ fn schedule_app_self_uninstall() -> Result<Option<String>> {
                 .context("failed to launch Windows uninstaller")?;
             return Ok(Some("已拉起 Windows 静默卸载程序移除本体与快捷方式".to_string()));
         }
-        return Ok(None);
+        Ok(None)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

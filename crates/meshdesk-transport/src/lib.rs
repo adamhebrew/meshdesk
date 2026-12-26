@@ -7,8 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl,
-    endpoint::{Builder, presets},
+    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, endpoint::presets,
 };
 use iroh_tickets::endpoint::EndpointTicket;
 
@@ -34,7 +33,7 @@ pub async fn bind_endpoint(cfg: &TransportConfig) -> Result<Endpoint> {
 
     let mut builder = if cfg.relay_url.is_some() && !cfg.enable_n0_discovery {
         // 严格私有模式：不启用 n0 公共发现服务，仅通过自建 Relay 完成握手与打洞协调
-        Builder::empty()
+        Endpoint::builder(presets::Minimal)
     } else {
         Endpoint::builder(presets::N0)
     };

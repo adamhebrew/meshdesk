@@ -392,10 +392,9 @@ impl ProtocolHandler for SessionHandler {
                     if pipeline.is_some()
                         && clipboard_enabled
                         && text.len() <= MAX_CLIPBOARD_BYTES
+                        && let Err(err) = clipboard_state.apply_remote_text(text)
                     {
-                        if let Err(err) = clipboard_state.apply_remote_text(text) {
-                            debug!(%err, "failed to apply remote clipboard text");
-                        }
+                        debug!(%err, "failed to apply remote clipboard text");
                     }
                 }
                 ControlMessage::Input(ev) => {
