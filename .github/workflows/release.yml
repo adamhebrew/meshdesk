@@ -226,6 +226,8 @@ jobs:
 
       - name: Build and push Linux relay image
         uses: docker/build-push-action@v6
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           context: deploy/relay
           file: deploy/relay/Dockerfile
@@ -268,11 +270,35 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - name: Download all artifacts
+      - name: Download Windows x86_64 installer
         uses: actions/download-artifact@v8
         with:
+          name: MeshDesk-Setup-windows-x86_64.exe
           path: release-files
-          merge-multiple: true
+
+      - name: Download Windows arm64 installer
+        uses: actions/download-artifact@v8
+        with:
+          name: MeshDesk-Setup-windows-arm64.exe
+          path: release-files
+
+      - name: Download macOS arm64 installer
+        uses: actions/download-artifact@v8
+        with:
+          name: MeshDesk-macos-arm64.dmg
+          path: release-files
+
+      - name: Download standalone docker-compose.yml
+        uses: actions/download-artifact@v8
+        with:
+          name: docker-compose.yml
+          path: release-files
+
+      - name: Download Linux relay deploy bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: meshdesk-relay-deploy.tar.gz
+          path: release-files
 
       - name: Generate SHA256SUMS
         working-directory: release-files
