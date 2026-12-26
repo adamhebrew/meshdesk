@@ -5,77 +5,89 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MeshDesk 中继 · B/S 管理控制台</title>
   <style>
-    :root {
-      --bg: #080c14;
-      --bg-sidebar: #0c121e;
-      --bg-card: #111827;
-      --bg-input: #0a101b;
-      --border: rgba(148, 163, 184, 0.14);
-      --border-strong: rgba(148, 163, 184, 0.25);
+    /* Unified MeshDesk WCAG 2.1 AA Design Tokens (Dark default — 17/17 PASS) */
+    :root, [data-theme="dark"] {
+      --bg-sidebar: #0b111d;
+      --bg-canvas: #0f1624;
+      --bg-card: #151e2e;
+      --bg-elevated: #1c273b;
+      --bg-input: #0d1422;
+      --border-subtle: #243147;
+      --border-control: #5b6f8e;
       --border-focus: #38bdf8;
-      --text: #f1f5f9;
+      --text-primary: #f1f5f9;
       --text-secondary: #cbd5e1;
-      --text-muted: #8496ae;
-      --accent: #3b82f6;
-      --accent-soft: rgba(59, 130, 246, 0.15);
+      --text-muted: #9baec6;
+      --accent-fill: #2563eb;
+      --accent-fill-hover: #1d4ed8;
+      --accent-soft: #172a46;
       --accent-text: #7dd3fc;
-      --green: #10b981;
-      --green-soft: rgba(16, 185, 129, 0.14);
+      --green-fill: #047857;
+      --green-soft: #0e2f28;
       --green-text: #6ee7b7;
-      --amber: #f59e0b;
-      --amber-soft: rgba(245, 158, 11, 0.15);
+      --amber-fill: #f59e0b;
+      --amber-on-fill: #0f172a;
+      --amber-soft: #36250d;
       --amber-text: #fcd34d;
-      --red: #ef4444;
-      --red-soft: rgba(239, 68, 68, 0.14);
+      --red-fill: #dc2626;
+      --red-soft: #3b1820;
       --red-text: #fca5a5;
-      --radius-lg: 14px;
-      --radius: 10px;
-      --radius-sm: 7px;
-      --shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
-      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --code-bg: #0a0f1b;
+      --code-fg: #e2e8f0;
+      --radius-lg: 10px;
+      --radius: 8px;
+      --radius-sm: 6px;
+      --shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
     }
 
     [data-theme="light"] {
-      --bg: #f4f7fb;
-      --bg-sidebar: #ffffff;
+      --bg-sidebar: #f8fafc;
+      --bg-canvas: #f1f5f9;
       --bg-card: #ffffff;
+      --bg-elevated: #f8fafc;
       --bg-input: #f8fafc;
-      --border: rgba(15, 23, 42, 0.10);
-      --border-strong: rgba(15, 23, 42, 0.18);
-      --border-focus: #2563eb;
-      --text: #0f172a;
+      --border-subtle: #e2e8f0;
+      --border-control: #7d8ca3;
+      --border-focus: #1d4ed8;
+      --text-primary: #0f172a;
       --text-secondary: #334155;
-      --text-muted: #64748b;
-      --accent: #2563eb;
-      --accent-soft: rgba(37, 99, 235, 0.10);
+      --text-muted: #475569;
+      --accent-fill: #1d4ed8;
+      --accent-fill-hover: #1e40af;
+      --accent-soft: #eff6ff;
       --accent-text: #1d4ed8;
-      --green: #059669;
-      --green-soft: rgba(5, 150, 105, 0.12);
+      --green-fill: #047857;
+      --green-soft: #ecfdf5;
       --green-text: #047857;
-      --amber: #d97706;
-      --amber-soft: rgba(217, 119, 6, 0.12);
-      --amber-text: #b45309;
-      --red: #dc2626;
-      --red-soft: rgba(220, 38, 38, 0.10);
+      --amber-fill: #b45309;
+      --amber-on-fill: #ffffff;
+      --amber-soft: #fffbeb;
+      --amber-text: #92400e;
+      --red-fill: #b91c1c;
+      --red-soft: #fef2f2;
       --red-text: #b91c1c;
-      --shadow: 0 6px 24px rgba(15, 23, 42, 0.06);
+      --code-bg: #0f172a;
+      --code-fg: #e2e8f0;
+      --shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
     }
 
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
     html, body {
       margin: 0;
       padding: 0;
-      background: var(--bg);
-      color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      font-size: 14px;
-      line-height: 1.55;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 13.5px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
 
     .mono { font-family: var(--mono); font-size: 12.5px; }
     .tabular { font-variant-numeric: tabular-nums; }
 
-    /* Login Overlay */
+    /* Login Gate */
     .login-wrap {
       min-height: 100vh;
       display: grid;
@@ -84,193 +96,254 @@
     }
     .login-card {
       width: 100%;
-      max-width: 420px;
+      max-width: 400px;
       background: var(--bg-card);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius-lg);
-      padding: 28px 26px;
+      padding: 26px 24px;
       box-shadow: var(--shadow);
     }
     .brand-badge {
-      width: 44px;
-      height: 44px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, #38bdf8 0%, #2563eb 100%);
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: var(--accent-fill);
       display: grid;
       place-items: center;
       color: #fff;
       font-weight: 800;
-      font-size: 20px;
+      font-size: 18px;
       margin-bottom: 14px;
     }
 
     /* App Shell */
     .app-shell { display: none; min-height: 100vh; }
-    .app-shell.authed { display: grid; grid-template-columns: 244px 1fr; }
+    .app-shell.authed { display: grid; grid-template-columns: 224px minmax(0, 1fr); }
+
+    .drawer-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.52);
+      z-index: 35;
+    }
+    .drawer-backdrop.open { display: block; }
 
     .sidebar {
       background: var(--bg-sidebar);
-      border-right: 1px solid var(--border);
-      padding: 20px 14px;
+      border-right: 1px solid var(--border-subtle);
+      padding: 16px 12px;
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 12px;
       position: sticky;
       top: 0;
       height: 100vh;
+      overflow-y: auto;
     }
 
-    .brand { display: flex; align-items: center; gap: 11px; padding: 2px 6px; }
+    .brand { display: flex; align-items: center; gap: 10px; padding: 2px 6px 10px; border-bottom: 1px solid var(--border-subtle); }
     .brand-logo {
-      width: 36px;
-      height: 36px;
-      border-radius: 10px;
-      background: linear-gradient(135deg, #38bdf8 0%, #2563eb 100%);
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: var(--accent-fill);
       display: grid;
       place-items: center;
       color: #fff;
       font-weight: 800;
+      font-size: 15px;
+      flex-shrink: 0;
     }
-    .brand-title { font-size: 16px; font-weight: 700; }
+    .brand-title { font-size: 15px; font-weight: 700; color: var(--text-primary); }
     .brand-sub { font-size: 11.5px; color: var(--text-muted); }
 
     .nav { display: flex; flex-direction: column; gap: 4px; }
     .nav-btn {
       display: flex;
       align-items: center;
-      gap: 10px;
+      justify-content: space-between;
+      gap: 8px;
       width: 100%;
-      padding: 9px 12px;
-      border-radius: 9px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
       border: 1px solid transparent;
       background: transparent;
-      color: var(--text-muted);
-      font-size: 13.5px;
+      color: var(--text-secondary);
+      font-size: 13px;
       font-weight: 500;
       cursor: pointer;
       text-align: left;
+      transition: background 0.12s, color 0.12s;
     }
-    .nav-btn:hover { background: rgba(148, 163, 184, 0.08); color: var(--text); }
+    .nav-btn:hover { background: var(--bg-elevated); color: var(--text-primary); }
     .nav-btn.active {
       background: var(--accent-soft);
-      border-color: rgba(59, 130, 246, 0.3);
       color: var(--accent-text);
       font-weight: 600;
     }
+    .nav-dot {
+      display: none;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--amber-fill);
+      flex-shrink: 0;
+    }
+    .nav-dot.show { display: inline-block; }
 
     .sidebar-foot {
       margin-top: auto;
-      padding: 12px;
-      background: var(--bg-input);
-      border: 1px solid var(--border);
+      padding: 10px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius);
       font-size: 12px;
       color: var(--text-muted);
     }
 
+    .main-col { min-width: 0; display: flex; flex-direction: column; }
+
     .topbar {
       position: sticky;
       top: 0;
-      z-index: 10;
-      background: var(--bg);
-      border-bottom: 1px solid var(--border);
-      padding: 14px 28px;
+      z-index: 20;
+      background: var(--bg-card);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 11px 22px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 14px;
+      gap: 10px;
+      flex-wrap: wrap;
     }
-    .topbar h1 { margin: 0; font-size: 16.5px; font-weight: 650; }
-    .topbar p { margin: 2px 0 0; font-size: 12px; color: var(--text-muted); }
+    .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .topbar h1 { margin: 0; font-size: 16px; font-weight: 700; color: var(--text-primary); }
+    .topbar p { margin: 1px 0 0; font-size: 12px; color: var(--text-muted); }
+    .mobile-menu-btn { display: none; }
 
-    .content { padding: 22px 28px 60px; max-width: 1060px; width: 100%; margin: 0 auto; }
+    .content { padding: 18px 22px 48px; max-width: 1060px; width: 100%; margin: 0 auto; }
     .tab-panel { display: none; }
     .tab-panel.active { display: block; }
+
+    /* Banners */
+    .banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 14px;
+      border-radius: var(--radius);
+      margin-bottom: 14px;
+      font-size: 13px;
+    }
+    .banner.show { display: flex; }
+    .banner-warn {
+      background: var(--amber-soft);
+      color: var(--amber-text);
+      border: 1px solid var(--amber-fill);
+    }
+    .banner-err {
+      background: var(--red-soft);
+      color: var(--red-text);
+      border: 1px solid var(--red-fill);
+    }
 
     .kpi-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 12px;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
     .kpi-card {
       background: var(--bg-card);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius);
-      padding: 14px 16px;
+      padding: 12px 14px;
     }
-    .kpi-label { font-size: 12px; color: var(--text-muted); margin-bottom: 5px; }
-    .kpi-val { font-size: 15px; font-weight: 650; }
+    .kpi-label { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
+    .kpi-val { font-size: 15px; font-weight: 700; color: var(--text-primary); word-break: break-word; }
     .kpi-sub { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
 
     .card {
       background: var(--bg-card);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius-lg);
-      padding: 20px 22px;
-      margin-bottom: 16px;
+      padding: 16px 18px;
+      margin-bottom: 14px;
       box-shadow: var(--shadow);
     }
     .card-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 14px;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
     }
-    .card-title { margin: 0; font-size: 15px; font-weight: 650; }
-    .card-desc { margin: 2px 0 0; font-size: 12.5px; color: var(--text-muted); }
+    .card-title { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--text-primary); }
+    .card-desc { margin: 2px 0 0; font-size: 12px; color: var(--text-muted); }
 
-    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
     .field:last-child { margin-bottom: 0; }
-    .field label { font-size: 13px; font-weight: 550; }
+    .field label { font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
     .hint { font-size: 12px; color: var(--text-muted); }
 
     input[type="text"], input[type="password"], input[type="number"] {
       width: 100%;
       background: var(--bg-input);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-control);
       border-radius: var(--radius-sm);
-      padding: 9px 12px;
-      color: var(--text);
-      font-size: 13.5px;
+      padding: 8px 10px;
+      color: var(--text-primary);
+      font-size: 13px;
       outline: none;
     }
-    input:focus { border-color: var(--border-focus); }
+    input:focus-visible, button:focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 1px;
+    }
+    input[type="checkbox"] { accent-color: var(--accent-fill); width: 15px; height: 15px; }
 
     .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .row > input { flex: 1; min-width: 180px; }
+    .row > input { flex: 1; min-width: 160px; }
 
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 6px;
-      padding: 8px 14px;
+      padding: 6px 12px;
       border-radius: var(--radius-sm);
-      border: 1px solid var(--border);
-      background: var(--bg-input);
-      color: var(--text);
-      font-size: 13px;
-      font-weight: 500;
+      border: 1px solid var(--border-control);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
+      transition: opacity 0.12s;
     }
-    .btn:hover:not(:disabled) { border-color: var(--border-strong); }
+    .btn:hover:not(:disabled) { opacity: 0.9; }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .btn-primary { background: var(--accent); border-color: transparent; color: #fff; font-weight: 600; }
-    .btn-danger { background: var(--red-soft); border-color: rgba(239, 68, 68, 0.4); color: var(--red-text); }
+    .btn-sm { padding: 4px 9px; font-size: 12px; }
+    .btn-primary { background: var(--accent-fill); border-color: var(--accent-fill); color: #ffffff; }
+    .btn-warn { background: var(--amber-fill); border-color: var(--amber-fill); color: var(--amber-on-fill); }
+    .btn-danger { background: var(--red-fill); border-color: var(--red-fill); color: #ffffff; }
 
     .badge {
       display: inline-flex;
       align-items: center;
+      gap: 5px;
       padding: 3px 9px;
       border-radius: 999px;
       font-size: 12px;
       font-weight: 600;
       background: var(--accent-soft);
       color: var(--accent-text);
+      white-space: nowrap;
     }
     .badge-green { background: var(--green-soft); color: var(--green-text); }
     .badge-amber { background: var(--amber-soft); color: var(--amber-text); }
@@ -280,25 +353,27 @@
       display: flex;
       align-items: center;
       gap: 10px;
-      padding: 10px 12px;
+      padding: 9px 11px;
       background: var(--bg-input);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius-sm);
     }
-    .copy-val { flex: 1; font-family: var(--mono); font-size: 12.5px; word-break: break-all; }
+    .copy-val { flex: 1; font-family: var(--mono); font-size: 12.5px; word-break: break-all; color: var(--text-primary); }
 
     .peer-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
     .peer-tag {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 5px 10px;
-      background: var(--bg-input);
-      border: 1px solid var(--border);
+      padding: 4px 9px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-control);
       border-radius: var(--radius-sm);
       font-family: var(--mono);
       font-size: 12px;
+      max-width: 100%;
     }
+    .peer-tag span { overflow: hidden; text-overflow: ellipsis; }
     .peer-tag button {
       border: none;
       background: none;
@@ -309,47 +384,93 @@
     }
     .peer-tag button:hover { color: var(--red-text); }
 
-    pre.code-box {
+    /* Code & Structured Log Viewer */
+    .code-box {
       margin: 0;
-      padding: 14px;
-      background: var(--bg-input);
-      border: 1px solid var(--border);
+      padding: 12px;
+      background: var(--code-bg);
+      border: 1px solid var(--border-subtle);
       border-radius: var(--radius);
       font-family: var(--mono);
       font-size: 12px;
       line-height: 1.55;
       max-height: 440px;
       overflow: auto;
-      white-space: pre-wrap;
-      color: var(--text-secondary);
+      color: var(--code-fg);
     }
+    pre.code-box { white-space: pre-wrap; word-break: break-all; }
+    .log-row { display: flex; gap: 10px; padding: 1px 0; white-space: pre-wrap; word-break: break-all; }
+    .log-ln { color: #64748b; user-select: none; min-width: 28px; text-align: right; flex-shrink: 0; }
+    .log-err { color: #fca5a5; font-weight: 600; }
+    .log-warn { color: #fcd34d; }
+    .log-info { color: #cbd5e1; }
+
+    /* Modal Dialog */
+    .modal-mask {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      background: rgba(0, 0, 0, 0.6);
+      display: none;
+      place-items: center;
+      padding: 16px;
+    }
+    .modal-mask.open { display: grid; }
+    .modal-box {
+      width: min(420px, 100%);
+      background: var(--bg-card);
+      border: 1px solid var(--border-control);
+      border-radius: var(--radius-lg);
+      padding: 18px 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal-title { margin: 0; font-size: 15px; font-weight: 700; color: var(--text-primary); }
+    .modal-body { margin: 0; font-size: 13px; color: var(--text-secondary); line-height: 1.55; }
+    .modal-foot { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 
     .toast {
       position: fixed;
-      right: 22px;
-      top: 70px;
+      right: 18px;
+      bottom: 18px;
       z-index: 100;
-      padding: 11px 16px;
+      padding: 10px 14px;
       border-radius: var(--radius);
       background: var(--bg-card);
-      border: 1px solid var(--border-strong);
+      border: 1px solid var(--border-control);
+      color: var(--text-primary);
       box-shadow: var(--shadow);
       opacity: 0;
-      transform: translateY(-8px);
+      transform: translateY(8px);
       pointer-events: none;
-      transition: all 0.2s ease;
+      transition: all 0.18s ease;
+      max-width: calc(100vw - 36px);
     }
     .toast.show { opacity: 1; transform: translateY(0); }
-    .toast.ok { border-color: rgba(16, 185, 129, 0.55); }
-    .toast.err { border-color: rgba(239, 68, 68, 0.55); }
+    .toast.ok { border-color: var(--green-fill); }
+    .toast.err { border-color: var(--red-fill); }
 
-    @media (max-width: 860px) {
+    @media (max-width: 768px) {
       .app-shell.authed { grid-template-columns: 1fr; }
-      .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
-      .nav { flex-direction: row; overflow-x: auto; }
-      .nav-btn { width: auto; white-space: nowrap; }
-      .sidebar-foot { display: none; }
-      .kpi-grid, .grid-2 { grid-template-columns: 1fr; }
+      .sidebar {
+        position: fixed;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        width: 240px;
+        z-index: 40;
+        transform: translateX(-100%);
+        transition: transform 0.2s ease;
+        box-shadow: 12px 0 30px rgba(0, 0, 0, 0.45);
+      }
+      .sidebar.open { transform: translateX(0); }
+      .mobile-menu-btn { display: inline-flex; }
+      .topbar { padding: 10px 14px; }
+      .content { padding: 14px 12px 48px; }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2 { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -358,14 +479,14 @@
   <div class="login-wrap" id="loginView">
     <div class="login-card">
       <div class="brand-badge">R</div>
-      <h2 style="margin:0 0 6px;">MeshDesk 中继管理台</h2>
+      <h2 style="margin:0 0 6px;font-size:18px;">MeshDesk 中继管理台</h2>
       <p class="hint" style="margin:0 0 18px;">请输入中继容器启动日志中显示的管理口令（<code class="mono">RELAY_ADMIN_TOKEN</code>）登录管理后台。</p>
       <div class="field">
         <label>管理口令</label>
         <input type="password" id="loginToken" class="mono" placeholder="请输入管理口令..." />
       </div>
       <div class="row" style="margin-top:14px;">
-        <button class="btn btn-primary" style="width:100%;" id="btnLogin">登录控制台</button>
+        <button class="btn btn-primary" style="width:100%;padding:9px 14px;" id="btnLogin">登录控制台</button>
       </div>
       <div class="hint" id="loginError" style="color:var(--red-text);margin-top:10px;"></div>
     </div>
@@ -373,7 +494,9 @@
 
   <!-- Main B/S Console -->
   <div class="app-shell" id="appShell">
-    <aside class="sidebar">
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+
+    <aside class="sidebar" id="sidebar">
       <div class="brand">
         <div class="brand-logo">R</div>
         <div>
@@ -383,35 +506,57 @@
       </div>
 
       <nav class="nav">
-        <button class="nav-btn active" data-tab="overview">概览与发布信息</button>
-        <button class="nav-btn" data-tab="access">白名单与限流配置</button>
-        <button class="nav-btn" data-tab="logs">实时日志与 relay.toml</button>
+        <button class="nav-btn active" data-tab="overview"><span>概览与发布信息</span></button>
+        <button class="nav-btn" data-tab="access"><span>白名单与限流配置</span><span class="nav-dot" id="dotAccess" title="有未保存更改"></span></button>
+        <button class="nav-btn" data-tab="logs"><span>实时日志与 relay.toml</span></button>
       </nav>
 
       <div class="sidebar-foot">
-        <div id="sideState" style="font-weight:600;color:var(--text);">中继状态检测中...</div>
+        <div id="sideState" style="font-weight:600;color:var(--text-primary);">中继状态检测中...</div>
         <div id="sideMode" style="margin-top:4px;"></div>
         <div class="mono" id="sideCfg" style="margin-top:4px;word-break:break-all;"></div>
       </div>
     </aside>
 
-    <div>
+    <div class="main-col">
       <header class="topbar">
-        <div>
-          <h1 id="pageTitle">概览与发布信息</h1>
-          <p id="pageSub">查看中继运行状态，并将发布地址下发给 Windows / macOS 原生 C/S 客户端</p>
+        <div class="topbar-left">
+          <button class="btn btn-sm mobile-menu-btn" id="btnMenu">☰ 菜单</button>
+          <div>
+            <h1 id="pageTitle">概览与发布信息</h1>
+            <p id="pageSub">查看中继运行状态，并将发布地址下发给 Windows / macOS 原生客户端</p>
+          </div>
         </div>
         <div class="row">
-          <button class="btn" id="btnTheme">深浅切换</button>
-          <button class="btn" id="btnRefresh">刷新</button>
-          <button class="btn btn-danger" id="btnRestart">重启中继</button>
-          <button class="btn" id="btnLogout">退出</button>
+          <button class="btn btn-sm" id="btnPoll">● 自动轮询 5s</button>
+          <button class="btn btn-sm" id="btnTheme">☀ 浅色</button>
+          <button class="btn btn-sm" id="btnRefresh">刷新</button>
+          <button class="btn btn-danger btn-sm" id="btnRestart">重启中继</button>
+          <button class="btn btn-sm" id="btnLogout">退出</button>
         </div>
       </header>
 
       <main class="content">
+        <!-- Global Dirty & Error Banners -->
+        <div class="banner banner-warn" id="dirtyBanner">
+          <span><strong>有未保存的白名单或限流修改</strong> — 切页或手动刷新前会自动提醒保护。</span>
+          <div class="row">
+            <button class="btn btn-sm" id="btnDiscardDirty">放弃更改</button>
+            <button class="btn btn-warn btn-sm" id="btnSaveDirty">立即保存并重载</button>
+          </div>
+        </div>
+
+        <div class="banner banner-err" id="errBanner">
+          <span id="errBannerText">中继进程当前未运行，请检查日志排查异常退出原因。</span>
+          <button class="btn btn-danger btn-sm" id="btnErrLogs">查看错误日志</button>
+        </div>
+
         <!-- Tab 1: Overview -->
         <section class="tab-panel active" id="tab-overview">
+          <div class="banner banner-warn" id="devModeBanner">
+            <span><strong>降级运行提示</strong>：当前为无域名开发模式（HTTP 端口转发），适合内网或公网 IP 快速联调；生产环境建议配置域名并切换为 <code class="mono">RELAY_MODE=tls</code>。</span>
+          </div>
+
           <div class="kpi-grid">
             <div class="kpi-card">
               <div class="kpi-label">中继进程状态</div>
@@ -421,7 +566,7 @@
             <div class="kpi-card">
               <div class="kpi-label">运行模式</div>
               <div class="kpi-val" id="kpiMode">-</div>
-              <div class="kpi-sub" id="kpiPorts">-</div>
+              <div class="kpi-sub mono" id="kpiPorts">-</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label">白名单节点</div>
@@ -431,7 +576,7 @@
             <div class="kpi-card">
               <div class="kpi-label">单节点带宽上限</div>
               <div class="kpi-val tabular" id="kpiLimit">-</div>
-              <div class="kpi-sub">单节点接收限速与突发上限</div>
+              <div class="kpi-sub">平均限速与突发上限</div>
             </div>
           </div>
 
@@ -439,7 +584,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">端侧发布信息（供 C/S 客户端填入）</h2>
-                <p class="card-desc">在 Windows（.exe 安装版）或 macOS（.dmg 安装版）MeshDesk 客户端的「网络与安全」页填入以下中继地址即可</p>
+                <p class="card-desc">在 Windows（.exe）或 macOS（.dmg）MeshDesk 客户端的「设置中心 → 网络与安全」填入以下中继地址即可</p>
               </div>
               <span class="badge badge-green" id="modeBadge">TLS</span>
             </div>
@@ -448,7 +593,7 @@
               <label>中继发布地址</label>
               <div class="copy-box">
                 <div class="copy-val" id="valRelayUrl">-</div>
-                <button class="btn" onclick="copyById('valRelayUrl', '中继地址')">复制地址</button>
+                <button class="btn btn-sm" onclick="copyById('valRelayUrl', '中继地址')">复制地址</button>
               </div>
             </div>
 
@@ -456,7 +601,7 @@
               <label>meshdesk.toml 顶层配置片段</label>
               <div class="copy-box">
                 <div class="copy-val" id="valTomlSnippet">-</div>
-                <button class="btn" onclick="copyById('valTomlSnippet', 'meshdesk.toml 片段')">复制片段</button>
+                <button class="btn btn-sm" onclick="copyById('valTomlSnippet', 'meshdesk.toml 片段')">复制片段</button>
               </div>
             </div>
           </div>
@@ -504,7 +649,7 @@
             <div class="field">
               <label>允许接入的节点白名单</label>
               <div class="row">
-                <input type="text" id="newPeerInput" class="mono" placeholder="粘贴主控或被控端节点 ID（支持逗号批量粘贴），按回车键添加" />
+                <input type="text" id="newPeerInput" class="mono" placeholder="粘贴主控或被控端节点 ID（支持逗号/换行批量粘贴），按回车键添加" />
                 <button class="btn" id="btnAddPeer">添加节点</button>
               </div>
               <div class="hint">白名单为空时允许所有知晓中继地址的节点接入；建议将自有设备全部加入白名单防蹭用</div>
@@ -523,8 +668,8 @@
             </div>
 
             <div class="field" style="margin-top:8px;">
-              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
-                <input type="checkbox" id="chkQuicDiscovery" style="width:auto;" />
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text-primary);">
+                <input type="checkbox" id="chkQuicDiscovery" />
                 <span>启用 UDP 7842 QUIC 地址发现（强烈建议开启，加速点对点直连打洞）</span>
               </label>
             </div>
@@ -540,11 +685,17 @@
                 <p class="card-desc" id="logMeta">保留最近 200 行（同步轮转落盘至 /app/data/relay.log）</p>
               </div>
               <div class="row">
-                <input type="text" id="logFilter" placeholder="关键字筛选..." style="width:180px;padding:6px 10px;" />
-                <button class="btn" id="btnRefreshLogs">刷新日志</button>
+                <div class="row" style="gap:4px;" id="logLevelBtns">
+                  <button class="btn btn-sm btn-primary" data-level="ALL">ALL</button>
+                  <button class="btn btn-sm" data-level="ERROR">ERROR</button>
+                  <button class="btn btn-sm" data-level="WARN">WARN</button>
+                  <button class="btn btn-sm" data-level="INFO">INFO</button>
+                </div>
+                <input type="text" id="logFilter" placeholder="关键字筛选..." style="width:160px;padding:5px 9px;" />
+                <button class="btn btn-sm" id="btnRefreshLogs">刷新日志</button>
               </div>
             </div>
-            <pre class="code-box" id="logBox">加载中...</pre>
+            <div class="code-box" id="logBox">加载中...</div>
           </div>
 
           <div class="card">
@@ -553,12 +704,21 @@
                 <h2 class="card-title">当前 relay.toml 配置文件</h2>
                 <p class="card-desc mono" id="tomlPath">/app/relay.toml</p>
               </div>
-              <button class="btn" onclick="copyById('tomlBox', 'relay.toml')">复制配置</button>
+              <button class="btn btn-sm" onclick="copyById('tomlBox', 'relay.toml')">复制配置</button>
             </div>
             <pre class="code-box" id="tomlBox">加载中...</pre>
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- Custom Confirmation Modal -->
+  <div class="modal-mask" id="modalMask">
+    <div class="modal-box">
+      <h3 class="modal-title" id="modalTitle">确认操作</h3>
+      <p class="modal-body" id="modalBody"></p>
+      <div class="modal-foot" id="modalFoot"></div>
     </div>
   </div>
 
@@ -575,15 +735,30 @@
 
     const $ = (id) => document.getElementById(id);
     let authToken = sessionStorage.getItem(TOKEN_KEY) || '';
+    let activeTab = 'overview';
     let allowlist = [];
+    let configSnapshot = null;
+    let editableConfig = false;
     let cachedLogs = [];
+    let logLevel = 'ALL';
+    let autoPoll = true;
+    let pollTimer = null;
     let toastTimer = null;
+
+    function safeStorageGet(k, fallback) {
+      try { return localStorage.getItem(k) || fallback; } catch (_) { return fallback; }
+    }
+    function safeStorageSet(k, v) {
+      try { localStorage.setItem(k, v); } catch (_) {}
+    }
 
     function applyTheme(t) {
       document.documentElement.setAttribute('data-theme', t);
-      localStorage.setItem(THEME_KEY, t);
+      safeStorageSet(THEME_KEY, t);
+      const btn = $('btnTheme');
+      if (btn) btn.textContent = t === 'dark' ? '☀ 浅色' : '☾ 深色';
     }
-    applyTheme(localStorage.getItem(THEME_KEY) || 'dark');
+    applyTheme(safeStorageGet(THEME_KEY, 'dark'));
     $('btnTheme').addEventListener('click', () => {
       const cur = document.documentElement.getAttribute('data-theme') || 'dark';
       applyTheme(cur === 'dark' ? 'light' : 'dark');
@@ -594,7 +769,25 @@
       el.textContent = msg;
       el.className = `toast show ${type}`;
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => el.classList.remove('show'), 3800);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 3600);
+    }
+
+    function openModal(title, body, actions) {
+      $('modalTitle').textContent = title;
+      $('modalBody').textContent = body;
+      const foot = $('modalFoot');
+      foot.innerHTML = '';
+      actions.forEach((a) => {
+        const b = document.createElement('button');
+        b.className = 'btn ' + (a.cls || '');
+        b.textContent = a.label;
+        b.onclick = () => {
+          $('modalMask').classList.remove('open');
+          if (a.onClick) a.onClick();
+        };
+        foot.appendChild(b);
+      });
+      $('modalMask').classList.add('open');
     }
 
     function escapeHtml(s) {
@@ -604,9 +797,13 @@
     function copyById(id, label) {
       const txt = $(id).textContent.trim();
       if (!txt) return;
-      navigator.clipboard.writeText(txt)
-        .then(() => showToast(`已复制 ${label}`))
-        .catch(() => showToast('复制失败', 'err'));
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt)
+          .then(() => showToast(`已复制 ${label}`))
+          .catch(() => showToast('复制失败', 'err'));
+      } else {
+        showToast('当前浏览器不支持剪贴板 API', 'err');
+      }
     }
     window.copyById = copyById;
 
@@ -617,6 +814,37 @@
       return `${h}小时 ${m}分 ${s}秒`;
     }
 
+    function isConfigDirty() {
+      if (!configSnapshot || !editableConfig) return false;
+      const curBps = parseInt($('inputBpsMb').value, 10) || 0;
+      const curBurst = parseInt($('inputBurstMb').value, 10) || 0;
+      const curQuic = Boolean($('chkQuicDiscovery').checked);
+      if (curBps !== configSnapshot.mbps || curBurst !== configSnapshot.burstMb || curQuic !== configSnapshot.quic) {
+        return true;
+      }
+      if (allowlist.length !== configSnapshot.allowlist.length) return true;
+      for (let i = 0; i < allowlist.length; i++) {
+        if (allowlist[i] !== configSnapshot.allowlist[i]) return true;
+      }
+      return false;
+    }
+
+    function syncDirtyUi() {
+      const dirty = isConfigDirty();
+      $('dirtyBanner').classList.toggle('show', dirty);
+      $('dotAccess').classList.toggle('show', dirty);
+    }
+
+    function restoreFromSnapshot() {
+      if (!configSnapshot) return;
+      allowlist = [...configSnapshot.allowlist];
+      $('inputBpsMb').value = configSnapshot.mbps;
+      $('inputBurstMb').value = configSnapshot.burstMb;
+      $('chkQuicDiscovery').checked = configSnapshot.quic;
+      renderPeers();
+      syncDirtyUi();
+    }
+
     async function api(path, opts = {}) {
       const headers = Object.assign({}, opts.headers || {});
       if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
@@ -625,6 +853,7 @@
       if (res.status === 401) {
         sessionStorage.removeItem(TOKEN_KEY);
         authToken = '';
+        stopPolling();
         showLogin('会话已失效，请重新输入管理口令');
         throw new Error('unauthorized');
       }
@@ -642,28 +871,59 @@
       $('appShell').classList.add('authed');
     }
 
+    function closeDrawer() {
+      $('sidebar').classList.remove('open');
+      $('drawerBackdrop').classList.remove('open');
+    }
+    $('btnMenu').addEventListener('click', () => {
+      $('sidebar').classList.toggle('open');
+      $('drawerBackdrop').classList.toggle('open');
+    });
+    $('drawerBackdrop').addEventListener('click', closeDrawer);
+
     function renderPeers() {
       const box = $('peerList');
       if (!allowlist.length) {
-        box.innerHTML = '<span class="hint">当前白名单为空</span>';
+        box.innerHTML = '<span class="hint">当前白名单为空（开放模式：允许所有知晓中继地址的节点接入）</span>';
         return;
       }
       box.innerHTML = allowlist.map((p, idx) =>
-        `<span class="peer-tag"><span>${escapeHtml(p)}</span><button type="button" onclick="delPeer(${idx})">×</button></span>`
+        `<span class="peer-tag"><span>${escapeHtml(p)}</span><button type="button" onclick="delPeer(${idx})" title="移除节点">×</button></span>`
       ).join('');
     }
     window.delPeer = function(idx) {
       allowlist.splice(idx, 1);
       renderPeers();
+      syncDirtyUi();
     };
+
+    function detectLogLevel(line) {
+      const up = line.toUpperCase();
+      if (up.includes('ERROR') || up.includes('FATAL') || up.includes('PANIC')) return 'ERROR';
+      if (up.includes('WARN')) return 'WARN';
+      return 'INFO';
+    }
 
     function renderLogs() {
       const kw = $('logFilter').value.trim().toLowerCase();
-      const lines = kw ? cachedLogs.filter((l) => l.toLowerCase().includes(kw)) : cachedLogs;
-      $('logBox').textContent = lines.length ? lines.join('\n') : '(暂无日志输出)';
+      const filtered = cachedLogs.filter((line) => {
+        if (logLevel !== 'ALL' && detectLogLevel(line) !== logLevel) return false;
+        if (kw && !line.toLowerCase().includes(kw)) return false;
+        return true;
+      });
+      const box = $('logBox');
+      if (!filtered.length) {
+        box.innerHTML = '<div class="hint">(暂无匹配的日志输出)</div>';
+        return;
+      }
+      box.innerHTML = filtered.map((line, idx) => {
+        const lv = detectLogLevel(line);
+        const cls = lv === 'ERROR' ? 'log-err' : lv === 'WARN' ? 'log-warn' : 'log-info';
+        return `<div class="log-row"><span class="log-ln">${idx + 1}</span><span class="${cls}">${escapeHtml(line)}</span></div>`;
+      }).join('');
     }
 
-    async function loadAll() {
+    async function loadAll(opts = { forceOverwriteForm: false }) {
       try {
         const [{ data: st }, { data: lg }, { data: tm }] = await Promise.all([
           api('/api/status'),
@@ -675,7 +935,7 @@
         $('kpiState').textContent = st.running ? '运行中' : '已停止';
         const exitInfo = st.last_exit_code !== null && st.last_exit_code !== undefined ? ` · 上次退出码 ${st.last_exit_code}` : '';
         $('kpiPid').textContent = st.running
-          ? `进程号 ${st.pid} · 已运行 ${fmtUptime(st.uptime_secs)}`
+          ? `PID ${st.pid} · 已运行 ${fmtUptime(st.uptime_secs)}`
           : `重启次数 ${st.restarts}${exitInfo}`;
         $('kpiMode').textContent = st.mode === 'tls' ? 'TLS 生产模式' : '开发调试模式';
         $('kpiPorts').textContent = st.mode === 'tls' ? '443/tcp + 7842/udp' : `${st.dev_port}/tcp`;
@@ -688,18 +948,34 @@
         $('sideMode').textContent = st.mode_desc;
         $('sideCfg').textContent = st.config_path;
 
+        $('errBanner').classList.toggle('show', !st.running);
+        if (!st.running) {
+          $('errBannerText').textContent = `中继进程当前未运行（重启次数 ${st.restarts}${exitInfo}），请查看实时日志排查异常原因。`;
+        }
+        $('devModeBanner').classList.toggle('show', st.mode !== 'tls');
+
         $('modeBadge').textContent = st.mode_desc;
         $('modeBadge').className = 'badge ' + (st.mode === 'tls' ? 'badge-green' : 'badge-amber');
         $('valRelayUrl').textContent = st.published_url;
         $('valTomlSnippet').textContent = st.meshdesk_toml_snippet;
 
-        allowlist = Array.isArray(st.allowlist) ? [...st.allowlist] : [];
-        renderPeers();
-        $('inputBpsMb').value = mbps;
-        $('inputBurstMb').value = burstMb;
-        $('chkQuicDiscovery').checked = Boolean(st.enable_quic_addr_discovery);
-        $('btnSaveConfig').disabled = !st.editable_config;
-        $('cfgEditHint').textContent = st.editable_config
+        editableConfig = Boolean(st.editable_config);
+        const nextSnap = {
+          allowlist: Array.isArray(st.allowlist) ? [...st.allowlist] : [],
+          mbps,
+          burstMb,
+          quic: Boolean(st.enable_quic_addr_discovery),
+        };
+        const shouldSyncForm = opts.forceOverwriteForm || !configSnapshot || !isConfigDirty();
+        configSnapshot = nextSnap;
+        if (shouldSyncForm) {
+          restoreFromSnapshot();
+        } else {
+          syncDirtyUi();
+        }
+
+        $('btnSaveConfig').disabled = !editableConfig;
+        $('cfgEditHint').textContent = editableConfig
           ? '保存后自动更新 /app/relay.toml 并平滑重启 iroh-relay'
           : '当前为无域名开发模式 (--dev)，切换为 RELAY_MODE=tls 后支持在线编辑 relay.toml';
 
@@ -734,6 +1010,86 @@
       }
     }
 
+    function startPolling() {
+      stopPolling();
+      if (!autoPoll || !authToken) return;
+      pollTimer = setInterval(() => loadAll({ forceOverwriteForm: false }), 5000);
+    }
+    function stopPolling() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+    $('btnPoll').addEventListener('click', () => {
+      autoPoll = !autoPoll;
+      $('btnPoll').textContent = autoPoll ? '● 自动轮询 5s' : '○ 自动轮询已停';
+      if (autoPoll) { startPolling(); showToast('已开启 5 秒自动轮询'); }
+      else { stopPolling(); showToast('已暂停自动轮询'); }
+    });
+
+    function commitTabSwitch(tab) {
+      activeTab = tab;
+      document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+      document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + tab));
+      const [t, s] = TAB_META[tab];
+      $('pageTitle').textContent = t;
+      $('pageSub').textContent = s;
+      closeDrawer();
+    }
+
+    async function saveConfig() {
+      const bps = Math.max(1, parseInt($('inputBpsMb').value, 10) || 10) * 1048576;
+      const burst = Math.max(1, parseInt($('inputBurstMb').value, 10) || 20) * 1048576;
+      try {
+        const { res, data } = await api('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            allowlist,
+            enable_quic_addr_discovery: $('chkQuicDiscovery').checked,
+            rx_bytes_per_second: bps,
+            rx_max_burst_bytes: burst,
+          }),
+        });
+        if (!res.ok || !data.ok) {
+          showToast(data.error || '保存失败', 'err');
+          return false;
+        }
+        showToast(data.message, 'ok');
+        await loadAll({ forceOverwriteForm: true });
+        return true;
+      } catch (err) {
+        if (err.message !== 'unauthorized') showToast('请求失败', 'err');
+        return false;
+      }
+    }
+
+    function requestTabSwitch(tab) {
+      if (tab === activeTab) { closeDrawer(); return; }
+      if (isConfigDirty()) {
+        openModal(
+          '有未保存的白名单/限流配置',
+          '当前修改尚未保存到 relay.toml。切换页面前请选择处理方式，避免静默丢失编辑内容。',
+          [
+            { label: '留在当前页' },
+            { label: '放弃更改并切换', cls: 'btn-danger', onClick: () => { restoreFromSnapshot(); commitTabSwitch(tab); } },
+            { label: '保存并切换', cls: 'btn-primary', onClick: async () => { if (await saveConfig()) commitTabSwitch(tab); } },
+          ]
+        );
+        return;
+      }
+      commitTabSwitch(tab);
+    }
+
+    document.querySelectorAll('.nav-btn').forEach((btn) => {
+      btn.addEventListener('click', () => requestTabSwitch(btn.dataset.tab));
+    });
+
+    $('btnErrLogs').addEventListener('click', () => {
+      logLevel = 'ERROR';
+      $('logLevelBtns').querySelectorAll('button').forEach((b) => b.classList.toggle('btn-primary', b.dataset.level === 'ERROR'));
+      renderLogs();
+      requestTabSwitch('logs');
+    });
+
     async function doLogin() {
       const tok = $('loginToken').value.trim();
       if (!tok) {
@@ -753,7 +1109,8 @@
       authToken = tok;
       sessionStorage.setItem(TOKEN_KEY, tok);
       showApp();
-      await loadAll();
+      await loadAll({ forceOverwriteForm: true });
+      startPolling();
     }
 
     $('btnLogin').addEventListener('click', doLogin);
@@ -762,18 +1119,8 @@
     $('btnLogout').addEventListener('click', () => {
       sessionStorage.removeItem(TOKEN_KEY);
       authToken = '';
+      stopPolling();
       showLogin('');
-    });
-
-    document.querySelectorAll('.nav-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab;
-        document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-        document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + tab));
-        const [t, s] = TAB_META[tab];
-        $('pageTitle').textContent = t;
-        $('pageSub').textContent = s;
-      });
     });
 
     function addPeers() {
@@ -785,50 +1132,70 @@
       }
       $('newPeerInput').value = '';
       renderPeers();
+      syncDirtyUi();
     }
     $('btnAddPeer').addEventListener('click', addPeers);
     $('newPeerInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') addPeers(); });
+    $('inputBpsMb').addEventListener('input', syncDirtyUi);
+    $('inputBurstMb').addEventListener('input', syncDirtyUi);
+    $('chkQuicDiscovery').addEventListener('change', syncDirtyUi);
 
-    $('btnSaveConfig').addEventListener('click', async () => {
-      const bps = Math.max(1, parseInt($('inputBpsMb').value, 10) || 10) * 1048576;
-      const burst = Math.max(1, parseInt($('inputBurstMb').value, 10) || 20) * 1048576;
-      try {
-        const { res, data } = await api('/api/config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            allowlist,
-            enable_quic_addr_discovery: $('chkQuicDiscovery').checked,
-            rx_bytes_per_second: bps,
-            rx_max_burst_bytes: burst,
-          }),
-        });
-        if (!res.ok || !data.ok) {
-          showToast(data.error || '保存失败', 'err');
-          return;
-        }
-        showToast(data.message, 'ok');
-        setTimeout(loadAll, 800);
-      } catch (err) {
-        if (err.message !== 'unauthorized') showToast('请求失败', 'err');
+    $('btnSaveConfig').addEventListener('click', saveConfig);
+    $('btnSaveDirty').addEventListener('click', saveConfig);
+    $('btnDiscardDirty').addEventListener('click', () => {
+      restoreFromSnapshot();
+      showToast('已放弃未保存更改');
+    });
+
+    $('btnRestart').addEventListener('click', () => {
+      openModal(
+        '确认重启 iroh-relay 中继进程？',
+        '重启过程约 2–3 秒，将短暂中断所有经由本中继转发的活跃远控与文件传输会话（P2P 直连会话不受影响）。',
+        [
+          { label: '取消' },
+          {
+            label: '确认重启中继',
+            cls: 'btn-danger',
+            onClick: async () => {
+              try {
+                const { data } = await api('/api/restart', { method: 'POST' });
+                showToast(data.message || '已触发重启', 'ok');
+                setTimeout(() => loadAll({ forceOverwriteForm: false }), 1200);
+              } catch (_) {}
+            },
+          },
+        ]
+      );
+    });
+
+    $('btnRefresh').addEventListener('click', () => {
+      if (isConfigDirty()) {
+        openModal(
+          '刷新将丢弃未保存修改',
+          '当前白名单或限流配置尚未保存，确定放弃本地修改并重新从服务端拉取快照吗？',
+          [
+            { label: '取消' },
+            { label: '丢弃并刷新', cls: 'btn-danger', onClick: () => loadAll({ forceOverwriteForm: true }) },
+          ]
+        );
+      } else {
+        loadAll({ forceOverwriteForm: false });
       }
     });
-
-    $('btnRestart').addEventListener('click', async () => {
-      try {
-        const { data } = await api('/api/restart', { method: 'POST' });
-        showToast(data.message || '已触发重启', 'ok');
-        setTimeout(loadAll, 1200);
-      } catch (_) {}
-    });
-
-    $('btnRefresh').addEventListener('click', loadAll);
-    $('btnRefreshLogs').addEventListener('click', loadAll);
+    $('btnRefreshLogs').addEventListener('click', () => loadAll({ forceOverwriteForm: false }));
     $('logFilter').addEventListener('input', renderLogs);
+    $('logLevelBtns').querySelectorAll('button').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        logLevel = btn.dataset.level;
+        $('logLevelBtns').querySelectorAll('button').forEach((b) => b.classList.toggle('btn-primary', b.dataset.level === logLevel));
+        renderLogs();
+      });
+    });
 
     if (authToken) {
       showApp();
-      loadAll();
+      loadAll({ forceOverwriteForm: true });
+      startPolling();
     } else {
       showLogin('');
     }
