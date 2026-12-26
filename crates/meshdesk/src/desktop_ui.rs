@@ -38,12 +38,18 @@ enum NavTab {
     Overview,
     Devices,
     Files,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
     Network,
     Host,
     Client,
     System,
 }
 
+/// 统一双端 WCAG 2.1 AA 语义色板（17/17 达标，Linear/Tailscale 极客运维风）。
 #[derive(Debug, Clone, Copy)]
 struct UiPalette {
     dark: bool,
@@ -51,21 +57,29 @@ struct UiPalette {
     canvas_bg: egui::Color32,
     card_bg: egui::Color32,
     card_alt_bg: egui::Color32,
+    input_bg: egui::Color32,
     nav_hover: egui::Color32,
     code_bg: egui::Color32,
     code_fg: egui::Color32,
     border: egui::Color32,
     border_subtle: egui::Color32,
+    border_control: egui::Color32,
+    border_focus: egui::Color32,
     text_primary: egui::Color32,
     text_muted: egui::Color32,
     accent: egui::Color32,
     accent_soft: egui::Color32,
+    accent_text: egui::Color32,
     success: egui::Color32,
     success_soft: egui::Color32,
+    success_text: egui::Color32,
     warning: egui::Color32,
+    warning_on_fill: egui::Color32,
     warning_soft: egui::Color32,
+    warning_text: egui::Color32,
     danger: egui::Color32,
     danger_soft: egui::Color32,
+    danger_text: egui::Color32,
 }
 
 impl UiPalette {
@@ -73,25 +87,33 @@ impl UiPalette {
         if dark {
             Self {
                 dark: true,
-                sidebar_bg: egui::Color32::from_rgb(11, 17, 32),
-                canvas_bg: egui::Color32::from_rgb(15, 23, 42),
-                card_bg: egui::Color32::from_rgb(22, 32, 51),
-                card_alt_bg: egui::Color32::from_rgb(17, 26, 43),
-                nav_hover: egui::Color32::from_rgb(26, 37, 58),
-                code_bg: egui::Color32::from_rgb(10, 15, 28),
+                sidebar_bg: egui::Color32::from_rgb(11, 17, 29),
+                canvas_bg: egui::Color32::from_rgb(15, 22, 36),
+                card_bg: egui::Color32::from_rgb(21, 30, 46),
+                card_alt_bg: egui::Color32::from_rgb(28, 39, 59),
+                input_bg: egui::Color32::from_rgb(13, 20, 34),
+                nav_hover: egui::Color32::from_rgb(28, 39, 59),
+                code_bg: egui::Color32::from_rgb(10, 15, 27),
                 code_fg: egui::Color32::from_rgb(226, 232, 240),
-                border: egui::Color32::from_rgb(39, 53, 79),
-                border_subtle: egui::Color32::from_rgb(29, 41, 63),
+                border: egui::Color32::from_rgb(36, 49, 71),
+                border_subtle: egui::Color32::from_rgb(36, 49, 71),
+                border_control: egui::Color32::from_rgb(91, 111, 142),
+                border_focus: egui::Color32::from_rgb(56, 189, 248),
                 text_primary: egui::Color32::from_rgb(241, 245, 249),
-                text_muted: egui::Color32::from_rgb(148, 163, 184),
-                accent: egui::Color32::from_rgb(59, 130, 246),
-                accent_soft: egui::Color32::from_rgb(26, 48, 86),
-                success: egui::Color32::from_rgb(16, 185, 129),
-                success_soft: egui::Color32::from_rgb(15, 58, 48),
+                text_muted: egui::Color32::from_rgb(155, 174, 198),
+                accent: egui::Color32::from_rgb(37, 99, 235),
+                accent_soft: egui::Color32::from_rgb(23, 42, 70),
+                accent_text: egui::Color32::from_rgb(125, 211, 252),
+                success: egui::Color32::from_rgb(4, 120, 87),
+                success_soft: egui::Color32::from_rgb(14, 47, 40),
+                success_text: egui::Color32::from_rgb(110, 231, 183),
                 warning: egui::Color32::from_rgb(245, 158, 11),
-                warning_soft: egui::Color32::from_rgb(66, 45, 16),
-                danger: egui::Color32::from_rgb(239, 68, 68),
-                danger_soft: egui::Color32::from_rgb(68, 25, 32),
+                warning_on_fill: egui::Color32::from_rgb(15, 23, 42),
+                warning_soft: egui::Color32::from_rgb(54, 37, 13),
+                warning_text: egui::Color32::from_rgb(252, 211, 77),
+                danger: egui::Color32::from_rgb(220, 38, 38),
+                danger_soft: egui::Color32::from_rgb(59, 24, 32),
+                danger_text: egui::Color32::from_rgb(252, 165, 165),
             }
         } else {
             Self {
@@ -100,21 +122,29 @@ impl UiPalette {
                 canvas_bg: egui::Color32::from_rgb(241, 245, 249),
                 card_bg: egui::Color32::WHITE,
                 card_alt_bg: egui::Color32::from_rgb(248, 250, 252),
+                input_bg: egui::Color32::from_rgb(248, 250, 252),
                 nav_hover: egui::Color32::from_rgb(236, 241, 248),
                 code_bg: egui::Color32::from_rgb(15, 23, 42),
                 code_fg: egui::Color32::from_rgb(226, 232, 240),
                 border: egui::Color32::from_rgb(226, 232, 240),
-                border_subtle: egui::Color32::from_rgb(235, 240, 247),
+                border_subtle: egui::Color32::from_rgb(226, 232, 240),
+                border_control: egui::Color32::from_rgb(125, 140, 163),
+                border_focus: egui::Color32::from_rgb(29, 78, 216),
                 text_primary: egui::Color32::from_rgb(15, 23, 42),
-                text_muted: egui::Color32::from_rgb(100, 116, 139),
-                accent: egui::Color32::from_rgb(37, 99, 235),
-                accent_soft: egui::Color32::from_rgb(219, 234, 254),
-                success: egui::Color32::from_rgb(5, 150, 105),
-                success_soft: egui::Color32::from_rgb(209, 250, 229),
-                warning: egui::Color32::from_rgb(217, 119, 6),
-                warning_soft: egui::Color32::from_rgb(254, 243, 199),
-                danger: egui::Color32::from_rgb(220, 38, 38),
-                danger_soft: egui::Color32::from_rgb(254, 226, 226),
+                text_muted: egui::Color32::from_rgb(71, 85, 105),
+                accent: egui::Color32::from_rgb(29, 78, 216),
+                accent_soft: egui::Color32::from_rgb(239, 246, 255),
+                accent_text: egui::Color32::from_rgb(29, 78, 216),
+                success: egui::Color32::from_rgb(4, 120, 87),
+                success_soft: egui::Color32::from_rgb(236, 253, 245),
+                success_text: egui::Color32::from_rgb(4, 120, 87),
+                warning: egui::Color32::from_rgb(180, 83, 9),
+                warning_on_fill: egui::Color32::WHITE,
+                warning_soft: egui::Color32::from_rgb(255, 251, 235),
+                warning_text: egui::Color32::from_rgb(146, 64, 14),
+                danger: egui::Color32::from_rgb(185, 28, 28),
+                danger_soft: egui::Color32::from_rgb(254, 242, 242),
+                danger_text: egui::Color32::from_rgb(185, 28, 28),
             }
         }
     }
@@ -297,61 +327,53 @@ fn build_visuals(dark: bool) -> egui::Visuals {
 
     visuals.panel_fill = p.canvas_bg;
     visuals.window_fill = p.card_bg;
-    visuals.extreme_bg_color = if dark {
-        egui::Color32::from_rgb(11, 17, 30)
-    } else {
-        egui::Color32::from_rgb(248, 250, 252)
-    };
+    visuals.extreme_bg_color = p.input_bg;
     visuals.code_bg_color = p.code_bg;
     visuals.selection.bg_fill = p.accent;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
-    visuals.window_corner_radius = egui::CornerRadius::same(12);
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, p.border_subtle);
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     visuals.slider_trailing_fill = true;
 
-    let r_btn = egui::CornerRadius::same(7);
+    let r_btn = egui::CornerRadius::same(6);
     visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
     visuals.widgets.noninteractive.bg_fill = p.card_bg;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border_subtle);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
 
     visuals.widgets.inactive.corner_radius = r_btn;
-    visuals.widgets.inactive.bg_fill = if dark {
-        egui::Color32::from_rgb(30, 41, 59)
-    } else {
-        egui::Color32::from_rgb(248, 250, 252)
-    };
-    visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.bg_fill = p.card_alt_bg;
+    visuals.widgets.inactive.weak_bg_fill = p.card_alt_bg;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border_control);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
 
     visuals.widgets.hovered.corner_radius = r_btn;
     visuals.widgets.hovered.bg_fill = if dark {
-        egui::Color32::from_rgb(42, 57, 82)
+        egui::Color32::from_rgb(38, 52, 76)
     } else {
         egui::Color32::from_rgb(236, 242, 249)
     };
     visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.border_focus);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
 
     visuals.widgets.active.corner_radius = r_btn;
     visuals.widgets.active.bg_fill = p.accent;
     visuals.widgets.active.weak_bg_fill = p.accent;
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, p.border_focus);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
 
     visuals.widgets.open.corner_radius = r_btn;
     visuals.widgets.open.bg_fill = visuals.widgets.hovered.bg_fill;
     visuals.widgets.open.weak_bg_fill = visuals.widgets.hovered.bg_fill;
-    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.border_focus);
     visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
     visuals
 }
 
 fn configure_theme(ctx: &egui::Context, dark: bool) {
-    // 同时写入深色与浅色两套主题，并显式锁定 ThemePreference，防止 Windows/macOS 系统浅色模式覆盖默认配色。
+    // 同时写入深色与浅色两套主题，并显式锁定默认深色 ThemePreference。
     ctx.set_visuals_of(egui::Theme::Dark, build_visuals(true));
     ctx.set_visuals_of(egui::Theme::Light, build_visuals(false));
     ctx.set_theme(if dark {
@@ -375,21 +397,21 @@ fn card_frame(ui: &egui::Ui, p: UiPalette) -> egui::Frame {
             offset: [0, 2],
             blur: 8,
             spread: 0,
-            color: egui::Color32::from_black_alpha(12),
+            color: egui::Color32::from_black_alpha(10),
         }
     };
     egui::Frame::group(ui.style())
         .fill(p.card_bg)
-        .stroke(egui::Stroke::new(1.0_f32, p.border))
-        .corner_radius(egui::CornerRadius::same(11))
+        .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
+        .corner_radius(egui::CornerRadius::same(10))
         .shadow(shadow)
         .outer_margin(egui::Margin {
             left: 0,
-            right: 6,
+            right: 4,
             top: 0,
             bottom: 0,
         })
-        .inner_margin(egui::Margin::same(15))
+        .inner_margin(egui::Margin::same(14))
 }
 
 fn subtle_card_frame(ui: &egui::Ui, p: UiPalette) -> egui::Frame {
@@ -411,15 +433,16 @@ fn pill_badge(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color3
         });
 }
 
-/// 现代左对齐侧边栏导航项：选中时左侧带精致高亮指示条，悬浮时柔和变色。
+/// 现代左对齐侧边栏导航项：选中时左侧带精致高亮指示条，支持可选未保存圆点提示。
 fn nav_item_button(
     ui: &mut egui::Ui,
     p: UiPalette,
     selected: bool,
     icon: &str,
     label: &str,
+    show_dot: bool,
 ) -> egui::Response {
-    let desired = egui::vec2(ui.available_width(), 38.0);
+    let desired = egui::vec2(ui.available_width(), 36.0);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -431,35 +454,56 @@ fn nav_item_button(
             egui::Color32::TRANSPARENT
         };
         let painter = ui.painter();
-        painter.rect_filled(rect, egui::CornerRadius::same(8), bg);
+        painter.rect_filled(rect, egui::CornerRadius::same(7), bg);
 
         if selected {
             let bar = egui::Rect::from_min_max(
-                egui::pos2(rect.left() + 3.0, rect.top() + 8.0),
-                egui::pos2(rect.left() + 6.5, rect.bottom() - 8.0),
+                egui::pos2(rect.left() + 3.0, rect.top() + 7.0),
+                egui::pos2(rect.left() + 6.0, rect.bottom() - 7.0),
             );
-            painter.rect_filled(bar, egui::CornerRadius::same(2), p.accent);
+            painter.rect_filled(bar, egui::CornerRadius::same(2), p.accent_text);
         }
 
-        let icon_color = if selected { p.accent } else { p.text_muted };
-        let text_color = if selected { p.accent } else { p.text_primary };
+        let icon_color = if selected { p.accent_text } else { p.text_muted };
+        let text_color = if selected { p.accent_text } else { p.text_primary };
 
         painter.text(
-            egui::pos2(rect.left() + 18.0, rect.center().y),
+            egui::pos2(rect.left() + 16.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             icon,
-            egui::FontId::proportional(14.5),
+            egui::FontId::proportional(14.0),
             icon_color,
         );
         painter.text(
-            egui::pos2(rect.left() + 42.0, rect.center().y),
+            egui::pos2(rect.left() + 38.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(13.5),
             text_color,
         );
+        if show_dot {
+            painter.circle_filled(
+                egui::pos2(rect.right() - 12.0, rect.center().y),
+                3.5,
+                p.warning,
+            );
+        }
     }
     response
+}
+
+fn clickable_health_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: egui::Color32,
+    fg: egui::Color32,
+) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(fg).strong().size(12.0))
+            .fill(bg)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(egui::CornerRadius::same(12)),
+    )
 }
 
 fn draw_brand_emblem(ui: &mut egui::Ui, p: UiPalette) {
@@ -502,7 +546,10 @@ struct MeshDeskApp {
 
     // Pure UI ephemeral state
     tab: NavTab,
+    settings_section: SettingsSection,
     dark_mode: bool,
+    restart_required: bool,
+    focus_quick_target: bool,
     show_ticket: bool,
     notice: Option<(String, bool, Instant)>,
     device_search: String,
@@ -556,7 +603,10 @@ impl MeshDeskApp {
             endpoint_id,
             ticket,
             tab: NavTab::Overview,
+            settings_section: SettingsSection::Network,
             dark_mode: true,
+            restart_required: false,
+            focus_quick_target: false,
             show_ticket: false,
             notice: None,
             device_search: String::new(),
@@ -583,10 +633,21 @@ impl MeshDeskApp {
         self.notice = Some((msg.into(), is_err, Instant::now()));
     }
 
+    fn open_settings(&mut self, section: SettingsSection) {
+        self.tab = NavTab::Settings;
+        self.settings_section = section;
+        if section == SettingsSection::System {
+            self.state.refresh_local_storage_stats();
+        }
+    }
+
     fn save_config(&mut self) {
         match self.state.save() {
             Ok(outcome) => {
                 self.toml_preview = truncate_utf8(outcome.rendered_toml, 65536);
+                if outcome.restart_required {
+                    self.restart_required = true;
+                }
                 self.set_notice(outcome.message, false);
             }
             Err(err) => self.set_notice(err.to_string(), true),
@@ -748,12 +809,12 @@ impl MeshDeskApp {
     fn render_sidebar(&mut self, ctx: &egui::Context, p: UiPalette) {
         egui::SidePanel::left("meshdesk_sidebar")
             .resizable(false)
-            .exact_width(236.0)
+            .exact_width(218.0)
             .frame(
                 egui::Frame::group(ctx.style().as_ref())
                     .fill(p.sidebar_bg)
                     .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                    .inner_margin(egui::Margin::symmetric(12, 16)),
+                    .inner_margin(egui::Margin::symmetric(12, 14)),
             )
             .show(ctx, |ui| {
                 // Brand header with geometric M logo
@@ -765,57 +826,64 @@ impl MeshDeskApp {
                             ui.label(
                                 egui::RichText::new("MeshDesk")
                                     .strong()
-                                    .size(19.0)
+                                    .size(18.0)
                                     .color(p.text_primary),
                             );
                             pill_badge(
                                 ui,
                                 concat!("v", env!("CARGO_PKG_VERSION")),
                                 p.accent_soft,
-                                p.accent,
+                                p.accent_text,
                             );
                         });
                         ui.label(
                             egui::RichText::new("原生远程桌面 · 虚拟组网")
                                 .color(p.text_muted)
-                                .size(11.5),
+                                .size(11.0),
                         );
                     });
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
                 ui.separator();
-                ui.add_space(10.0);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("高频工作区")
+                        .color(p.text_muted)
+                        .size(11.0)
+                        .strong(),
+                );
+                ui.add_space(4.0);
 
                 let nav_items = [
-                    (NavTab::Overview, "◈", "概览与快捷连接"),
-                    (NavTab::Devices, "❖", "设备簿与组网"),
-                    (NavTab::Files, "⇄", "文件传输中心"),
-                    (NavTab::Network, "◎", "网络与安全"),
-                    (NavTab::Host, "▣", "本机被控服务"),
-                    (NavTab::Client, "✦", "主控画面偏好"),
-                    (NavTab::System, "⚙", "系统与开机自启"),
+                    (NavTab::Overview, "◈", "总览与直连", false),
+                    (NavTab::Devices, "❖", "设备簿", false),
+                    (NavTab::Files, "⇄", "文件传输", false),
+                    (NavTab::Settings, "⚙", "设置中心", self.state.dirty()),
                 ];
 
-                for (tab, icon, label) in nav_items {
+                for (tab, icon, label, dot) in nav_items {
                     let selected = self.tab == tab;
-                    if nav_item_button(ui, p, selected, icon, label).clicked() {
+                    if nav_item_button(ui, p, selected, icon, label, dot).clicked() {
                         self.tab = tab;
-                        if tab == NavTab::Files || tab == NavTab::System {
+                        if tab == NavTab::Files
+                            || (tab == NavTab::Settings
+                                && self.settings_section == SettingsSection::System)
+                        {
                             self.state.refresh_local_storage_stats();
                         }
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(3.0);
                 }
 
-                // Bottom online status card (explicit top_down inside bottom_up so rows are never inverted)
+                // Bottom online status card
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(2.0);
                     subtle_card_frame(ui, p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             ui.horizontal(|ui| {
-                                pill_badge(ui, "● 被控在线", p.success_soft, p.success);
+                                pill_badge(ui, "● 被控在线", p.success_soft, p.success_text);
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -860,14 +928,14 @@ impl MeshDeskApp {
                 egui::Frame::group(ctx.style().as_ref())
                     .fill(p.card_bg)
                     .stroke(egui::Stroke::new(1.0_f32, p.border_subtle))
-                    .inner_margin(egui::Margin::symmetric(20, 12)),
+                    .inner_margin(egui::Margin::symmetric(18, 10)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (title, sub) = match self.tab {
                         NavTab::Overview => (
-                            "概览与快捷连接",
-                            "查看本机节点身份、一键连接常用设备或探测 NAT 打洞质量",
+                            "总览与快捷直连",
+                            "查看健康态、一键直连常用设备或探测 NAT 打洞质量（Cmd/Ctrl+K 快速聚焦）",
                         ),
                         NavTab::Devices => (
                             "设备簿与组网",
@@ -877,29 +945,31 @@ impl MeshDeskApp {
                             "文件传输中心",
                             "独立 QUIC 通道双向上传/下载（64 KiB 分块 + 端到端 CRC32 校验）",
                         ),
-                        NavTab::Network => (
-                            "网络与安全",
-                            "配置自建 Linux 中继、节点私钥与会话访问口令",
-                        ),
-                        NavTab::Host => (
-                            "本机被控服务",
-                            "管理共享屏幕、键鼠/音频/文件权限、磁盘配额与访问白名单",
-                        ),
-                        NavTab::Client => (
-                            "主控画面偏好",
-                            "配置画质预设、编码宽度、目标帧率、码率上限与截图配额",
-                        ),
-                        NavTab::System => (
-                            "系统与开机自启",
-                            "管理静默后台自启、监控磁盘配额并一键清理临时缓存",
-                        ),
+                        NavTab::Settings => match self.settings_section {
+                            SettingsSection::Network => (
+                                "设置中心 · 网络与安全",
+                                "配置自建 Linux 中继、节点私钥与全局会话访问口令",
+                            ),
+                            SettingsSection::Host => (
+                                "设置中心 · 本机被控服务",
+                                "管理共享屏幕、键鼠/音频/文件权限、磁盘配额与访问白名单",
+                            ),
+                            SettingsSection::Client => (
+                                "设置中心 · 主控画面偏好",
+                                "配置画质预设、编码宽度、目标帧率、码率上限与截图配额",
+                            ),
+                            SettingsSection::System => (
+                                "设置中心 · 系统与开机自启",
+                                "管理静默后台自启、监控磁盘配额并一键清理临时缓存",
+                            ),
+                        },
                     };
 
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(title)
                                 .strong()
-                                .size(17.5)
+                                .size(16.5)
                                 .color(p.text_primary),
                         );
                         ui.label(egui::RichText::new(sub).color(p.text_muted).size(12.0));
@@ -913,16 +983,16 @@ impl MeshDeskApp {
                         };
                         if ui
                             .add_sized(
-                                [96.0, 32.0],
+                                [92.0, 30.0],
                                 egui::Button::new(
                                     egui::RichText::new(save_label)
                                         .color(egui::Color32::WHITE)
                                         .strong()
-                                        .size(13.0),
+                                        .size(12.5),
                                 )
                                 .fill(p.accent)
                                 .stroke(egui::Stroke::NONE)
-                                .corner_radius(egui::CornerRadius::same(8)),
+                                .corner_radius(egui::CornerRadius::same(6)),
                             )
                             .clicked()
                         {
@@ -931,7 +1001,7 @@ impl MeshDeskApp {
 
                         if self.state.dirty()
                             && ui
-                                .add_sized([80.0, 32.0], egui::Button::new("放弃修改"))
+                                .add_sized([76.0, 30.0], egui::Button::new("放弃修改"))
                                 .clicked()
                         {
                             self.state.discard_changes();
@@ -940,12 +1010,12 @@ impl MeshDeskApp {
 
                         if ui
                             .add_sized(
-                                [96.0, 32.0],
+                                [88.0, 30.0],
                                 egui::Button::new(
                                     egui::RichText::new(if self.dark_mode {
-                                        "☀ 浅色主题"
+                                        "☀ 浅色"
                                     } else {
-                                        "☾ 深色主题"
+                                        "☾ 深色"
                                     })
                                     .size(12.5),
                                 ),
@@ -970,9 +1040,9 @@ impl MeshDeskApp {
         }
         if let Some((msg, is_err, _)) = self.notice.clone() {
             let (bg, fg, icon) = if is_err {
-                (p.danger_soft, p.danger, "▲")
+                (p.danger_soft, p.danger_text, "▲")
             } else {
-                (p.success_soft, p.success, "✓")
+                (p.success_soft, p.success_text, "✓")
             };
             egui::TopBottomPanel::bottom("meshdesk_notice_bar")
                 .frame(
@@ -996,15 +1066,15 @@ impl MeshDeskApp {
     }
 
     fn render_overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: UiPalette) {
-        // 4 KPI summary cards
+        // Compact single-row wrapping Health Strip (replaces cramped 4-col KPI grid at 900x600)
         let sec_score = self.state.security_posture().score;
-        let (relay_title, relay_bg, relay_fg) = if self.state.active_relay_url().is_some() {
-            ("私有中继", p.success_soft, p.success)
+        let (relay_label, relay_bg, relay_fg) = if self.state.active_relay_url().is_some() {
+            ("● 私有中继已启用", p.success_soft, p.success_text)
         } else {
-            ("公共中继", p.warning_soft, p.warning)
+            ("● 公网默认中继 (点击配置)", p.warning_soft, p.warning_text)
         };
         let mon_text = if self.tasks.monitors().is_empty() {
-            "默认主屏".to_string()
+            "本机被控: 默认主屏".to_string()
         } else {
             let m = self
                 .tasks
@@ -1012,114 +1082,55 @@ impl MeshDeskApp {
                 .iter()
                 .find(|m| m.is_primary)
                 .unwrap_or(&self.tasks.monitors()[0]);
-            format!("{} 屏 · {}×{}", self.tasks.monitors().len(), m.width, m.height)
+            format!("本机被控: {}屏 {}×{}", self.tasks.monitors().len(), m.width, m.height)
         };
         let (sec_bg, sec_fg) = if sec_score == 3 {
-            (p.success_soft, p.success)
+            (p.success_soft, p.success_text)
         } else {
-            (p.warning_soft, p.warning)
+            (p.warning_soft, p.warning_text)
         };
         let (auto_text, auto_bg, auto_fg) = if self.tasks.autostart().running {
-            ("运行中", p.success_soft, p.success)
+            ("后台自启: 运行中", p.success_soft, p.success_text)
         } else if self.tasks.autostart().installed {
-            ("已安装", p.warning_soft, p.warning)
+            ("后台自启: 已安装", p.warning_soft, p.warning_text)
         } else {
-            ("未开启", p.accent_soft, p.accent)
+            ("后台自启: 未开启", p.accent_soft, p.accent_text)
         };
 
-        ui.columns(4, |cols| {
-            card_frame(&cols[0], p).show(&mut cols[0], |ui| {
+        card_frame(ui, p)
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("中继网络").color(p.text_muted).size(12.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(ui, relay_title, relay_bg, relay_fg);
-                    });
+                ui.horizontal_wrapped(|ui| {
+                    if clickable_health_pill(ui, relay_label, relay_bg, relay_fg).clicked() {
+                        self.open_settings(SettingsSection::Network);
+                    }
+                    if clickable_health_pill(ui, &mon_text, p.accent_soft, p.accent_text).clicked() {
+                        self.open_settings(SettingsSection::Host);
+                    }
+                    if clickable_health_pill(
+                        ui,
+                        &format!("安全评分: {sec_score}/3"),
+                        sec_bg,
+                        sec_fg,
+                    )
+                    .clicked()
+                    {
+                        self.open_settings(SettingsSection::Network);
+                    }
+                    if clickable_health_pill(ui, auto_text, auto_bg, auto_fg).clicked() {
+                        self.open_settings(SettingsSection::System);
+                    }
                 });
-                ui.add_space(6.0);
-                let sub = if self.state.active_relay_url().is_some() {
-                    "已连接自建节点"
-                } else {
-                    "建议配置私有中继"
-                };
-                ui.label(egui::RichText::new(sub).strong().size(13.5));
-                ui.add_space(4.0);
-                if ui.small_button("网络配置 →").clicked() {
-                    self.tab = NavTab::Network;
-                }
             });
 
-            card_frame(&cols[1], p).show(&mut cols[1], |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("本机显示器").color(p.text_muted).size(12.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(ui, "已就绪", p.accent_soft, p.accent);
-                    });
-                });
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(mon_text).strong().size(13.5));
-                ui.add_space(4.0);
-                if ui.small_button("被控设置 →").clicked() {
-                    self.tab = NavTab::Host;
-                }
-            });
-
-            card_frame(&cols[2], p).show(&mut cols[2], |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("安全加固").color(p.text_muted).size(12.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(ui, &format!("{sec_score}/3"), sec_bg, sec_fg);
-                    });
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(if sec_score == 3 {
-                        "三层防护已满配"
-                    } else {
-                        "建议完善安全策略"
-                    })
-                    .strong()
-                    .size(13.5),
-                );
-                ui.add_space(4.0);
-                if ui.small_button("安全向导 →").clicked() {
-                    self.tab = NavTab::Network;
-                }
-            });
-
-            card_frame(&cols[3], p).show(&mut cols[3], |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("后台自启").color(p.text_muted).size(12.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(ui, auto_text, auto_bg, auto_fg);
-                    });
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "共享已用 {}",
-                        format_bytes(self.state.local_shared_bytes())
-                    ))
-                    .strong()
-                    .size(13.5),
-                );
-                ui.add_space(4.0);
-                if ui.small_button("系统与清理 →").clicked() {
-                    self.tab = NavTab::System;
-                }
-            });
-        });
-
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         // Quick Connect Hero Card
         card_frame(ui, p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("发起远程控制").strong().size(15.5));
+                ui.label(egui::RichText::new("快速远程连接").strong().size(15.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     pill_badge(
                         ui,
@@ -1134,7 +1145,7 @@ impl MeshDeskApp {
                             self.state.draft.client_bitrate_kbps
                         ),
                         p.accent_soft,
-                        p.accent,
+                        p.accent_text,
                     );
                 });
             });
@@ -1143,21 +1154,25 @@ impl MeshDeskApp {
                     .color(p.text_muted)
                     .size(12.0),
             );
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
             ui.horizontal(|ui| {
                 let edit = ui.add_sized(
-                    [ui.available_width() - 232.0, 34.0],
+                    [(ui.available_width() - 224.0).max(180.0), 34.0],
                     egui::TextEdit::singleline(&mut self.state.draft.quick_target)
                         .font(egui::TextStyle::Monospace)
                         .hint_text("输入远端节点 ID 或连接凭证..."),
                 );
+                if self.focus_quick_target {
+                    edit.request_focus();
+                    self.focus_quick_target = false;
+                }
                 let enter_pressed =
                     edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                 let connect_clicked = ui
                     .add_sized(
-                        [126.0, 34.0],
+                        [122.0, 34.0],
                         egui::Button::new(
                             egui::RichText::new("连接远端桌面")
                                 .color(egui::Color32::WHITE)
@@ -1165,15 +1180,15 @@ impl MeshDeskApp {
                         )
                         .fill(p.success)
                         .stroke(egui::Stroke::NONE)
-                        .corner_radius(egui::CornerRadius::same(8)),
+                        .corner_radius(egui::CornerRadius::same(6)),
                     )
                     .clicked();
 
                 let view_clicked = ui
                     .add_sized(
-                        [90.0, 34.0],
+                        [86.0, 34.0],
                         egui::Button::new(egui::RichText::new("仅观看").strong())
-                            .corner_radius(egui::CornerRadius::same(8)),
+                            .corner_radius(egui::CornerRadius::same(6)),
                     )
                     .clicked();
 
@@ -1184,7 +1199,7 @@ impl MeshDeskApp {
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("画质档位：").color(p.text_muted).size(12.0));
                 if ui.small_button("流畅 720p · 30帧").clicked() {
@@ -1225,7 +1240,7 @@ impl MeshDeskApp {
             match self.tasks.probe().clone() {
                 ProbeOutcome::Idle => {}
                 ProbeOutcome::Loading(msg) => {
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     subtle_card_frame(ui, p).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -1234,9 +1249,9 @@ impl MeshDeskApp {
                     });
                 }
                 ProbeOutcome::Err(err) => {
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     subtle_card_frame(ui, p).show(ui, |ui| {
-                        ui.colored_label(p.danger, err);
+                        ui.colored_label(p.danger_text, err);
                     });
                 }
                 ProbeOutcome::PingOk {
@@ -1245,16 +1260,16 @@ impl MeshDeskApp {
                     rtt_ms,
                     host_note,
                 } => {
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     subtle_card_frame(ui, p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
                             let (bg, fg, label) = if path_kind == "DIRECT" {
-                                (p.success_soft, p.success, "P2P 直连")
+                                (p.success_soft, p.success_text, "P2P 直连")
                             } else if path_kind == "RELAY" {
-                                (p.warning_soft, p.warning, "中继转发")
+                                (p.warning_soft, p.warning_text, "中继转发")
                             } else {
-                                (p.accent_soft, p.accent, path_kind.as_str())
+                                (p.accent_soft, p.accent_text, path_kind.as_str())
                             };
                             pill_badge(ui, label, bg, fg);
                             ui.label(
@@ -1279,7 +1294,7 @@ impl MeshDeskApp {
                 }
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(
                     "远控快捷键：右Ctrl+1..4 切屏  ·  右Ctrl+S 截图  ·  右Ctrl+V 仅观看  ·  右Ctrl+M 静音  ·  右Ctrl+R 关键帧  ·  右Ctrl+Esc 退出",
@@ -1289,95 +1304,115 @@ impl MeshDeskApp {
             );
         });
 
-        // Quick-launch Pinned / Recent Devices Strip
-        if !self.state.devices().is_empty() {
-            ui.add_space(12.0);
-            let top_indices = self.state.top_device_indices(4);
-
-            let mut quick_action: Option<(String, bool, bool)> = None;
-            card_frame(ui, p).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("常用设备快捷入口").strong().size(15.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("管理全部设备 →").clicked() {
-                            self.tab = NavTab::Devices;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                let count = top_indices.len();
-                ui.columns(count, |cols| {
-                    for (slot, &idx) in top_indices.iter().enumerate() {
-                        let dev = &self.state.devices()[idx];
-                        subtle_card_frame(&cols[slot], p).show(&mut cols[slot], |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let star = if dev.pinned { "★ " } else { "" };
-                                ui.label(
-                                    egui::RichText::new(format!("{star}{}", dev.name))
-                                        .strong()
-                                        .size(13.5),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if !dev.group.is_empty() {
-                                            pill_badge(ui, &dev.group, p.accent_soft, p.accent);
-                                        }
-                                    },
-                                );
-                            });
-                            ui.label(
-                                egui::RichText::new(short_id(&dev.peer_id))
-                                    .monospace()
-                                    .color(p.text_muted)
-                                    .size(11.0),
-                            );
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("远控")
-                                                .color(egui::Color32::WHITE)
-                                                .size(12.0),
-                                        )
-                                        .fill(p.success)
-                                        .stroke(egui::Stroke::NONE),
-                                    )
-                                    .clicked()
-                                {
-                                    quick_action = Some((dev.peer_id.clone(), false, false));
-                                }
-                                if ui.small_button("文件").clicked() {
-                                    quick_action = Some((dev.peer_id.clone(), false, true));
-                                }
-                            });
-                        });
+        // Adaptive 2-column Pinned / Recent Devices Grid (never squeezes 4 cols at 900x600)
+        ui.add_space(10.0);
+        let top_indices = self.state.top_device_indices(4);
+        let mut quick_action: Option<(String, bool, bool)> = None;
+        card_frame(ui, p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("常用设备快捷入口").strong().size(14.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("管理全部设备 →").clicked() {
+                        self.tab = NavTab::Devices;
                     }
                 });
             });
-
-            if let Some((peer, view_only, open_files)) = quick_action {
-                self.state.draft.quick_target = peer.clone();
-                if open_files {
-                    self.tab = NavTab::Files;
-                    self.state.refresh_local_storage_stats();
-                    self.trigger_list_files(ctx, Some(&peer));
-                } else {
-                    self.launch_remote_desktop(Some(&peer), view_only);
+            ui.add_space(6.0);
+            if top_indices.is_empty() {
+                subtle_card_frame(ui, p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("尚未收藏常用设备，可在设备簿中添加并置顶高频主机。")
+                                .color(p.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("+ 添加首台设备").clicked() {
+                                self.tab = NavTab::Devices;
+                            }
+                        });
+                    });
+                });
+            } else {
+                let cols_n = if ui.available_width() >= 560.0 { 2 } else { 1 };
+                for chunk in top_indices.chunks(cols_n) {
+                    ui.columns(cols_n, |cols| {
+                        for (slot, &idx) in chunk.iter().enumerate() {
+                            let dev = &self.state.devices()[idx];
+                            subtle_card_frame(&cols[slot], p).show(&mut cols[slot], |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let star = if dev.pinned { "★ " } else { "" };
+                                    ui.label(
+                                        egui::RichText::new(format!("{star}{}", dev.name))
+                                            .strong()
+                                            .size(13.5),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if !dev.group.is_empty() {
+                                                pill_badge(ui, &dev.group, p.accent_soft, p.accent_text);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(short_id(&dev.peer_id))
+                                        .monospace()
+                                        .color(p.text_muted)
+                                        .size(11.0),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("远控")
+                                                    .color(egui::Color32::WHITE)
+                                                    .size(12.0),
+                                            )
+                                            .fill(p.success)
+                                            .stroke(egui::Stroke::NONE),
+                                        )
+                                        .clicked()
+                                    {
+                                        quick_action = Some((dev.peer_id.clone(), false, false));
+                                    }
+                                    if ui.small_button("仅观看").clicked() {
+                                        quick_action = Some((dev.peer_id.clone(), true, false));
+                                    }
+                                    if ui.small_button("文件").clicked() {
+                                        quick_action = Some((dev.peer_id.clone(), false, true));
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
                 }
+            }
+        });
+
+        if let Some((peer, view_only, open_files)) = quick_action {
+            self.state.draft.quick_target = peer.clone();
+            if open_files {
+                self.tab = NavTab::Files;
+                self.state.refresh_local_storage_stats();
+                self.trigger_list_files(ctx, Some(&peer));
+            } else {
+                self.launch_remote_desktop(Some(&peer), view_only);
             }
         }
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         // Local Identity Card
         card_frame(ui, p).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("本机节点身份（供主控端连入）").strong().size(15.0));
+                ui.label(egui::RichText::new("本机节点身份（供主控端连入）").strong().size(14.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("复制完整连接凭证").clicked() {
                         ctx.copy_text(self.ticket.clone());
@@ -1413,6 +1448,51 @@ impl MeshDeskApp {
         });
     }
 
+    fn render_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: UiPalette) {
+        // Grouped Settings segmented sub-tab bar
+        card_frame(ui, p)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    for (sec, label) in [
+                        (SettingsSection::Network, "◎ 网络与安全"),
+                        (SettingsSection::Host, "▣ 本机被控"),
+                        (SettingsSection::Client, "✦ 主控偏好"),
+                        (SettingsSection::System, "⚙ 系统与自启"),
+                    ] {
+                        let active = self.settings_section == sec;
+                        let btn = if active {
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::WHITE)
+                                    .strong()
+                                    .size(12.5),
+                            )
+                            .fill(p.accent)
+                            .stroke(egui::Stroke::NONE)
+                        } else {
+                            egui::Button::new(
+                                egui::RichText::new(label)
+                                    .color(p.text_primary)
+                                    .size(12.5),
+                            )
+                        };
+                        if ui.add(btn.corner_radius(egui::CornerRadius::same(6))).clicked() {
+                            self.open_settings(sec);
+                        }
+                    }
+                });
+            });
+        ui.add_space(10.0);
+        match self.settings_section {
+            SettingsSection::Network => self.render_network(ui, p),
+            SettingsSection::Host => self.render_host(ui, p),
+            SettingsSection::Client => self.render_client(ui, p),
+            SettingsSection::System => self.render_system(ui, ctx, p),
+        }
+    }
+
     fn render_devices(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: UiPalette) {
         // Add / Edit Device Card
         card_frame(ui, p).show(ui, |ui| {
@@ -1429,7 +1509,7 @@ impl MeshDeskApp {
                         ui,
                         &format!("{} / {} 台", self.state.devices().len(), MAX_SAVED_DEVICES),
                         p.accent_soft,
-                        p.accent,
+                        p.accent_text,
                     );
                 });
             });
@@ -1567,7 +1647,7 @@ impl MeshDeskApp {
                             }
                             ui.label(egui::RichText::new(&dev.name).strong().size(14.5));
                             if !dev.group.is_empty() {
-                                pill_badge(ui, &dev.group, p.accent_soft, p.accent);
+                                pill_badge(ui, &dev.group, p.accent_soft, p.accent_text);
                             }
                             if dev.last_connected_unix > 0 {
                                 ui.label(
@@ -1842,7 +1922,7 @@ impl MeshDeskApp {
                         });
                     }
                     RemoteFilesState::Err(err) => {
-                        ui.colored_label(p.danger, err);
+                        ui.colored_label(p.danger_text, err);
                     }
                     RemoteFilesState::Loaded { dir, files } => {
                         ui.label(
@@ -2029,9 +2109,9 @@ impl MeshDeskApp {
                 for rec in self.tasks.transfer_history() {
                     ui.horizontal_wrapped(|ui| {
                         let (dir_lbl, bg, fg) = if rec.is_upload {
-                            ("↑ 上传", p.accent_soft, p.accent)
+                            ("↑ 上传", p.accent_soft, p.accent_text)
                         } else {
-                            ("↓ 下载", p.success_soft, p.success)
+                            ("↓ 下载", p.success_soft, p.success_text)
                         };
                         pill_badge(ui, dir_lbl, bg, fg);
                         ui.label(egui::RichText::new(&rec.filename).monospace().strong());
@@ -2046,7 +2126,7 @@ impl MeshDeskApp {
                                 .size(12.0),
                             );
                         } else {
-                            ui.colored_label(p.danger, &rec.detail);
+                            ui.colored_label(p.danger_text, &rec.detail);
                         }
                     });
                     ui.add_space(3.0);
@@ -2188,7 +2268,7 @@ impl MeshDeskApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("被控服务能力开关").strong().size(15.0));
-                pill_badge(ui, "保存即热重载", p.success_soft, p.success);
+                pill_badge(ui, "保存即热重载", p.success_soft, p.success_text);
             });
             ui.add_space(8.0);
 
@@ -2595,11 +2675,11 @@ impl MeshDeskApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("系统开机后台自启").strong().size(15.0));
                 let (bg, fg) = if self.tasks.autostart().running {
-                    (p.success_soft, p.success)
+                    (p.success_soft, p.success_text)
                 } else if self.tasks.autostart().installed {
-                    (p.warning_soft, p.warning)
+                    (p.warning_soft, p.warning_text)
                 } else {
-                    (p.accent_soft, p.accent)
+                    (p.accent_soft, p.accent_text)
                 };
                 pill_badge(ui, &self.tasks.autostart().state, bg, fg);
             });
@@ -2656,7 +2736,7 @@ impl MeshDeskApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("本机磁盘配额与资源治理").strong().size(15.0));
-                pill_badge(ui, "低占用模式已启用", p.success_soft, p.success);
+                pill_badge(ui, "低占用模式已启用", p.success_soft, p.success_text);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("一键清理缓存与残留分片").clicked() {
                         self.run_manual_cleanup();
@@ -2719,9 +2799,9 @@ impl MeshDeskApp {
                         egui::RichText::new("危险操作 · 一键卸载并完全清理")
                             .strong()
                             .size(15.0)
-                            .color(p.danger),
+                            .color(p.danger_text),
                     );
-                    pill_badge(ui, "不可撤销", p.danger_soft, p.danger);
+                    pill_badge(ui, "不可撤销", p.danger_soft, p.danger_text);
                 });
                 ui.label(
                     egui::RichText::new(
@@ -2759,7 +2839,7 @@ impl MeshDeskApp {
                             ui.set_width(ui.available_width());
                             ui.label(
                                 egui::RichText::new("请再次确认：以下内容将被永久删除且无法恢复")
-                                    .color(p.danger)
+                                    .color(p.danger_text)
                                     .strong()
                                     .size(13.0),
                             );
@@ -2862,6 +2942,10 @@ impl eframe::App for MeshDeskApp {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
             self.save_config();
         }
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
+            self.tab = NavTab::Overview;
+            self.focus_quick_target = true;
+        }
 
         let palette = UiPalette::for_mode(self.dark_mode);
         self.render_sidebar(ctx, palette);
@@ -2873,18 +2957,86 @@ impl eframe::App for MeshDeskApp {
                 egui::Frame::group(ctx.style().as_ref())
                     .fill(palette.canvas_bg)
                     .stroke(egui::Stroke::NONE)
-                    .inner_margin(egui::Margin::symmetric(18, 12)),
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| {
+                // Persistent Dirty / Restart-Required banners
+                if self.state.dirty() {
+                    egui::Frame::group(ui.style())
+                        .fill(palette.warning_soft)
+                        .stroke(egui::Stroke::new(1.0_f32, palette.warning))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new("有未保存的配置更改（Cmd/Ctrl+S 保存）")
+                                        .color(palette.warning_text)
+                                        .strong()
+                                        .size(12.5),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("立即保存")
+                                                        .color(palette.warning_on_fill)
+                                                        .strong()
+                                                        .size(12.0),
+                                                )
+                                                .fill(palette.warning)
+                                                .stroke(egui::Stroke::NONE),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.save_config();
+                                        }
+                                        if ui.small_button("撤销").clicked() {
+                                            self.state.discard_changes();
+                                            self.set_notice("已恢复为上次保存的配置", false);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                } else if self.restart_required {
+                    egui::Frame::group(ui.style())
+                        .fill(palette.accent_soft)
+                        .stroke(egui::Stroke::new(1.0_f32, palette.accent))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new("中继地址或私钥已更新，重启 MeshDesk 后生效")
+                                        .color(palette.accent_text)
+                                        .strong()
+                                        .size(12.5),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("知道了").clicked() {
+                                            self.restart_required = false;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     match self.tab {
                         NavTab::Overview => self.render_overview(ui, ctx, palette),
                         NavTab::Devices => self.render_devices(ui, ctx, palette),
                         NavTab::Files => self.render_files(ui, ctx, palette),
-                        NavTab::Network => self.render_network(ui, palette),
-                        NavTab::Host => self.render_host(ui, palette),
-                        NavTab::Client => self.render_client(ui, palette),
-                        NavTab::System => self.render_system(ui, ctx, palette),
+                        NavTab::Settings => self.render_settings(ui, ctx, palette),
                     }
                     ui.add_space(16.0);
                 });

@@ -612,12 +612,12 @@ pub fn run_remote_desktop_gui(
                                     .map(|m| m.clone())
                                     .unwrap_or_default();
                                 let kind_zh = match snap.kind {
-                                    ActivePathKind::Direct => "直连",
+                                    ActivePathKind::Direct => "P2P直连",
                                     ActivePathKind::Relay => "中继",
                                     ActivePathKind::Unknown => "探测中",
                                 };
                                 if let Ok(mut s) = net_status.lock() {
-                                    *s = format!("{kind_zh} | {mon} | 延迟 {rtt_ms:.1}ms");
+                                    *s = format!("{kind_zh} {rtt_ms:.0}ms · {mon}");
                                 }
                                 let net_drops = net_encoded.dropped_count();
                                 if net_cfg.enable_audio {
@@ -829,15 +829,19 @@ pub fn run_remote_desktop_gui(
                 flash_notice = Some((msg, at));
             }
             let notice = match &flash_notice {
-                Some((msg, at)) if at.elapsed() < Duration::from_secs(3) => format!(" | {msg}"),
+                Some((msg, at)) if at.elapsed() < Duration::from_secs(3) => format!(" · [{msg}]"),
                 _ => {
                     flash_notice = None;
                     String::new()
                 }
             };
+            let drop_tag = if dropped > 0 {
+                format!(" · 丢帧:{dropped}")
+            } else {
+                String::new()
+            };
             window.set_title(&format!(
-                "MeshDesk 远控 ({}×{}){badges} | {net_info} | {current_fps}帧 | 丢帧:{dropped}{notice} | 右Ctrl+1..4切屏/S截图/V仅观看/M静音/Esc退出",
-                width, height
+                "MeshDesk · {width}×{height} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  右Ctrl: 1-4切屏 S截图 V仅观看 M静音 R关键帧 Esc退出"
             ));
         }
 
