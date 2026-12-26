@@ -292,7 +292,7 @@ pub fn rgba8_to_xrgb_u32(rgba: &[u8], out: &mut Vec<u32>) {
     let pixel_count = rgba.len() / 4;
     out.clear();
     out.reserve(pixel_count);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let r = px[0] as u32;
         let g = px[1] as u32;
         let b = px[2] as u32;
@@ -381,7 +381,7 @@ mod tests {
         let w = 64;
         let h = 48;
         let mut rgba = vec![0u8; w * h * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 200;
             px[1] = 100;
             px[2] = 50;

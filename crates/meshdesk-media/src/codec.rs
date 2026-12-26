@@ -304,7 +304,7 @@ impl H264Encoder {
             v: &self.yuv_scratch[y_size + uv_size..y_size + uv_size * 2],
         };
 
-        let is_periodic_idr = self.encoded_frames % PERIODIC_IDR_INTERVAL_FRAMES == 0;
+        let is_periodic_idr = self.encoded_frames.is_multiple_of(PERIODIC_IDR_INTERVAL_FRAMES);
         let want_idr = force_idr || is_periodic_idr;
         if want_idr {
             self.encoder.force_intra_frame();

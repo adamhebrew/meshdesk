@@ -29,7 +29,7 @@ impl AdaptiveController {
     pub fn new(initial_bitrate_kbps: u32, max_fps: u8) -> Self {
         let max_fps = max_fps.clamp(5, 60);
         let max_direct = initial_bitrate_kbps.clamp(800, 16_000);
-        let max_relay = max_direct.min(2500).max(800);
+        let max_relay = max_direct.clamp(800, 2500);
         Self {
             min_bitrate_kbps: 600,
             max_direct_bitrate_kbps: max_direct,
@@ -61,11 +61,7 @@ impl AdaptiveController {
         direct: bool,
     ) -> AbrDecision {
         // 若客户端重连导致累计丢帧计数回退，重置基线避免漏算
-        let delta_drop = if dropped_frames < self.last_dropped {
-            0
-        } else {
-            dropped_frames - self.last_dropped
-        };
+        let delta_drop = dropped_frames.saturating_sub(self.last_dropped);
         self.last_dropped = dropped_frames;
         self.ticks_since_reconfigure = self.ticks_since_reconfigure.saturating_add(1);
 
@@ -176,11 +172,7 @@ impl AudioAutoMuteGuard {
     }
 
     pub fn on_tick(&mut self, rtt_ms: f32, total_dropped: u64) -> AudioAutoMuteAction {
-        let delta_drop = if total_dropped < self.last_dropped {
-            0
-        } else {
-            total_dropped - self.last_dropped
-        };
+        let delta_drop = total_dropped.saturating_sub(self.last_dropped);
         self.last_dropped = total_dropped;
 
         if !self.auto_muted {

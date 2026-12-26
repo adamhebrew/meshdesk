@@ -1007,7 +1007,8 @@ impl MeshDeskApp {
             "默认主屏".to_string()
         } else {
             let m = self
-                .monitors
+                .tasks
+                .monitors()
                 .iter()
                 .find(|m| m.is_primary)
                 .unwrap_or(&self.tasks.monitors()[0]);
@@ -2240,7 +2241,8 @@ impl MeshDeskApp {
             ui.horizontal(|ui| {
                 ui.label("默认共享显示器：");
                 let selected_label = self
-                    .monitors
+                    .tasks
+                    .monitors()
                     .iter()
                     .find(|m| m.index == self.state.draft.host_monitor)
                     .map(|m| {
