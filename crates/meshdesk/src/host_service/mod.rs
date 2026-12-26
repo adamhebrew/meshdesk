@@ -333,11 +333,11 @@ impl ProtocolHandler for SessionHandler {
                     if snap.allow_input {
                         let (tx, rx) = mpsc::sync_channel::<InputCommand>(256);
                         input_tx = Some(tx);
-                        let (sw, sh) = (layout.screen_width, layout.screen_height);
+                        let bounds = layout.monitor_bounds;
                         std::thread::Builder::new()
                             .name("meshdesk-input-injector".to_string())
                             .spawn(move || {
-                                let mut injector = match InputInjector::new(sw, sh) {
+                                let mut injector = match InputInjector::new_with_bounds(bounds) {
                                     Ok(inj) => inj,
                                     Err(err) => {
                                         warn!(%err, "input injector unavailable (check OS accessibility permissions)");
@@ -351,8 +351,8 @@ impl ProtocolHandler for SessionHandler {
                                                 debug!(%err, "input event apply error");
                                             }
                                         }
-                                        InputCommand::UpdateBounds(w, h) => {
-                                            injector.update_screen_size(w, h);
+                                        InputCommand::UpdateBounds(new_bounds) => {
+                                            injector.update_bounds(new_bounds);
                                         }
                                     }
                                 }

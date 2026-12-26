@@ -11,6 +11,7 @@ use meshdesk_media::{
     codec::H264Encoder,
     convert::compute_target_dims,
     freshness::FreshnessSlot,
+    input::MonitorBounds,
 };
 use meshdesk_proto::{
     CODEC_H264, ControlMessage, FLAG_KEYFRAME, InputEvent, VideoFrameHeader, write_video_frame,
@@ -21,7 +22,7 @@ use tracing::{debug, error, info, warn};
 /// 输入注入线程接收的控制命令。
 pub enum InputCommand {
     Event(InputEvent),
-    UpdateBounds(u16, u16),
+    UpdateBounds(MonitorBounds),
 }
 
 /// 视频推流初始化参数（由主控端 `StartStream` 与被控端默认配置合并而来）。
@@ -36,7 +37,7 @@ pub struct VideoPipelineParams {
 }
 
 /// 探测本机显示器后确定的初始推流元信息。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InitialStreamLayout {
     pub enc_width: u16,
     pub enc_height: u16,
@@ -44,6 +45,7 @@ pub struct InitialStreamLayout {
     pub bitrate_kbps: u32,
     pub screen_width: u16,
     pub screen_height: u16,
+    pub monitor_bounds: MonitorBounds,
     pub monitor_index: usize,
     pub monitor_count: usize,
     pub max_width: u16,
@@ -135,8 +137,9 @@ impl VideoPipeline {
         let monitor_count = monitors.len();
         let (monitor_index, fps, bitrate_kbps) =
             resolve_initial_stream_params(params, monitor_count);
-        let screen_width = monitors[monitor_index].width;
-        let screen_height = monitors[monitor_index].height;
+        let monitor_bounds = monitors[monitor_index].bounds();
+        let screen_width = monitor_bounds.width;
+        let screen_height = monitor_bounds.height;
         let (enc_w, enc_h) = compute_target_dims(
             screen_width as usize,
             screen_height as usize,
@@ -149,6 +152,7 @@ impl VideoPipeline {
             bitrate_kbps,
             screen_width,
             screen_height,
+            monitor_bounds,
             monitor_index,
             monitor_count,
             max_width: params.max_width,
@@ -238,7 +242,7 @@ impl VideoPipeline {
                                     sw, sh, ew, eh, "switched active monitor"
                                 );
                                 if let Some(tx) = &cap_input_tx {
-                                    let _ = tx.try_send(InputCommand::UpdateBounds(sw, sh));
+                                    let _ = tx.try_send(InputCommand::UpdateBounds(new_cap.monitor_bounds()));
                                 }
                                 let _ = cap_ctrl_tx.try_send(ControlMessage::StreamInfo {
                                     width: ew as u16,
@@ -298,10 +302,13 @@ impl VideoPipeline {
                                 flags,
                                 payload_len: pkt.data.len() as u32,
                             };
-                            cap_slot.push(OutgoingVideoFrame {
+                            if cap_slot.push_and_report_drop(OutgoingVideoFrame {
                                 header,
                                 payload: pkt.data,
-                            });
+                            }) {
+                                // 发送端背压淘汰了未发出的编码帧：下一帧强制 IDR，防止下游参考帧断裂花屏
+                                cap_idr.store(true, Ordering::Relaxed);
+                            }
                             frame_id += 1;
                         }
                         Ok(Some(_)) => {

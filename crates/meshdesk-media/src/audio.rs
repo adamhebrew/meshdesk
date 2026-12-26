@@ -10,6 +10,9 @@ use cpal::{SampleFormat, StreamConfig};
 use meshdesk_proto::AUDIO_CODEC_ADPCM_IMA;
 use tracing::{debug, info, warn};
 
+/// 欠载淡出 / 恢复淡入采样数（48kHz 下约 1.3ms，消除非零幅值硬切 0 的爆音）。
+const FADE_SAMPLES: u16 = 64;
+
 /// 标准 IMA ADPCM 步长表（89 项）。
 const IMA_STEP_TABLE: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -166,19 +169,55 @@ pub struct EncodedAudioPacket {
     pub payload: Bytes,
 }
 
-/// 有界低延迟音频播放环形缓冲（容量上限约 150ms，超限时丢弃最旧样本，杜绝延迟累积）。
-pub struct AudioRingBuffer {
-    buf: Mutex<VecDeque<i16>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioBufferStats {
+    pub buffered_samples: usize,
+    pub underrun_count: u64,
+    pub overflow_dropped_samples: u64,
+    pub primed: bool,
+}
+
+struct RingState {
+    buf: VecDeque<i16>,
     max_samples: usize,
+    target_samples: usize,
+    prebuffer_samples: usize,
+    primed: bool,
+    last_sample: i16,
+    fade_out_remaining: u16,
+    fade_in_remaining: u16,
+    underrun_count: u64,
+    overflow_dropped_samples: u64,
+}
+
+/// 有界低延迟音频播放抖动缓冲：
+/// - 批量 `pop_into` 每次音频回调仅加锁 1 次（相比逐样本加锁减少 ~480× 锁竞争）；
+/// - 启动/欠载恢复设置 40ms 预缓冲水位，避免临界点高频断续；
+/// - 欠载时线性淡出至静音、恢复时线性淡入，消除爆音；
+/// - 积压超过 120ms 上限时直接丢弃最旧样本回落至 60ms 目标水位，杜绝延迟累积且不变调。
+pub struct AudioRingBuffer {
+    state: Mutex<RingState>,
     out_sample_rate: u32,
 }
 
 impl AudioRingBuffer {
     pub fn shared(out_sample_rate: u32) -> Arc<Self> {
-        let max_samples = ((out_sample_rate as usize) * 150 / 1000).max(2048);
+        let max_samples = ((out_sample_rate as usize) * 120 / 1000).max(2048);
+        let target_samples = ((out_sample_rate as usize) * 60 / 1000).max(1024);
+        let prebuffer_samples = ((out_sample_rate as usize) * 40 / 1000).max(512);
         Arc::new(Self {
-            buf: Mutex::new(VecDeque::with_capacity(max_samples)),
-            max_samples,
+            state: Mutex::new(RingState {
+                buf: VecDeque::with_capacity(max_samples),
+                max_samples,
+                target_samples,
+                prebuffer_samples,
+                primed: false,
+                last_sample: 0,
+                fade_out_remaining: 0,
+                fade_in_remaining: 0,
+                underrun_count: 0,
+                overflow_dropped_samples: 0,
+            }),
             out_sample_rate,
         })
     }
@@ -188,24 +227,94 @@ impl AudioRingBuffer {
     }
 
     pub fn push_mono(&self, samples: &[i16], in_sample_rate: u32) {
+        if samples.is_empty() {
+            return;
+        }
+        // 重采样放在锁外完成，避免阻塞音频实时回调线程
         let resampled = resample_mono_i16(samples, in_sample_rate, self.out_sample_rate);
-        let mut guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        for s in resampled {
-            if guard.len() >= self.max_samples {
-                guard.pop_front();
-            }
-            guard.push_back(s);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.buf.extend(resampled);
+
+        if st.buf.len() > st.max_samples {
+            let drop_n = st.buf.len().saturating_sub(st.target_samples);
+            st.buf.drain(..drop_n);
+            st.overflow_dropped_samples += drop_n as u64;
+        }
+
+        if !st.primed && st.buf.len() >= st.prebuffer_samples {
+            st.primed = true;
+            st.fade_in_remaining = FADE_SAMPLES;
         }
     }
 
+    /// 批量取出一段单声道样本（整个音频回调仅加解锁 1 次），内建欠载平滑淡出与恢复淡入。
+    pub fn pop_into(&self, out: &mut [i16]) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in out.iter_mut() {
+            if st.primed {
+                if let Some(mut s) = st.buf.pop_front() {
+                    if st.fade_in_remaining > 0 {
+                        let step = (FADE_SAMPLES - st.fade_in_remaining + 1) as i32;
+                        s = ((s as i32) * step / (FADE_SAMPLES as i32)) as i16;
+                        st.fade_in_remaining -= 1;
+                    }
+                    st.last_sample = s;
+                    *slot = s;
+                } else {
+                    st.primed = false;
+                    st.underrun_count += 1;
+                    st.fade_out_remaining = if st.last_sample != 0 {
+                        FADE_SAMPLES
+                    } else {
+                        0
+                    };
+                    *slot = Self::next_fade_out_sample(&mut st);
+                }
+            } else {
+                *slot = Self::next_fade_out_sample(&mut st);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn next_fade_out_sample(st: &mut RingState) -> i16 {
+        if st.fade_out_remaining > 0 {
+            st.fade_out_remaining -= 1;
+            let v = ((st.last_sample as i32) * (st.fade_out_remaining as i32)
+                / (FADE_SAMPLES as i32)) as i16;
+            if st.fade_out_remaining == 0 {
+                st.last_sample = 0;
+            }
+            v
+        } else {
+            0
+        }
+    }
+
+    /// 单样本弹出兼容接口。
     pub fn pop_sample(&self) -> i16 {
-        let mut guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pop_front().unwrap_or(0)
+        let mut one = [0i16; 1];
+        self.pop_into(&mut one);
+        one[0]
+    }
+
+    pub fn stats(&self) -> AudioBufferStats {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        AudioBufferStats {
+            buffered_samples: st.buf.len(),
+            underrun_count: st.underrun_count,
+            overflow_dropped_samples: st.overflow_dropped_samples,
+            primed: st.primed,
+        }
     }
 
     pub fn clear(&self) {
-        let mut guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.buf.clear();
+        st.primed = false;
+        st.last_sample = 0;
+        st.fade_out_remaining = 0;
+        st.fade_in_remaining = 0;
     }
 }
 
@@ -487,13 +596,23 @@ pub fn spawn_audio_playback_thread(
                 SampleFormat::F32 => {
                     let rb = Arc::clone(&ring);
                     let muted = Arc::clone(&muted_flag);
+                    let mut mono_buf = Vec::<i16>::with_capacity(2048);
                     device.build_output_stream(
                         &config,
                         move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                             let is_muted = muted.load(Ordering::Relaxed);
-                            for frame in data.chunks_mut(channels) {
-                                let s = rb.pop_sample();
-                                let v = if is_muted { 0.0 } else { (s as f32) / 32768.0 };
+                            let frames = data.len() / channels;
+                            if is_muted {
+                                data.fill(0.0);
+                                return;
+                            }
+                            if mono_buf.len() < frames {
+                                mono_buf.resize(frames, 0);
+                            }
+                            rb.pop_into(&mut mono_buf[..frames]);
+                            for (frame, &s) in data.chunks_mut(channels).zip(mono_buf[..frames].iter())
+                            {
+                                let v = (s as f32) / 32768.0;
                                 for ch in frame.iter_mut() {
                                     *ch = v;
                                 }
@@ -506,15 +625,24 @@ pub fn spawn_audio_playback_thread(
                 SampleFormat::I16 => {
                     let rb = Arc::clone(&ring);
                     let muted = Arc::clone(&muted_flag);
+                    let mut mono_buf = Vec::<i16>::with_capacity(2048);
                     device.build_output_stream(
                         &config,
                         move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                             let is_muted = muted.load(Ordering::Relaxed);
-                            for frame in data.chunks_mut(channels) {
-                                let s = rb.pop_sample();
-                                let v = if is_muted { 0 } else { s };
+                            let frames = data.len() / channels;
+                            if is_muted {
+                                data.fill(0);
+                                return;
+                            }
+                            if mono_buf.len() < frames {
+                                mono_buf.resize(frames, 0);
+                            }
+                            rb.pop_into(&mut mono_buf[..frames]);
+                            for (frame, &s) in data.chunks_mut(channels).zip(mono_buf[..frames].iter())
+                            {
                                 for ch in frame.iter_mut() {
-                                    *ch = v;
+                                    *ch = s;
                                 }
                             }
                         },
@@ -525,17 +653,23 @@ pub fn spawn_audio_playback_thread(
                 SampleFormat::U16 => {
                     let rb = Arc::clone(&ring);
                     let muted = Arc::clone(&muted_flag);
+                    let mut mono_buf = Vec::<i16>::with_capacity(2048);
                     device.build_output_stream(
                         &config,
                         move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
                             let is_muted = muted.load(Ordering::Relaxed);
-                            for frame in data.chunks_mut(channels) {
-                                let s = rb.pop_sample();
-                                let v = if is_muted {
-                                    32768u16
-                                } else {
-                                    (s as i32 + 32768) as u16
-                                };
+                            let frames = data.len() / channels;
+                            if is_muted {
+                                data.fill(32768u16);
+                                return;
+                            }
+                            if mono_buf.len() < frames {
+                                mono_buf.resize(frames, 0);
+                            }
+                            rb.pop_into(&mut mono_buf[..frames]);
+                            for (frame, &s) in data.chunks_mut(channels).zip(mono_buf[..frames].iter())
+                            {
+                                let v = (s as i32 + 32768) as u16;
                                 for ch in frame.iter_mut() {
                                     *ch = v;
                                 }
@@ -548,13 +682,23 @@ pub fn spawn_audio_playback_thread(
                 SampleFormat::I32 => {
                     let rb = Arc::clone(&ring);
                     let muted = Arc::clone(&muted_flag);
+                    let mut mono_buf = Vec::<i16>::with_capacity(2048);
                     device.build_output_stream(
                         &config,
                         move |data: &mut [i32], _: &cpal::OutputCallbackInfo| {
                             let is_muted = muted.load(Ordering::Relaxed);
-                            for frame in data.chunks_mut(channels) {
-                                let s = rb.pop_sample();
-                                let v = if is_muted { 0 } else { (s as i32) << 16 };
+                            let frames = data.len() / channels;
+                            if is_muted {
+                                data.fill(0);
+                                return;
+                            }
+                            if mono_buf.len() < frames {
+                                mono_buf.resize(frames, 0);
+                            }
+                            rb.pop_into(&mut mono_buf[..frames]);
+                            for (frame, &s) in data.chunks_mut(channels).zip(mono_buf[..frames].iter())
+                            {
+                                let v = (s as i32) << 16;
                                 for ch in frame.iter_mut() {
                                     *ch = v;
                                 }
@@ -597,4 +741,65 @@ pub fn spawn_audio_playback_thread(
     init_rx
         .recv()
         .context("audio playback thread exited unexpectedly")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_ring_prebuffers_fades_out_on_underrun_and_bounds_overflow() {
+        let ring = AudioRingBuffer::shared(48_000);
+        // 20ms (960 samples) 低于 40ms 预缓冲水位，保持静音等待
+        let chunk_20ms = vec![16_000i16; 960];
+        ring.push_mono(&chunk_20ms, 48_000);
+        assert!(!ring.stats().primed);
+
+        let mut out = vec![0i16; 480];
+        ring.pop_into(&mut out);
+        assert!(out.iter().all(|&s| s == 0));
+
+        // 再写入 20ms 达到 40ms 预缓冲，开始平滑淡入播放
+        ring.push_mono(&chunk_20ms, 48_000);
+        assert!(ring.stats().primed);
+
+        let mut play = vec![0i16; 2500];
+        ring.pop_into(&mut play);
+
+        // 开头应平滑淡入（第 0 样本远小于 16000，第 64 样本后到达稳态 16000）
+        assert!(play[0] > 0 && play[0] < 1000, "fade-in start={}", play[0]);
+        assert_eq!(play[100], 16_000);
+
+        // 1920 样本之后发生欠载：应线性淡出到 0，而非从 16000 硬跳 0
+        assert!(ring.stats().underrun_count >= 1);
+        let transition_step = (play[1920] as i32 - play[1919] as i32).abs();
+        assert!(
+            transition_step <= 400,
+            "underrun should fade smoothly without click, jump={transition_step}"
+        );
+        assert_eq!(play[1920 + FADE_SAMPLES as usize + 5], 0);
+
+        // 突发涌入 300ms（14400 样本）：应触发超水位裁剪，严控在 120ms 上限以内
+        let burst = vec![8000i16; 14_400];
+        ring.push_mono(&burst, 48_000);
+        let stats = ring.stats();
+        assert!(stats.overflow_dropped_samples > 0);
+        assert!(
+            stats.buffered_samples <= 48_000 * 120 / 1000,
+            "buffered={}",
+            stats.buffered_samples
+        );
+    }
+
+    #[test]
+    fn ima_adpcm_roundtrip_preserves_sample_count_for_even_and_odd_lengths() {
+        for len in [960usize, 961usize] {
+            let src: Vec<i16> = (0..len)
+                .map(|i| ((i as f32 * 0.1).sin() * 12_000.0) as i16)
+                .collect();
+            let encoded = encode_ima_adpcm_mono(&src);
+            let decoded = decode_ima_adpcm_mono(&encoded);
+            assert_eq!(decoded.len(), src.len());
+        }
+    }
 }

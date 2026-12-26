@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use openh264::OpenH264API;
@@ -9,8 +11,12 @@ use openh264::formats::YUVSource;
 use openh264::nal_units;
 
 use crate::convert::{
-    compute_target_dims, frame_fingerprint_rgba, rgba8_to_xrgb_u32, rgba_to_i420_scaled_into,
+    compute_target_dims, frame_fingerprint_rgba, i420_to_xrgb_u32_into, rgba_to_i420_scaled_into,
 };
+
+/// 定期 IDR 间隔（约 6 秒 @ 30fps）：在具备闭环 `RequestKeyframe` 与发送端丢帧补 IDR 后，
+/// 适当拉长周期 IDR 可减少平稳链路上的带宽毛刺。
+const PERIODIC_IDR_INTERVAL_FRAMES: u64 = 180;
 
 /// H.264 编码后的一帧 Annex-B 数据包。
 #[derive(Debug, Clone)]
@@ -29,6 +35,118 @@ pub struct DecodedDisplayFrame {
     pub width: usize,
     pub height: usize,
     pub xrgb: Vec<u32>,
+}
+
+/// 客户端 H.264 参考帧完整性追踪与 IDR 请求节流决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    /// 参考帧连续或当前为 IDR 关键帧，允许送入解码器。
+    Decode,
+    /// 乱序旧帧（`frame_id <= last_accepted`），直接静默丢弃。
+    DropStale,
+    /// 检测到丢帧或处于等待 IDR 同步状态，跳过残缺 P 帧避免参考链污染花屏；
+    /// `request_idr == true` 表示已满足节流窗口，应向被控端发送一次 `RequestKeyframe`。
+    DropAwaitIdr { request_idr: bool },
+}
+
+/// 客户端弱网恢复闭环状态机：
+/// - 检测 `frame_id` 跳号（丢 P 帧 / 丢 IDR）后立即进入 `awaiting_keyframe` 门控，防止残缺 P 帧污染参考链；
+/// - 内置节流窗口（默认 400ms），杜绝连续丢包时产生 IDR 请求风暴。
+#[derive(Debug, Clone)]
+pub struct VideoRecoveryTracker {
+    last_accepted_frame_id: Option<u64>,
+    awaiting_keyframe: bool,
+    last_idr_request: Option<Instant>,
+    idr_throttle: Duration,
+    idr_requests_sent: u64,
+    skipped_broken_p_frames: u64,
+}
+
+impl Default for VideoRecoveryTracker {
+    fn default() -> Self {
+        Self::new(Duration::from_millis(400))
+    }
+}
+
+impl VideoRecoveryTracker {
+    pub fn new(idr_throttle: Duration) -> Self {
+        Self {
+            last_accepted_frame_id: None,
+            awaiting_keyframe: true,
+            last_idr_request: None,
+            idr_throttle,
+            idr_requests_sent: 0,
+            skipped_broken_p_frames: 0,
+        }
+    }
+
+    pub fn is_awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
+    }
+
+    pub fn idr_requests_sent(&self) -> u64 {
+        self.idr_requests_sent
+    }
+
+    pub fn skipped_broken_p_frames(&self) -> u64 {
+        self.skipped_broken_p_frames
+    }
+
+    /// 会话重连时重置同步状态。
+    pub fn reset(&mut self) {
+        self.last_accepted_frame_id = None;
+        self.awaiting_keyframe = true;
+        self.last_idr_request = None;
+    }
+
+    fn should_emit_idr(&mut self, now: Instant) -> bool {
+        let allowed = match self.last_idr_request {
+            Some(prev) => now.saturating_duration_since(prev) >= self.idr_throttle,
+            None => true,
+        };
+        if allowed {
+            self.last_idr_request = Some(now);
+            self.idr_requests_sent += 1;
+        }
+        allowed
+    }
+
+    /// 评估收到的编码视频帧是否允许进入 H.264 解码器。
+    pub fn on_frame(&mut self, frame_id: u64, is_keyframe: bool, now: Instant) -> RecoveryDecision {
+        if let Some(last) = self.last_accepted_frame_id {
+            if frame_id <= last {
+                return RecoveryDecision::DropStale;
+            }
+            if !is_keyframe && frame_id > last + 1 {
+                self.awaiting_keyframe = true;
+                self.skipped_broken_p_frames += 1;
+                return RecoveryDecision::DropAwaitIdr {
+                    request_idr: self.should_emit_idr(now),
+                };
+            }
+        }
+
+        if self.awaiting_keyframe {
+            if is_keyframe {
+                self.awaiting_keyframe = false;
+                self.last_accepted_frame_id = Some(frame_id);
+                return RecoveryDecision::Decode;
+            }
+            self.skipped_broken_p_frames += 1;
+            return RecoveryDecision::DropAwaitIdr {
+                request_idr: self.should_emit_idr(now),
+            };
+        }
+
+        self.last_accepted_frame_id = Some(frame_id);
+        RecoveryDecision::Decode
+    }
+
+    /// 解码器返回错误时调用：进入等待关键帧门控，并返回是否应在节流窗口内请求 IDR。
+    pub fn on_decode_error(&mut self, now: Instant) -> bool {
+        self.awaiting_keyframe = true;
+        self.should_emit_idr(now)
+    }
 }
 
 /// 零拷贝 I420 切片视图，直接引用 `H264Encoder` 的复用 scratch 缓冲，避免每帧分配数 MB 堆内存。
@@ -74,6 +192,7 @@ pub struct H264Encoder {
     encoded_frames: u64,
     yuv_scratch: Vec<u8>,
     last_fingerprint: Option<u64>,
+    pending_force_idr: bool,
 }
 
 impl H264Encoder {
@@ -91,6 +210,7 @@ impl H264Encoder {
             encoded_frames: 0,
             yuv_scratch: Vec::new(),
             last_fingerprint: None,
+            pending_force_idr: true,
         })
     }
 
@@ -119,6 +239,7 @@ impl H264Encoder {
         self.bitrate_kbps = bitrate_kbps;
         self.fps = fps;
         self.last_fingerprint = None;
+        self.pending_force_idr = true;
         self.encoder.force_intra_frame();
         Ok(())
     }
@@ -126,6 +247,7 @@ impl H264Encoder {
     /// 强制下一帧编码为 IDR 关键帧（同时清除静止帧缓存）。
     pub fn force_keyframe(&mut self) {
         self.last_fingerprint = None;
+        self.pending_force_idr = true;
         self.encoder.force_intra_frame();
     }
 
@@ -138,11 +260,12 @@ impl H264Encoder {
         src_h: usize,
         force_idr: bool,
     ) -> Result<Option<H264EncodedPacket>> {
+        let need_idr = force_idr || self.pending_force_idr;
         let fp = frame_fingerprint_rgba(rgba, src_w, src_h);
-        if !force_idr && self.last_fingerprint == Some(fp) {
+        if !need_idr && self.last_fingerprint == Some(fp) {
             return Ok(None);
         }
-        let pkt = self.encode_rgba_inner(rgba, src_w, src_h, force_idr)?;
+        let pkt = self.encode_rgba_inner(rgba, src_w, src_h, need_idr)?;
         self.last_fingerprint = Some(fp);
         Ok(Some(pkt))
     }
@@ -155,7 +278,8 @@ impl H264Encoder {
         src_h: usize,
         force_idr: bool,
     ) -> Result<H264EncodedPacket> {
-        let pkt = self.encode_rgba_inner(rgba, src_w, src_h, force_idr)?;
+        let need_idr = force_idr || self.pending_force_idr;
+        let pkt = self.encode_rgba_inner(rgba, src_w, src_h, need_idr)?;
         self.last_fingerprint = Some(frame_fingerprint_rgba(rgba, src_w, src_h));
         Ok(pkt)
     }
@@ -180,9 +304,9 @@ impl H264Encoder {
             v: &self.yuv_scratch[y_size + uv_size..y_size + uv_size * 2],
         };
 
-        // 首帧、显式请求或每 60 帧定期插入关键帧，确保丢包后能快速恢复画面
-        let is_periodic_idr = self.encoded_frames % 60 == 0;
-        if force_idr || is_periodic_idr {
+        let is_periodic_idr = self.encoded_frames % PERIODIC_IDR_INTERVAL_FRAMES == 0;
+        let want_idr = force_idr || is_periodic_idr;
+        if want_idr {
             self.encoder.force_intra_frame();
         }
 
@@ -191,71 +315,262 @@ impl H264Encoder {
             .encode(&yuv)
             .map_err(|e| anyhow!("openh264 encode failed: {e}"))?;
         let data = bitstream.to_vec();
-        let keyframe = force_idr || is_periodic_idr;
+        self.pending_force_idr = false;
         self.encoded_frames += 1;
 
         Ok(H264EncodedPacket {
             width: dst_w as u16,
             height: dst_h as u16,
-            keyframe,
+            keyframe: want_idr,
             data: Bytes::from(data),
         })
     }
 }
 
-/// 跨平台 H.264 Annex-B 解码器（自动回收分辨率缩小后的冗余缓冲区内存）。
+/// 跨平台 H.264 Annex-B 解码器：
+/// - 直接将 OpenH264 输出的 I420 平面单遍转换为 `0x00RRGGBB`（省去中间 RGBA 3.7~8.3MB 缓冲与二次拷贝）；
+/// - 支持外部回收复用 `Vec<u32>` 帧缓冲，消除每帧数 MB 堆分配；
+/// - 不再静默吞掉解码错误，向上游返回 `Err` 以触发 IDR 恢复闭环。
 pub struct H264Decoder {
     decoder: Decoder,
-    rgba_scratch: Vec<u8>,
 }
 
 impl H264Decoder {
     pub fn new() -> Result<Self> {
         let decoder =
             Decoder::new().map_err(|e| anyhow!("failed to init openh264 decoder: {e}"))?;
-        Ok(Self {
-            decoder,
-            rgba_scratch: Vec::new(),
-        })
+        Ok(Self { decoder })
     }
 
-    /// 解码一帧 H.264 Annex-B 码流为 `0x00RRGGBB` 缓冲。
+    /// 解码一帧 H.264 Annex-B 码流到可复用的 `reuse_xrgb` 缓冲中（零每帧堆分配）。
+    pub fn decode_to_display_into(
+        &mut self,
+        frame_id: u64,
+        pts_us: u64,
+        annex_b: &[u8],
+        mut reuse_xrgb: Vec<u32>,
+    ) -> Result<Option<DecodedDisplayFrame>> {
+        let mut decoded_dims = None;
+        let mut last_err: Option<String> = None;
+
+        for nal in nal_units(annex_b) {
+            match self.decoder.decode(nal) {
+                Ok(Some(yuv)) => {
+                    let (w, h) = yuv.dimensions();
+                    let (y_stride, u_stride, v_stride) = yuv.strides();
+                    i420_to_xrgb_u32_into(
+                        yuv.y(),
+                        yuv.u(),
+                        yuv.v(),
+                        y_stride,
+                        u_stride,
+                        v_stride,
+                        w,
+                        h,
+                        &mut reuse_xrgb,
+                    );
+                    decoded_dims = Some((w, h));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+
+        if let Some((width, height)) = decoded_dims {
+            return Ok(Some(DecodedDisplayFrame {
+                frame_id,
+                pts_us,
+                width,
+                height,
+                xrgb: reuse_xrgb,
+            }));
+        }
+
+        if let Some(err) = last_err {
+            return Err(anyhow!("openh264 decode failed on frame {frame_id}: {err}"));
+        }
+
+        Ok(None)
+    }
+
+    /// 解码一帧 H.264 Annex-B 码流为 `0x00RRGGBB` 缓冲（兼容接口）。
     pub fn decode_to_display(
         &mut self,
         frame_id: u64,
         pts_us: u64,
         annex_b: &[u8],
     ) -> Result<Option<DecodedDisplayFrame>> {
-        let mut last_dims = None;
+        self.decode_to_display_into(frame_id, pts_us, annex_b, Vec::new())
+    }
+}
 
-        for nal in nal_units(annex_b) {
-            if let Ok(Some(yuv)) = self.decoder.decode(nal) {
-                let (w, h) = yuv.dimensions();
-                let needed = w * h * 4;
-                if self.rgba_scratch.len() != needed {
-                    self.rgba_scratch.resize(needed, 0);
-                    if self.rgba_scratch.capacity() > needed.saturating_mul(2) {
-                        self.rgba_scratch.shrink_to(needed);
-                    }
-                }
-                yuv.write_rgba8(&mut self.rgba_scratch);
-                last_dims = Some((w, h));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_frame_rgba(w: usize, h: usize, seed: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                buf[off] = (x as u8).wrapping_add(seed);
+                buf[off + 1] = (y as u8).wrapping_add(seed.wrapping_mul(2));
+                buf[off + 2] = ((x ^ y) as u8).wrapping_add(seed.wrapping_mul(3));
+                buf[off + 3] = 255;
             }
         }
+        buf
+    }
 
-        let Some((width, height)) = last_dims else {
-            return Ok(None);
-        };
+    #[test]
+    fn recovery_tracker_detects_p_frame_drop_throttles_idr_and_recovers() {
+        let mut tracker = VideoRecoveryTracker::new(Duration::from_millis(400));
+        let t0 = Instant::now();
 
-        let mut xrgb = Vec::with_capacity(width * height);
-        rgba8_to_xrgb_u32(&self.rgba_scratch, &mut xrgb);
+        // 初始状态必须等待 IDR，P 帧被拦截并触发一次 IDR 请求
+        assert_eq!(
+            tracker.on_frame(1, false, t0),
+            RecoveryDecision::DropAwaitIdr { request_idr: true }
+        );
+        // 节流窗口内（100ms）不再重复请求 IDR，防止风暴
+        assert_eq!(
+            tracker.on_frame(2, false, t0 + Duration::from_millis(100)),
+            RecoveryDecision::DropAwaitIdr { request_idr: false }
+        );
+        assert_eq!(tracker.idr_requests_sent(), 1);
 
-        Ok(Some(DecodedDisplayFrame {
-            frame_id,
-            pts_us,
-            width,
-            height,
-            xrgb,
-        }))
+        // 收到 IDR（frame_id=3），恢复正常解码
+        assert_eq!(
+            tracker.on_frame(3, true, t0 + Duration::from_millis(150)),
+            RecoveryDecision::Decode
+        );
+        assert!(!tracker.is_awaiting_keyframe());
+
+        // 连续 P 帧（frame_id=4）正常解码
+        assert_eq!(
+            tracker.on_frame(4, false, t0 + Duration::from_millis(183)),
+            RecoveryDecision::Decode
+        );
+
+        // 乱序旧帧（frame_id=3）静默丢弃
+        assert_eq!(
+            tracker.on_frame(3, false, t0 + Duration::from_millis(190)),
+            RecoveryDecision::DropStale
+        );
+
+        // 丢失 frame_id=5，直接收到 frame_id=6（P 帧）：检测到跳号，丢弃并在节流窗口过后请求 IDR
+        assert_eq!(
+            tracker.on_frame(6, false, t0 + Duration::from_millis(500)),
+            RecoveryDecision::DropAwaitIdr { request_idr: true }
+        );
+        assert!(tracker.is_awaiting_keyframe());
+        assert_eq!(tracker.idr_requests_sent(), 2);
+
+        // 后续残缺 P 帧（frame_id=7）继续跳过且不重复发 IDR
+        assert_eq!(
+            tracker.on_frame(7, false, t0 + Duration::from_millis(550)),
+            RecoveryDecision::DropAwaitIdr { request_idr: false }
+        );
+
+        // 新 IDR（frame_id=8）到达，闭环恢复
+        assert_eq!(
+            tracker.on_frame(8, true, t0 + Duration::from_millis(600)),
+            RecoveryDecision::Decode
+        );
+        assert!(!tracker.is_awaiting_keyframe());
+        assert_eq!(tracker.skipped_broken_p_frames(), 4);
+    }
+
+    #[test]
+    fn h264_roundtrip_with_dropped_p_frame_and_idr_recovery_closed_loop() {
+        let w = 320;
+        let h = 180;
+        let mut enc = H264Encoder::with_settings(w, 1500, 30).expect("init encoder");
+        let mut dec = H264Decoder::new().expect("init decoder");
+        let mut tracker = VideoRecoveryTracker::new(Duration::from_millis(300));
+        let mut reuse_buf = Vec::new();
+        let t0 = Instant::now();
+
+        // 1) 首帧 IDR 正常编解码
+        let f1 = make_frame_rgba(w, h, 10);
+        let p1 = enc.encode_rgba(&f1, w, h, true).expect("encode f1");
+        assert!(p1.keyframe);
+        assert_eq!(tracker.on_frame(1, p1.keyframe, t0), RecoveryDecision::Decode);
+        let d1 = dec
+            .decode_to_display_into(1, 1000, &p1.data, reuse_buf)
+            .expect("decode f1")
+            .expect("frame 1 output");
+        assert_eq!((d1.width, d1.height), (w, h));
+        reuse_buf = d1.xrgb;
+
+        // 2) 编码第 2 帧（P 帧）但模拟网络丢包不发送
+        let f2 = make_frame_rgba(w, h, 20);
+        let _dropped_p2 = enc.encode_rgba(&f2, w, h, false).expect("encode f2");
+
+        // 3) 第 3 帧（P 帧）到达：恢复追踪器检测到跳号并请求 IDR，不污染解码器
+        let f3 = make_frame_rgba(w, h, 30);
+        let p3 = enc.encode_rgba(&f3, w, h, false).expect("encode f3");
+        assert_eq!(
+            tracker.on_frame(3, p3.keyframe, t0 + Duration::from_millis(66)),
+            RecoveryDecision::DropAwaitIdr { request_idr: true }
+        );
+
+        // 4) 主机收到 RequestKeyframe 后强制输出第 4 帧 IDR，解码器复原并复用缓冲
+        let f4 = make_frame_rgba(w, h, 40);
+        let p4 = enc.encode_rgba(&f4, w, h, true).expect("encode f4 idr");
+        assert!(p4.keyframe);
+        assert_eq!(
+            tracker.on_frame(4, p4.keyframe, t0 + Duration::from_millis(100)),
+            RecoveryDecision::Decode
+        );
+        let old_cap = reuse_buf.capacity();
+        let d4 = dec
+            .decode_to_display_into(4, 4000, &p4.data, reuse_buf)
+            .expect("decode f4 idr")
+            .expect("frame 4 output");
+        assert_eq!((d4.width, d4.height), (w, h));
+        assert_eq!(d4.xrgb.capacity(), old_cap, "should reuse framebuffer without realloc");
+    }
+
+    #[test]
+    fn bench_h264_720p_encode_decode_roundtrip() {
+        let w = 1280;
+        let h = 720;
+        let mut enc = H264Encoder::with_settings(w, 3000, 30).expect("init encoder");
+        let mut dec = H264Decoder::new().expect("init decoder");
+        let mut reuse_buf = Vec::new();
+        let frames = 10u32;
+
+        let mut total_enc_ms = 0.0;
+        let mut total_dec_ms = 0.0;
+        let mut total_bytes = 0usize;
+
+        for i in 0..frames {
+            let rgba = make_frame_rgba(w, h, (i * 17) as u8);
+            let te = Instant::now();
+            let pkt = enc.encode_rgba(&rgba, w, h, i == 0).expect("encode 720p");
+            total_enc_ms += te.elapsed().as_secs_f64() * 1000.0;
+            total_bytes += pkt.data.len();
+
+            let td = Instant::now();
+            if let Some(frame) = dec
+                .decode_to_display_into((i + 1) as u64, (i as u64) * 33_333, &pkt.data, reuse_buf)
+                .expect("decode 720p")
+            {
+                reuse_buf = frame.xrgb;
+            } else {
+                reuse_buf = Vec::new();
+            }
+            total_dec_ms += td.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        println!(
+            "[BENCH codec 720p] avg encode={:.2}ms | avg decode+xrgb={:.2}ms | avg frame={}B",
+            total_enc_ms / frames as f64,
+            total_dec_ms / frames as f64,
+            total_bytes / frames as usize
+        );
     }
 }

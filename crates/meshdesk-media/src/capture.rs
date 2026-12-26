@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, anyhow};
 use xcap::Monitor;
 
+use crate::input::MonitorBounds;
+
 /// 采集到的原始 RGBA 桌面帧。
 #[derive(Debug, Clone)]
 pub struct CapturedFrame {
@@ -9,14 +11,33 @@ pub struct CapturedFrame {
     pub rgba: Vec<u8>,
 }
 
-/// 显示器摘要信息（用于 `--list-monitors` 与多屏切换）。
+/// 显示器摘要信息（用于 `--list-monitors`、多屏切换与高 DPI 坐标映射）。
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
     pub index: usize,
     pub name: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
     pub width: u16,
     pub height: u16,
+    pub scale_factor: f32,
     pub is_primary: bool,
+}
+
+impl MonitorInfo {
+    pub fn bounds(&self) -> MonitorBounds {
+        MonitorBounds {
+            origin_x: self.origin_x,
+            origin_y: self.origin_y,
+            width: self.width.max(1),
+            height: self.height.max(1),
+            scale_factor: if self.scale_factor.is_finite() && self.scale_factor > 0.0 {
+                self.scale_factor
+            } else {
+                1.0
+            },
+        }
+    }
 }
 
 /// 基于 `xcap` 的跨平台桌面采集器（Windows: DXGI / macOS: CoreGraphics/SCK）。
@@ -24,8 +45,7 @@ pub struct ScreenCapturer {
     monitor: Monitor,
     monitor_index: usize,
     monitor_count: usize,
-    screen_width: u16,
-    screen_height: u16,
+    bounds: MonitorBounds,
 }
 
 impl ScreenCapturer {
@@ -37,8 +57,11 @@ impl ScreenCapturer {
             list.push(MonitorInfo {
                 index,
                 name: m.name().unwrap_or_else(|_| format!("Monitor-{index}")),
+                origin_x: m.x().unwrap_or(0),
+                origin_y: m.y().unwrap_or(0),
                 width: m.width().unwrap_or(1920) as u16,
                 height: m.height().unwrap_or(1080) as u16,
+                scale_factor: m.scale_factor().unwrap_or(1.0),
                 is_primary: m.is_primary().unwrap_or(false),
             });
         }
@@ -70,14 +93,18 @@ impl ScreenCapturer {
 
     fn from_monitors(monitors: &[Monitor], idx: usize) -> Result<Self> {
         let monitor = monitors[idx].clone();
-        let screen_width = monitor.width().unwrap_or(1920) as u16;
-        let screen_height = monitor.height().unwrap_or(1080) as u16;
+        let bounds = MonitorBounds {
+            origin_x: monitor.x().unwrap_or(0),
+            origin_y: monitor.y().unwrap_or(0),
+            width: monitor.width().unwrap_or(1920).max(1) as u16,
+            height: monitor.height().unwrap_or(1080).max(1) as u16,
+            scale_factor: monitor.scale_factor().unwrap_or(1.0),
+        };
         Ok(Self {
             monitor,
             monitor_index: idx,
             monitor_count: monitors.len(),
-            screen_width,
-            screen_height,
+            bounds,
         })
     }
 
@@ -90,7 +117,11 @@ impl ScreenCapturer {
     }
 
     pub fn screen_dimensions(&self) -> (u16, u16) {
-        (self.screen_width, self.screen_height)
+        (self.bounds.width, self.bounds.height)
+    }
+
+    pub fn monitor_bounds(&self) -> MonitorBounds {
+        self.bounds
     }
 
     pub fn capture(&self) -> Result<CapturedFrame> {

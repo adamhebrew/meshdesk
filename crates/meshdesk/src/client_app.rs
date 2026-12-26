@@ -9,9 +9,10 @@ use anyhow::{Context, Result, bail};
 use arboard::Clipboard;
 use bytes::Bytes;
 use meshdesk_media::{
+    abr::{AudioAutoMuteAction, AudioAutoMuteGuard},
     audio::{decode_ima_adpcm_mono, spawn_audio_playback_thread},
     clipboard::ClipboardState,
-    codec::{DecodedDisplayFrame, H264Decoder},
+    codec::{DecodedDisplayFrame, H264Decoder, RecoveryDecision, VideoRecoveryTracker},
     freshness::FreshnessSlot,
 };
 use meshdesk_proto::{
@@ -163,17 +164,22 @@ pub fn run_remote_desktop_gui(
 ) -> Result<()> {
     let relay_url = cfg.parsed_relay_url()?;
     let display_slot = FreshnessSlot::<DecodedDisplayFrame>::shared();
+    let recycle_slot = FreshnessSlot::<Vec<u32>>::shared();
     let encoded_slot = FreshnessSlot::<RawEncodedVideo>::shared();
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let muted_flag = Arc::new(AtomicBool::new(false));
+    let manual_muted_flag = Arc::new(AtomicBool::new(false));
+    let auto_muted_flag = Arc::new(AtomicBool::new(false));
+    let effective_muted_flag = Arc::new(AtomicBool::new(false));
+    let decoder_reset_flag = Arc::new(AtomicBool::new(false));
     let status_text = Arc::new(Mutex::new("正在连接...".to_string()));
+    let shared_notice: Arc<Mutex<Option<(String, Instant)>>> = Arc::new(Mutex::new(None));
     let live_fps = Arc::new(AtomicU32::new(0));
     let clipboard_state = ClipboardState::shared();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
     let dual_mode = host_service.is_some();
 
     let audio_ring = if cfg.enable_audio {
-        match spawn_audio_playback_thread(Arc::clone(&stop_flag), Arc::clone(&muted_flag)) {
+        match spawn_audio_playback_thread(Arc::clone(&stop_flag), Arc::clone(&effective_muted_flag)) {
             Ok(ring) => Some(ring),
             Err(err) => {
                 warn!(%err, "client audio playback unavailable; continuing without audio");
@@ -184,10 +190,12 @@ pub fn run_remote_desktop_gui(
         None
     };
 
-    // 1) 独立解码线程
+    // 1) 独立解码线程（含参考帧连续性门控、节流 IDR 恢复闭环与零分配帧缓冲回收复用）
     let dec_stop = Arc::clone(&stop_flag);
     let dec_in = Arc::clone(&encoded_slot);
     let dec_out = Arc::clone(&display_slot);
+    let dec_recycle = Arc::clone(&recycle_slot);
+    let dec_reset = Arc::clone(&decoder_reset_flag);
     let dec_ctrl = ctrl_tx.clone();
     std::thread::Builder::new()
         .name("meshdesk-h264-decoder".to_string())
@@ -199,19 +207,43 @@ pub fn run_remote_desktop_gui(
                     return;
                 }
             };
+            let mut recovery = VideoRecoveryTracker::default();
             while !dec_stop.load(Ordering::Relaxed) {
+                if dec_reset.swap(false, Ordering::Relaxed) {
+                    recovery.reset();
+                }
                 let Some(pkt) = dec_in.wait_take_timeout(Duration::from_millis(50)) else {
                     continue;
                 };
-                match decoder.decode_to_display(pkt.header.frame_id, pkt.header.pts_us, &pkt.payload)
+                match recovery.on_frame(pkt.header.frame_id, pkt.header.is_keyframe(), Instant::now())
                 {
+                    RecoveryDecision::DropStale => continue,
+                    RecoveryDecision::DropAwaitIdr { request_idr } => {
+                        if request_idr {
+                            debug!(frame_id = pkt.header.frame_id, "frame gap detected; requesting IDR");
+                            let _ = dec_ctrl.try_send(ControlMessage::RequestKeyframe);
+                        }
+                        continue;
+                    }
+                    RecoveryDecision::Decode => {}
+                }
+                let reuse_buf = dec_recycle.try_take().unwrap_or_default();
+                match decoder.decode_to_display_into(
+                    pkt.header.frame_id,
+                    pkt.header.pts_us,
+                    &pkt.payload,
+                    reuse_buf,
+                ) {
                     Ok(Some(frame)) => {
                         dec_out.push(frame);
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        debug!(%err, "H.264 decode error; requesting keyframe");
-                        let _ = dec_ctrl.try_send(ControlMessage::RequestKeyframe);
+                        let req = recovery.on_decode_error(Instant::now());
+                        debug!(%err, request_idr = req, "H.264 decode error");
+                        if req {
+                            let _ = dec_ctrl.try_send(ControlMessage::RequestKeyframe);
+                        }
                     }
                 }
             }
@@ -246,11 +278,15 @@ pub fn run_remote_desktop_gui(
     // 3) 后台 Tokio 网络线程（可选同时承载本机被控 Router + 主控自动重连会话）
     let net_stop = Arc::clone(&stop_flag);
     let net_encoded = Arc::clone(&encoded_slot);
-    let net_display = Arc::clone(&display_slot);
     let net_status = Arc::clone(&status_text);
+    let net_notice = Arc::clone(&shared_notice);
     let net_fps = Arc::clone(&live_fps);
     let net_clip = Arc::clone(&clipboard_state);
     let net_audio_ring = audio_ring.clone();
+    let net_manual_muted = Arc::clone(&manual_muted_flag);
+    let net_auto_muted = Arc::clone(&auto_muted_flag);
+    let net_effective_muted = Arc::clone(&effective_muted_flag);
+    let net_dec_reset = Arc::clone(&decoder_reset_flag);
     let net_cfg = cfg.clone();
 
     std::thread::Builder::new()
@@ -379,6 +415,12 @@ pub fn run_remote_desktop_gui(
                         continue;
                     }
 
+                    net_dec_reset.store(true, Ordering::Relaxed);
+                    net_auto_muted.store(false, Ordering::Relaxed);
+                    net_effective_muted.store(
+                        net_manual_muted.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
                     let session_ended = Arc::new(AtomicBool::new(false));
                     let auth_failed = Arc::new(AtomicBool::new(false));
                     let monitor_label = Arc::new(Mutex::new(format!("屏#{}", net_cfg.monitor)));
@@ -516,22 +558,19 @@ pub fn run_remote_desktop_gui(
                                 _ => return,
                             }
 
-                            let latest_seq = Arc::new(AtomicU64::new(0));
+                            // 顺序读取每个 20ms 小音频包（~500B），消除并发 spawn 逆序写入 AudioRingBuffer 的竞态
+                            let mut latest_seq = 0u64;
                             while !a_stop.load(Ordering::Relaxed) && !a_ended.load(Ordering::Relaxed) {
                                 let Ok(mut uni) = audio_conn.accept_uni().await else {
                                     break;
                                 };
-                                let ring_ref = Arc::clone(&a_ring);
-                                let seq_ref = Arc::clone(&latest_seq);
-                                tokio::spawn(async move {
-                                    if let Ok((hdr, payload)) = read_audio_frame(&mut uni).await {
-                                        let prev = seq_ref.fetch_max(hdr.seq, Ordering::Relaxed);
-                                        if hdr.seq > prev && hdr.codec == AUDIO_CODEC_ADPCM_IMA {
-                                            let pcm = decode_ima_adpcm_mono(&payload);
-                                            ring_ref.push_mono(&pcm, hdr.sample_rate);
-                                        }
+                                if let Ok((hdr, payload)) = read_audio_frame(&mut uni).await {
+                                    if hdr.seq > latest_seq && hdr.codec == AUDIO_CODEC_ADPCM_IMA {
+                                        latest_seq = hdr.seq;
+                                        let pcm = decode_ima_adpcm_mono(&payload);
+                                        a_ring.push_mono(&pcm, hdr.sample_rate);
                                     }
-                                });
+                                }
                             }
                             audio_conn.close(0u32.into(), b"audio ended");
                         })
@@ -539,6 +578,7 @@ pub fn run_remote_desktop_gui(
 
                     let mut last_kind = initial_path.kind;
                     let mut feedback_tick = tokio::time::interval(Duration::from_secs(1));
+                    let mut audio_auto_mute = AudioAutoMuteGuard::new();
 
                     while !net_stop.load(Ordering::Relaxed)
                         && !session_ended.load(Ordering::Relaxed)
@@ -580,10 +620,39 @@ pub fn run_remote_desktop_gui(
                                 if let Ok(mut s) = net_status.lock() {
                                     *s = format!("{kind_zh} | {mon} | 延迟 {rtt_ms:.1}ms");
                                 }
+                                let net_drops = net_encoded.dropped_count();
+                                if net_cfg.enable_audio {
+                                    match audio_auto_mute.on_tick(rtt_ms, net_drops) {
+                                        AudioAutoMuteAction::AutoMuted => {
+                                            net_auto_muted.store(true, Ordering::Relaxed);
+                                            net_effective_muted.store(true, Ordering::Relaxed);
+                                            if let Some(ring) = &net_audio_ring {
+                                                ring.clear();
+                                            }
+                                            warn!(rtt_ms, "high latency/loss detected; auto-pausing remote audio");
+                                            if let Ok(mut n) = net_notice.lock() {
+                                                *n = Some(("高延迟已自动暂停音频".to_string(), Instant::now()));
+                                            }
+                                        }
+                                        AudioAutoMuteAction::AutoResumed => {
+                                            net_auto_muted.store(false, Ordering::Relaxed);
+                                            let manual = net_manual_muted.load(Ordering::Relaxed);
+                                            net_effective_muted.store(manual, Ordering::Relaxed);
+                                            info!(rtt_ms, "latency recovered; auto-resuming remote audio");
+                                            if !manual {
+                                                if let Ok(mut n) = net_notice.lock() {
+                                                    *n = Some(("延迟恢复，音频已恢复".to_string(), Instant::now()));
+                                                }
+                                            }
+                                        }
+                                        AudioAutoMuteAction::Unchanged => {}
+                                    }
+                                }
+                                // 仅上报编码/解码链路丢帧，不把本地 UI 刷新丢帧混入网络拥塞信号
                                 let fb = ControlMessage::StreamFeedback {
                                     rtt_ms,
                                     decoded_fps: net_fps.load(Ordering::Relaxed).min(255) as u8,
-                                    dropped_frames: net_encoded.dropped_count() + net_display.dropped_count(),
+                                    dropped_frames: net_drops,
                                     direct: snap.kind == ActivePathKind::Direct,
                                 };
                                 if write_frame(&mut ctrl_send, &fb).await.is_err() {
@@ -705,9 +774,11 @@ pub fn run_remote_desktop_gui(
                     }
                     last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::M) {
-                    let now_muted = !muted_flag.load(Ordering::Relaxed);
-                    muted_flag.store(now_muted, Ordering::Relaxed);
-                    if now_muted {
+                    let now_muted = !manual_muted_flag.load(Ordering::Relaxed);
+                    manual_muted_flag.store(now_muted, Ordering::Relaxed);
+                    let effective = now_muted || auto_muted_flag.load(Ordering::Relaxed);
+                    effective_muted_flag.store(effective, Ordering::Relaxed);
+                    if effective {
                         if let Some(ring) = &audio_ring {
                             ring.clear();
                         }
@@ -723,9 +794,10 @@ pub fn run_remote_desktop_gui(
         }
 
         if let Some(frame) = display_slot.try_take() {
+            let old_buf = std::mem::replace(&mut framebuffer, frame.xrgb);
+            recycle_slot.push(old_buf);
             width = frame.width;
             height = frame.height;
-            framebuffer = frame.xrgb;
             fps_frames += 1;
         }
 
@@ -747,8 +819,15 @@ pub fn run_remote_desktop_gui(
             if view_only {
                 badges.push_str(" [仅观看]");
             }
-            if muted_flag.load(Ordering::Relaxed) || !cfg.enable_audio {
+            if manual_muted_flag.load(Ordering::Relaxed) || !cfg.enable_audio {
                 badges.push_str(" [静音]");
+            } else if auto_muted_flag.load(Ordering::Relaxed) {
+                badges.push_str(" [高延迟静音]");
+            }
+            if let Ok(mut shared) = shared_notice.lock() {
+                if let Some((msg, at)) = shared.take() {
+                    flash_notice = Some((msg, at));
+                }
             }
             let notice = match &flash_notice {
                 Some((msg, at)) if at.elapsed() < Duration::from_secs(3) => format!(" | {msg}"),

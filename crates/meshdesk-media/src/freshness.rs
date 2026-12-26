@@ -32,11 +32,18 @@ impl<T> FreshnessSlot<T> {
 
     /// 写入最新帧；若槽位里已有未消费旧帧，则覆盖并计入 dropped。
     pub fn push(&self, item: T) {
+        let _ = self.push_and_report_drop(item);
+    }
+
+    /// 写入最新帧并返回是否覆盖了未消费的旧帧（供发送端检测编码帧被淘汰以触发 IDR 闭环）。
+    pub fn push_and_report_drop(&self, item: T) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.replace(item).is_some() {
+        let evicted = guard.replace(item).is_some();
+        if evicted {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         self.notify.notify_one();
+        evicted
     }
 
     /// 非阻塞取出最新帧（适合主线程 UI 渲染循环）。
@@ -58,5 +65,23 @@ impl<T> FreshnessSlot<T> {
     /// 累计因过期被覆盖丢弃的帧数。
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_and_report_drop_tracks_evictions_accurately() {
+        let slot = FreshnessSlot::<u32>::new();
+        assert!(!slot.push_and_report_drop(1));
+        assert!(slot.push_and_report_drop(2));
+        assert!(slot.push_and_report_drop(3));
+        assert_eq!(slot.dropped_count(), 2);
+        assert_eq!(slot.try_take(), Some(3));
+        assert_eq!(slot.try_take(), None);
+        assert!(!slot.push_and_report_drop(4));
+        assert_eq!(slot.dropped_count(), 2);
     }
 }
