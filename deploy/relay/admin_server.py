@@ -27,21 +27,50 @@ except ImportError:  # pragma: no cover
 SCHEME_HTTPS = "https"
 SCHEME_HTTP = "http"
 
-CONFIG_PATH = Path(os.environ.get("RELAY_CONFIG_PATH", "/app/relay.toml"))
+LEGACY_CONFIG_PATH = Path("/app/relay.toml")
+DEFAULT_PERSISTENT_CONFIG_PATH = Path("/app/data/relay.toml")
+DEFAULT_LOG_PATH = "/app/data/relay.log"
+
+
+def resolve_config_path(
+    env_path: str | None = None,
+    legacy_path: Path = LEGACY_CONFIG_PATH,
+    persistent_path: Path = DEFAULT_PERSISTENT_CONFIG_PATH,
+) -> Path:
+    """Resolve relay.toml path with backward compatibility:
+    1. Explicit RELAY_CONFIG_PATH wins.
+    2. Existing legacy mount /app/relay.toml is preserved.
+    3. Default to persistent volume /app/data/relay.toml.
+    """
+    explicit = (os.environ.get("RELAY_CONFIG_PATH", "") if env_path is None else env_path).strip()
+    if explicit:
+        return Path(explicit)
+    if legacy_path.is_file():
+        return legacy_path
+    return persistent_path
+
+
+CONFIG_PATH = resolve_config_path()
+LOG_FILE_ENV = os.environ.get("RELAY_LOG_PATH", DEFAULT_LOG_PATH).strip()
+LOG_FILE_PATH = Path(LOG_FILE_ENV) if LOG_FILE_ENV else None
+
 RELAY_BIN = os.environ.get("RELAY_BIN", "/usr/local/bin/iroh-relay")
 RELAY_MODE = os.environ.get("RELAY_MODE", "tls").strip().lower()
 RELAY_DOMAIN = os.environ.get("RELAY_DOMAIN", "").strip()
 RELAY_EMAIL = os.environ.get("RELAY_EMAIL", "admin@localhost").strip()
 RELAY_PUBLIC_IP = os.environ.get("RELAY_PUBLIC_IP", "<YOUR_VPS_IP>").strip()
-RELAY_DEV_PORT = int(os.environ.get("RELAY_DEV_PORT", "3340"))
+RELAY_DEV_PORT = 3340  # iroh-relay --dev 固定监听 [::]:3340
 ADMIN_BIND = os.environ.get("RELAY_ADMIN_BIND", "0.0.0.0").strip() or "0.0.0.0"
 ADMIN_PORT = int(os.environ.get("RELAY_ADMIN_PORT", "8080"))
 ADMIN_TOKEN = os.environ.get("RELAY_ADMIN_TOKEN", "").strip() or secrets.token_urlsafe(18)
 TOKIO_WORKERS = os.environ.get("TOKIO_WORKER_THREADS", "2").strip() or "2"
+METRICS_HOST = "127.0.0.1"
+METRICS_PORT = int(os.environ.get("RELAY_METRICS_PORT", "9090"))
 
-# 严格资源上限：限制日志内存环、并发 HTTP 线程、白名单长度、带宽范围与登录防爆破窗口
+# 严格资源上限：限制日志内存环、落盘日志轮转体积、并发 HTTP 线程、白名单长度、带宽范围与防爆破窗口
 MAX_LOG_LINES = 200
 MAX_LOG_LINE_CHARS = 512
+MAX_LOG_FILE_BYTES = 2 * 1024 * 1024  # 单文件 2 MiB，配合 .1 备份总计 ≤4 MiB
 MAX_HTTP_CONCURRENCY = 8
 MAX_ALLOWLIST_ENTRIES = 256
 MAX_RX_BPS = 100 * 1024 * 1024
@@ -58,6 +87,7 @@ BACKOFF_MAX_SECS = 30.0
 STABLE_UPTIME_SECS = 30.0
 
 PEER_ID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+PROM_SAMPLE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$")
 
 UI_CANDIDATES = [
     Path("/app/admin_ui/index.html"),
@@ -94,11 +124,105 @@ def _sanitize_toml_str(value: str) -> str:
     return value.replace("\\", "").replace('"', "").replace("\r", "").replace("\n", "").strip()
 
 
+class RotatingLogFile:
+    """Size-capped persistent log writer (current file + .1 backup) with tail preload."""
+
+    def __init__(self, path: Path | None, max_bytes: int = MAX_LOG_FILE_BYTES) -> None:
+        self.path = path
+        self.max_bytes = max(1024, max_bytes)
+        self._lock = threading.Lock()
+
+    def load_tail(self, max_lines: int = MAX_LOG_LINES) -> list[str]:
+        if self.path is None or not self.path.is_file():
+            return []
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                read_len = min(size, max_lines * (MAX_LOG_LINE_CHARS + 32))
+                fh.seek(size - read_len)
+                raw = fh.read(read_len).decode("utf-8", errors="replace")
+            lines = [ln for ln in raw.splitlines() if ln.strip()]
+            return lines[-max_lines:]
+        except OSError:
+            return []
+
+    def append(self, entry: str) -> None:
+        if self.path is None:
+            return
+        line_bytes = (entry + "\n").encode("utf-8", errors="replace")
+        with self._lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self.path.is_file() and self.path.stat().st_size + len(line_bytes) > self.max_bytes:
+                    backup = self.path.with_name(self.path.name + ".1")
+                    os.replace(self.path, backup)
+                with open(self.path, "ab") as fh:
+                    fh.write(line_bytes)
+            except OSError:
+                # 日志落盘失败不应阻塞中继主进程或管理台
+                return
+
+
+def parse_prometheus_metrics(text: str) -> dict:
+    """Extract key counters/gauges from iroh-relay Prometheus /metrics text."""
+    samples: dict[str, float] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = PROM_SAMPLE_RE.match(line)
+        if not m:
+            continue
+        name, val_str = m.group(1), m.group(2)
+        try:
+            val = float(val_str)
+        except ValueError:
+            continue
+        samples[name] = samples.get(name, 0.0) + val
+
+    def pick_sum(keywords: tuple[str, ...]) -> int | None:
+        matched = [v for k, v in samples.items() if any(kw in k for kw in keywords)]
+        if not matched:
+            return None
+        return int(sum(matched))
+
+    return {
+        "available": bool(samples),
+        "sample_count": len(samples),
+        "bytes_sent": pick_sum(("bytes_sent", "tx_bytes")),
+        "bytes_recv": pick_sum(("bytes_recv", "rx_bytes")),
+        "packets_sent": pick_sum(("packets_sent", "send_packets")),
+        "packets_dropped": pick_sum(("packets_dropped", "dropped")),
+        "connections_accepted": pick_sum(("accepts", "connections_total", "clients_connected")),
+        "connections_denied": pick_sum(("denied", "rejected", "access_denied")),
+    }
+
+
+def fetch_relay_metrics(host: str = METRICS_HOST, port: int = METRICS_PORT) -> dict:
+    """Fetch loopback Prometheus metrics from iroh-relay without exposing port 9090."""
+    if not is_tls_mode():
+        return {"available": False, "sample_count": 0}
+    conn = http.client.HTTPConnection(host, port, timeout=1.0)
+    try:
+        conn.request("GET", "/metrics")
+        resp = conn.getresponse()
+        body = resp.read(256 * 1024).decode("utf-8", errors="replace")
+        if resp.status != 200:
+            return {"available": False, "sample_count": 0}
+        return parse_prometheus_metrics(body)
+    except Exception:
+        return {"available": False, "sample_count": 0}
+    finally:
+        conn.close()
+
+
 def parse_relay_toml(config_path: Path | None = None) -> dict:
     """Parse key settings from relay.toml using stdlib tomllib with safe defaults."""
     target = config_path or CONFIG_PATH
     data = {
         "enable_quic_addr_discovery": True,
+        "enable_metrics": True,
         "rx_bytes_per_second": 10485760,
         "rx_max_burst_bytes": 20971520,
         "allowlist": [],
@@ -116,6 +240,8 @@ def parse_relay_toml(config_path: Path | None = None) -> dict:
             parsed = tomllib.loads(text)
             if "enable_quic_addr_discovery" in parsed:
                 data["enable_quic_addr_discovery"] = bool(parsed["enable_quic_addr_discovery"])
+            if "enable_metrics" in parsed:
+                data["enable_metrics"] = bool(parsed["enable_metrics"])
             rx = parsed.get("limits", {}).get("client", {}).get("rx", {})
             if isinstance(rx, dict):
                 if "bytes_per_second" in rx:
@@ -131,10 +257,13 @@ def parse_relay_toml(config_path: Path | None = None) -> dict:
         except Exception:
             pass
 
-    # Fallback regex parser when tomllib is unavailable or file is malformed
     m_quic = re.search(r"enable_quic_addr_discovery\s*=\s*(true|false)", text)
     if m_quic:
         data["enable_quic_addr_discovery"] = m_quic.group(1) == "true"
+
+    m_metrics = re.search(r"enable_metrics\s*=\s*(true|false)", text)
+    if m_metrics:
+        data["enable_metrics"] = m_metrics.group(1) == "true"
 
     m_bps = re.search(r"bytes_per_second\s*=\s*(\d+)", text)
     if m_bps:
@@ -183,7 +312,8 @@ def write_relay_toml(settings: dict, config_path: Path | None = None) -> str:
         "enable_relay = true",
         f"enable_quic_addr_discovery = {quic}",
         'http_bind_addr = "[::]:80"',
-        "enable_metrics = false",
+        "enable_metrics = true",
+        f'metrics_bind_addr = "{METRICS_HOST}:{METRICS_PORT}"',
         "",
         "[tls]",
         f'hostname = "{safe_domain}"',
@@ -289,14 +419,18 @@ class LoginRateLimiter:
 
 
 class RelaySupervisor:
-    def __init__(self) -> None:
+    def __init__(self, log_file: RotatingLogFile | None = None) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
         self._started_at: float = 0.0
         self._restarts: int = 0
         self._last_exit_code: int | None = None
         self._stop_event = threading.Event()
-        self._logs: collections.deque[str] = collections.deque(maxlen=MAX_LOG_LINES)
+        self._log_file = log_file if log_file is not None else RotatingLogFile(LOG_FILE_PATH)
+        self._logs: collections.deque[str] = collections.deque(
+            self._log_file.load_tail(MAX_LOG_LINES),
+            maxlen=MAX_LOG_LINES,
+        )
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
 
     def start(self) -> None:
@@ -319,13 +453,14 @@ class RelaySupervisor:
                 self._proc.terminate()
 
     def _append_log(self, line: str) -> None:
-        ts = time.strftime("%H:%M:%S")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
         clean = line.rstrip()
         if len(clean) > MAX_LOG_LINE_CHARS:
             clean = clean[:MAX_LOG_LINE_CHARS] + "…(已截断)"
         entry = f"[{ts}] {clean}"
         with self._lock:
             self._logs.append(entry)
+        self._log_file.append(entry)
         sys.stdout.write(clean + "\n")
         sys.stdout.flush()
 
@@ -383,7 +518,7 @@ class RelaySupervisor:
                 break
             backoff = min(BACKOFF_MAX_SECS, backoff * 2)
 
-    def status(self) -> dict:
+    def status(self, include_metrics: bool = True) -> dict:
         with self._lock:
             running = self._proc is not None and self._proc.poll() is None
             pid = self._proc.pid if running and self._proc else None
@@ -394,6 +529,7 @@ class RelaySupervisor:
         cfg = parse_relay_toml()
         pub_url = published_relay_url()
         snippet = f'relay_url = "{pub_url}"'
+        metrics = fetch_relay_metrics() if (include_metrics and running) else {"available": False, "sample_count": 0}
         return {
             "ok": True,
             "running": running,
@@ -413,12 +549,14 @@ class RelaySupervisor:
             "admin_port": ADMIN_PORT,
             "published_url": pub_url,
             "config_path": str(CONFIG_PATH),
+            "log_path": str(LOG_FILE_PATH) if LOG_FILE_PATH else "",
             "editable_config": is_tls_mode(),
             "meshdesk_toml_snippet": snippet,
             "allowlist": cfg["allowlist"],
             "enable_quic_addr_discovery": cfg["enable_quic_addr_discovery"],
             "rx_bytes_per_second": cfg["rx_bytes_per_second"],
             "rx_max_burst_bytes": cfg["rx_max_burst_bytes"],
+            "metrics": metrics,
         }
 
     def logs(self) -> list[str]:
@@ -556,7 +694,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            st = SUPERVISOR.status()
+            st = SUPERVISOR.status(include_metrics=False)
             code = 200 if st["running"] else 503
             self._send_json(
                 code,
@@ -573,7 +711,7 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/status":
-            self._send_json(200, SUPERVISOR.status())
+            self._send_json(200, SUPERVISOR.status(include_metrics=True))
         elif path == "/api/logs":
             self._send_json(200, {"ok": True, "lines": SUPERVISOR.logs()})
         elif path == "/api/toml":
@@ -644,9 +782,9 @@ class AdminHandler(BaseHTTPRequestHandler):
                     200,
                     {
                         "ok": True,
-                        "message": "配置已写入 relay.toml 并自动重启中继生效！",
+                        "message": "配置已写入持久化 relay.toml 并自动重启中继生效！",
                         "toml": rendered,
-                        "status": SUPERVISOR.status(),
+                        "status": SUPERVISOR.status(include_metrics=False),
                     },
                 )
             except ValueError as exc:

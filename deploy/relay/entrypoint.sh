@@ -1,7 +1,19 @@
 #!/bin/sh
 set -eu
 
-CONFIG_PATH="${RELAY_CONFIG_PATH:-/app/relay.toml}"
+# 持久化配置路径解析（保持向后兼容）：
+# 1. 显式指定 RELAY_CONFIG_PATH 时优先使用
+# 2. 若用户手动挂载了旧路径 /app/relay.toml 则继续沿用
+# 3. 默认写入持久化数据卷 /app/data/relay.toml（容器重建或升级镜像不丢失）
+if [ -n "${RELAY_CONFIG_PATH:-}" ]; then
+    CONFIG_PATH="$RELAY_CONFIG_PATH"
+elif [ -f /app/relay.toml ]; then
+    CONFIG_PATH="/app/relay.toml"
+else
+    CONFIG_PATH="/app/data/relay.toml"
+fi
+export RELAY_CONFIG_PATH="$CONFIG_PATH"
+
 RELAY_MODE="${RELAY_MODE:-tls}"
 RELAY_DOMAIN="${RELAY_DOMAIN:-}"
 RELAY_EMAIL="${RELAY_EMAIL:-admin@localhost}"
@@ -11,20 +23,24 @@ RELAY_PUBLIC_IP="${RELAY_PUBLIC_IP:-<YOUR_VPS_IP>}"
 RELAY_ADMIN_ENABLE="${RELAY_ADMIN_ENABLE:-true}"
 RELAY_ADMIN_PORT="${RELAY_ADMIN_PORT:-8080}"
 RELAY_ADMIN_TOKEN="${RELAY_ADMIN_TOKEN:-}"
+RELAY_LOG_PATH="${RELAY_LOG_PATH:-/app/data/relay.log}"
+export RELAY_LOG_PATH
 
 if [ "$RELAY_ADMIN_ENABLE" = "true" ] && [ -z "$RELAY_ADMIN_TOKEN" ]; then
     RELAY_ADMIN_TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(18))")
     export RELAY_ADMIN_TOKEN
 fi
 
-# 若未手动挂载 relay.toml，则按环境变量自动生成配置
+# 若配置文件尚不存在，则按环境变量自动生成持久化配置
 if [ ! -f "$CONFIG_PATH" ]; then
     if [ "$RELAY_MODE" = "tls" ] && [ -n "$RELAY_DOMAIN" ]; then
+        mkdir -p "$(dirname "$CONFIG_PATH")"
         cat > "$CONFIG_PATH" <<EOF
 enable_relay = true
 enable_quic_addr_discovery = true
 http_bind_addr = "[::]:80"
-enable_metrics = false
+enable_metrics = true
+metrics_bind_addr = "127.0.0.1:9090"
 
 [tls]
 hostname = "${RELAY_DOMAIN}"
@@ -64,10 +80,16 @@ if [ "$RELAY_MODE" = "tls" ] && [ -n "$RELAY_DOMAIN" ]; then
     MODE_DESC="TLS 生产模式 (443 HTTPS + 7842/udp QUIC 地址发现)"
     EXTRA_ARGS="--config-path ${CONFIG_PATH}"
 else
+    # iroh-relay --dev 固定监听 [::]:3340，避免自定义 RELAY_DEV_PORT 造成端侧地址误导
+    if [ "$RELAY_DEV_PORT" != "3340" ]; then
+        echo "[entrypoint] 注意：iroh-relay --dev 固定监听 3340 端口，已忽略 RELAY_DEV_PORT=${RELAY_DEV_PORT}" >&2
+        RELAY_DEV_PORT="3340"
+        export RELAY_DEV_PORT
+    fi
     SCHEME="http"
-    PUBLISHED_URL="${SCHEME}://${RELAY_PUBLIC_IP}:${RELAY_DEV_PORT}"
+    PUBLISHED_URL="${SCHEME}://${RELAY_PUBLIC_IP}:3340"
     ADMIN_HOST="${RELAY_PUBLIC_IP}"
-    MODE_DESC="开发/无域名模式 (HTTP :${RELAY_DEV_PORT}，适合先用公网 IP 快速联调)"
+    MODE_DESC="开发/无域名模式 (HTTP :3340，适合先用公网 IP 快速联调)"
     EXTRA_ARGS="--dev"
 fi
 
@@ -84,6 +106,8 @@ cat <<EOF
 meshdesk-relay 中继容器已启动（中继 B/S 管理 + 端侧 C/S 原生客户端）
 ========================================================================
 运行模式   : ${MODE_DESC}
+配置文件   : ${CONFIG_PATH}
+日志落盘   : ${RELAY_LOG_PATH}
 访问控制   : ${ACCESS_DESC}
 发布地址   : ${PUBLISHED_URL}
 EOF

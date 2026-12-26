@@ -69,6 +69,29 @@ def _invoke_handler(
 
 
 class TestRelayConfigAndValidation(unittest.TestCase):
+    def test_resolve_config_path_precedence_and_legacy_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "legacy.toml"
+            persistent = Path(tmp) / "data" / "relay.toml"
+            explicit = str(Path(tmp) / "custom.toml")
+
+            # Explicit env wins over everything
+            self.assertEqual(
+                admin_server.resolve_config_path(explicit, legacy, persistent),
+                Path(explicit),
+            )
+            # Defaults to persistent volume when legacy file does not exist
+            self.assertEqual(
+                admin_server.resolve_config_path("", legacy, persistent),
+                persistent,
+            )
+            # Preserves existing legacy mount for backward compatibility
+            legacy.write_text("enable_relay = true\n", encoding="utf-8")
+            self.assertEqual(
+                admin_server.resolve_config_path("", legacy, persistent),
+                legacy,
+            )
+
     def test_validate_peer_id_normalizes_hex_and_rejects_invalid(self) -> None:
         upper = "A" * 64
         self.assertEqual(admin_server.validate_peer_id(f"  {upper}  "), "a" * 64)
@@ -77,7 +100,7 @@ class TestRelayConfigAndValidation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 admin_server.validate_peer_id(bad)
 
-    def test_write_and_parse_relay_toml_roundtrip_and_clamps(self) -> None:
+    def test_write_and_parse_relay_toml_roundtrip_and_metrics(self) -> None:
         peer_a = "0123456789abcdef" * 4
         peer_b = "fedcba9876543210" * 4
 
@@ -98,13 +121,56 @@ class TestRelayConfigAndValidation(unittest.TestCase):
                 )
 
             self.assertIn('hostname = "relay.local"', rendered)
+            self.assertIn("enable_metrics = true", rendered)
+            self.assertIn('metrics_bind_addr = "127.0.0.1:9090"', rendered)
             self.assertEqual([p.name for p in Path(tmp).iterdir()], ["relay.toml"])
 
             parsed = admin_server.parse_relay_toml(config_path=cfg_path)
             self.assertFalse(parsed["enable_quic_addr_discovery"])
+            self.assertTrue(parsed["enable_metrics"])
             self.assertEqual(parsed["rx_bytes_per_second"], admin_server.MAX_RX_BPS)
             self.assertEqual(parsed["rx_max_burst_bytes"], admin_server.MAX_RX_BPS)
             self.assertEqual(parsed["allowlist"], [peer_a, peer_b])
+
+
+class TestRotatingLogAndMetrics(unittest.TestCase):
+    def test_rotating_log_file_rotates_and_reloads_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "relay.log"
+            writer = admin_server.RotatingLogFile(log_path, max_bytes=1024)
+            for i in range(60):
+                writer.append(f"[2026-12-26 10:00:{i:02d}] line-{i}-" + ("x" * 24))
+
+            backup_path = Path(tmp) / "relay.log.1"
+            self.assertTrue(log_path.is_file())
+            self.assertTrue(backup_path.is_file())
+            self.assertLessEqual(log_path.stat().st_size, 1024)
+
+            reloaded = writer.load_tail(max_lines=5)
+            self.assertEqual(len(reloaded), 5)
+            self.assertIn("line-59-", reloaded[-1])
+
+    def test_parse_prometheus_metrics_extracts_counters(self) -> None:
+        sample = """
+# HELP relay_bytes_sent Total bytes sent
+# TYPE relay_bytes_sent counter
+relay_bytes_sent{region="cn"} 1048576
+relay_bytes_recv 2097152
+relay_accepts_total 12
+relay_access_denied_total 3
+relay_packets_dropped_total 1
+"""
+        parsed = admin_server.parse_prometheus_metrics(sample)
+        self.assertTrue(parsed["available"])
+        self.assertEqual(parsed["sample_count"], 5)
+        self.assertEqual(parsed["bytes_sent"], 1048576)
+        self.assertEqual(parsed["bytes_recv"], 2097152)
+        self.assertEqual(parsed["connections_accepted"], 12)
+        self.assertEqual(parsed["connections_denied"], 3)
+        self.assertEqual(parsed["packets_dropped"], 1)
+
+        empty = admin_server.parse_prometheus_metrics("# only comments\n")
+        self.assertFalse(empty["available"])
 
 
 class TestLoginRateLimiter(unittest.TestCase):
@@ -175,7 +241,6 @@ class TestAdminHttpEndpoints(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertIn("Retry-After", headers)
 
-        # Valid login from another IP succeeds and clears state
         good_body = json.dumps({"token": "test-secret-token"}).encode("utf-8")
         status, _, raw = _invoke_handler(
             "POST",

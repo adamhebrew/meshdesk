@@ -1,0 +1,65 @@
+name: CI Gate
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: Rust Check, Test & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Linux audio/display build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libx11-dev libxdo-dev libdbus-1-dev pkg-config
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets
+
+  relay-check:
+    name: Relay Unit Tests & Compose Sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Run relay Python unit tests
+        run: python3 -m unittest discover -s deploy/relay -v
+
+      - name: Verify standalone docker-compose.yml is in sync
+        run: |
+          python3 deploy/relay/build_standalone_compose.py
+          git diff --exit-code deploy/relay/docker-compose.yml
+
+      - name: Validate docker-compose.yml schema
+        run: docker compose -f deploy/relay/docker-compose.yml config -q
+
+  workflow-lint:
+    name: GitHub Actions Workflow Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Run actionlint
+        uses: raven-actions/actionlint@v2

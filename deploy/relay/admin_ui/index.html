@@ -460,6 +460,34 @@
               </div>
             </div>
           </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">容器内回环运行指标（127.0.0.1:9090）</h2>
+                <p class="card-desc">仅在容器内回环采集，不对外暴露 9090 端口</p>
+              </div>
+              <span class="badge" id="metricsBadge">等待采集</span>
+            </div>
+            <div class="kpi-grid" style="margin-bottom:0;">
+              <div class="kpi-card">
+                <div class="kpi-label">累计接入 / 拒连</div>
+                <div class="kpi-val tabular" id="mConn">-</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">累计接收流量</div>
+                <div class="kpi-val tabular" id="mRx">-</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">累计发送流量</div>
+                <div class="kpi-val tabular" id="mTx">-</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">丢包计数</div>
+                <div class="kpi-val tabular" id="mDrop">-</div>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- Tab 2: Access & Limits -->
@@ -509,7 +537,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">iroh-relay 实时运行日志</h2>
-                <p class="card-desc">保留最近 200 行进程输出</p>
+                <p class="card-desc" id="logMeta">保留最近 200 行（同步轮转落盘至 /app/data/relay.log）</p>
               </div>
               <div class="row">
                 <input type="text" id="logFilter" placeholder="关键字筛选..." style="width:180px;padding:6px 10px;" />
@@ -674,6 +702,24 @@
         $('cfgEditHint').textContent = st.editable_config
           ? '保存后自动更新 /app/relay.toml 并平滑重启 iroh-relay'
           : '当前为无域名开发模式 (--dev)，切换为 RELAY_MODE=tls 后支持在线编辑 relay.toml';
+
+        const fmtBytes = (n) => {
+          if (n === null || n === undefined) return '-';
+          if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+          if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MB';
+          if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+          return n + ' B';
+        };
+        const m = st.metrics || {};
+        $('metricsBadge').textContent = m.available ? `已采集 ${m.sample_count || 0} 项` : '未启用 / 等待就绪';
+        $('metricsBadge').className = 'badge ' + (m.available ? 'badge-green' : 'badge-amber');
+        $('mConn').textContent = m.available ? `${m.connections_accepted ?? '-'} / ${m.connections_denied ?? 0}` : '-';
+        $('mRx').textContent = m.available ? fmtBytes(m.bytes_recv) : '-';
+        $('mTx').textContent = m.available ? fmtBytes(m.bytes_sent) : '-';
+        $('mDrop').textContent = m.available ? String(m.packets_dropped ?? 0) : '-';
+        if (st.log_path) {
+          $('logMeta').textContent = `保留最近 200 行（同步轮转落盘至 ${st.log_path}）`;
+        }
 
         if (lg.ok) {
           cachedLogs = lg.lines || [];

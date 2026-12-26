@@ -14,7 +14,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --no-create-home --shell /usr/sbin/nologin relay \
-    && mkdir -p /app /app/certs /app/admin_ui \
+    && mkdir -p /app /app/certs /app/data /app/admin_ui \
     && chown -R relay:relay /app
 
 COPY --from=builder /out/bin/iroh-relay /usr/local/bin/iroh-relay

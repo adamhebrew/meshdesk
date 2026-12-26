@@ -80,6 +80,8 @@ services:
       - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=32m
     logging:
@@ -118,7 +120,8 @@ services:
       - "${{RELAY_ADMIN_BIND_HOST:-0.0.0.0}}:${{RELAY_ADMIN_PORT:-8080}}:${{RELAY_ADMIN_PORT:-8080}}"
     volumes:
       - ./certs:/app/certs
-      # 如需完全自定义配置，取消下面注释并准备 relay.toml：
+      - ./data:/app/data
+      # 如需以只读方式完全接管静态配置，可取消下面注释（将禁用 B/S 在线保存）：
       # - ./relay.toml:/app/relay.toml:ro
     build:
       context: .
@@ -139,7 +142,7 @@ services:
             && apt-get install -y --no-install-recommends ca-certificates python3 \\
             && rm -rf /var/lib/apt/lists/* \\
             && useradd --system --no-create-home --shell /usr/sbin/nologin relay \\
-            && mkdir -p /app /app/certs /app/admin_ui \\
+            && mkdir -p /app /app/certs /app/data /app/admin_ui \\
             && chown -R relay:relay /app
 
         COPY --from=builder /out/bin/iroh-relay /usr/local/bin/iroh-relay
