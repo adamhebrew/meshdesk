@@ -218,6 +218,7 @@ fn yuv_to_xrgb(y: u8, r_cr: i32, g_cbcr: i32, b_cb: i32) -> u32 {
 
 /// 将解码后的 I420 (YUV420p，支持任意步长 stride) 单遍直接转换为 `minifb` 所需的 `0x00RRGGBB` 缓冲。
 /// 相比先 `write_rgba8` 再 `rgba8_to_xrgb_u32`：消除 1 次全帧读写（3.7~8.3MB）及临时 RGBA 缓冲内存占用。
+#[allow(clippy::too_many_arguments)]
 pub fn i420_to_xrgb_u32_into(
     y_plane: &[u8],
     u_plane: &[u8],
@@ -426,6 +427,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run with --release -- --ignored --nocapture"]
     fn bench_convert_720p_and_1080p_before_vs_after() {
         let rgba_720 = make_synthetic_rgba(1280, 720);
         let rgba_1080 = make_synthetic_rgba(1920, 1080);

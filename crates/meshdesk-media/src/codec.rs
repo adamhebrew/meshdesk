@@ -535,6 +535,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run with --release -- --ignored --nocapture"]
     fn bench_h264_720p_encode_decode_roundtrip() {
         let w = 1280;
         let h = 720;

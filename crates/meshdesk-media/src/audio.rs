@@ -326,12 +326,12 @@ fn select_capture_device_and_config() -> Result<(cpal::Device, SampleFormat, Str
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(dev) = host.default_output_device() {
-            if let Ok(supported) = dev.default_output_config() {
-                let fmt = supported.sample_format();
-                let cfg: StreamConfig = supported.into();
-                return Ok((dev, fmt, cfg, "WASAPI loopback"));
-            }
+        if let Some(dev) = host.default_output_device()
+            && let Ok(supported) = dev.default_output_config()
+        {
+            let fmt = supported.sample_format();
+            let cfg: StreamConfig = supported.into();
+            return Ok((dev, fmt, cfg, "WASAPI loopback"));
         }
     }
 
