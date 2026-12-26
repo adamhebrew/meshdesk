@@ -156,14 +156,15 @@ impl RemoteSessionSpec {
     }
 
     /// 拉起独立远控桌面子进程（满足 macOS/Windows `minifb` 独占主线程要求），
-    /// 通过 `stdin` 管道传递强类型 JSON，不拼接 CLI flag，也不在进程命令行暴露访问口令。
-    pub fn spawn_child_window(&self) -> Result<u32> {
+    /// 通过 `stdin` 管道传递强类型 JSON，并捕获 `stderr` 以便桌面控制台回显结构化连接失败原因。
+    pub fn spawn_child_window(&self) -> Result<std::process::Child> {
         let exe = std::env::current_exe().context("无法定位 meshdesk 可执行文件")?;
         let payload = self.to_json()?;
 
         let mut child = Command::new(exe)
             .arg("--session-stdin")
             .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .context("启动远控窗口进程失败")?;
 
@@ -173,7 +174,7 @@ impl RemoteSessionSpec {
                 .context("写入远控会话参数失败")?;
             stdin.flush().context("刷新远控会话参数失败")?;
         }
-        Ok(child.id())
+        Ok(child)
     }
 }
 

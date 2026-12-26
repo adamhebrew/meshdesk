@@ -31,7 +31,11 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
+use crate::connect_diag::{ConnectStage, DiagnosedError, StageTimings, classify_error};
 use crate::host_service::{HostRuntimeConfig, print_host_banner, spawn_host_router};
+
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(8);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 use crate::remote_client::{
     IrohRemoteClient, PeerTarget, PullDestination, RemoteClient, TransferProgress,
 };
@@ -321,14 +325,38 @@ pub fn run_remote_desktop_gui(
                 let endpoint = match bind_endpoint(&transport_cfg).await {
                     Ok(ep) => ep,
                     Err(err) => {
-                        warn!(%err, "failed to bind iroh endpoint");
+                        let diag = classify_error(ConnectStage::EndpointInit, &format!("{err:#}"));
+                        warn!(%err, kind = ?diag.kind, "failed to bind iroh endpoint");
+                        if let Ok(mut s) = net_status.lock() {
+                            *s = diag.format_for_title();
+                        }
+                        eprintln!("{}", diag.to_stderr_line());
                         net_stop.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
-                endpoint.online().await;
+                let online_t0 = Instant::now();
+                let relay_online_ms = match tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online()).await {
+                    Ok(()) => Some(online_t0.elapsed().as_millis() as u64),
+                    Err(_) => {
+                        let diag = classify_error(
+                            ConnectStage::RelayOnline,
+                            "relay online timed out after 8s",
+                        );
+                        warn!(kind = ?diag.kind, "endpoint.online() timed out; attempting direct/cached connect");
+                        if let Ok(mut s) = net_status.lock() {
+                            *s = diag.format_for_title();
+                        }
+                        None
+                    }
+                };
                 let my_id = endpoint.id();
-                info!(%my_id, dual_mode = host_service.is_some(), "meshdesk endpoint online");
+                info!(
+                    %my_id,
+                    dual_mode = host_service.is_some(),
+                    relay_online_ms = ?relay_online_ms,
+                    "meshdesk endpoint ready"
+                );
 
                 // 若启用双端模式，在同一 Endpoint 上同步启动本机被控服务
                 let host_router = if let Some(hcfg) = host_service {
@@ -353,7 +381,12 @@ pub fn run_remote_desktop_gui(
                 ) {
                     Ok(t) => t,
                     Err(err) => {
-                        warn!(%err, "invalid target peer/ticket");
+                        let diag = classify_error(ConnectStage::EndpointInit, &format!("{err:#}"));
+                        warn!(%err, kind = ?diag.kind, "invalid target peer/ticket");
+                        if let Ok(mut s) = net_status.lock() {
+                            *s = diag.format_for_title();
+                        }
+                        eprintln!("{}", diag.to_stderr_line());
                         net_stop.store(true, Ordering::Relaxed);
                         if let Some(router) = host_router {
                             let _ = router.shutdown().await;
@@ -367,22 +400,54 @@ pub fn run_remote_desktop_gui(
 
                 while !net_stop.load(Ordering::Relaxed) {
                     if let Ok(mut s) = net_status.lock() {
-                        *s = "正在连接...".to_string();
+                        *s = "正在握手连接...".to_string();
                     }
 
-                    let conn = match endpoint.connect(target.clone(), ALPN).await {
-                        Ok(c) => {
+                    let connect_t0 = Instant::now();
+                    let conn = match tokio::time::timeout(
+                        CONNECT_TIMEOUT,
+                        endpoint.connect(target.clone(), ALPN),
+                    )
+                    .await
+                    {
+                        Ok(Ok(c)) => {
                             backoff_secs = 1;
                             c
                         }
-                        Err(err) => {
-                            warn!(%err, "connect failed");
+                        Ok(Err(err)) => {
+                            let diag = classify_error(ConnectStage::QuicConnect, &format!("{err:#}"));
+                            warn!(%err, kind = ?diag.kind, "connect failed");
                             if !net_cfg.auto_reconnect {
+                                if let Ok(mut s) = net_status.lock() {
+                                    *s = diag.format_for_title();
+                                }
+                                eprintln!("{}", diag.to_stderr_line());
                                 net_stop.store(true, Ordering::Relaxed);
                                 break;
                             }
                             if let Ok(mut s) = net_status.lock() {
-                                *s = format!("重连倒计时 {backoff_secs}秒...");
+                                *s = format!("{} · {backoff_secs}秒后重连", diag.format_for_title());
+                            }
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(10);
+                            continue;
+                        }
+                        Err(_) => {
+                            let diag = classify_error(
+                                ConnectStage::QuicConnect,
+                                "QUIC handshake timed out after 12s",
+                            );
+                            warn!(kind = ?diag.kind, "connect timed out");
+                            if !net_cfg.auto_reconnect {
+                                if let Ok(mut s) = net_status.lock() {
+                                    *s = diag.format_for_title();
+                                }
+                                eprintln!("{}", diag.to_stderr_line());
+                                net_stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            if let Ok(mut s) = net_status.lock() {
+                                *s = format!("{} · {backoff_secs}秒后重连", diag.format_for_title());
                             }
                             tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                             backoff_secs = (backoff_secs * 2).min(10);
@@ -390,14 +455,30 @@ pub fn run_remote_desktop_gui(
                         }
                     };
 
+                    let quic_connect_ms = connect_t0.elapsed().as_millis() as u64;
                     let initial_path = inspect_active_path(&conn);
-                    info!(path = %initial_path, "connected to remote meshdesk peer");
+                    info!(
+                        path = %initial_path,
+                        quic_connect_ms,
+                        "connected to remote meshdesk peer"
+                    );
 
-                    let Ok((mut ctrl_send, mut ctrl_recv)) = conn.open_bi().await else {
-                        continue;
+                    let (mut ctrl_send, mut ctrl_recv) = match conn.open_bi().await {
+                        Ok(streams) => streams,
+                        Err(err) => {
+                            let diag = classify_error(ConnectStage::ControlStream, &format!("{err:#}"));
+                            warn!(%err, kind = ?diag.kind, "failed to open control stream");
+                            if let Ok(mut s) = net_status.lock() {
+                                *s = format!("{} · {backoff_secs}秒后重连", diag.format_for_title());
+                            }
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(10);
+                            continue;
+                        }
                     };
 
-                    if write_frame(
+                    let auth_t0 = Instant::now();
+                    if let Err(err) = write_frame(
                         &mut ctrl_send,
                         &ControlMessage::StartStream {
                             max_width: net_cfg.max_width,
@@ -408,10 +489,22 @@ pub fn run_remote_desktop_gui(
                         },
                     )
                     .await
-                    .is_err()
                     {
+                        let diag = classify_error(ConnectStage::ControlStream, &format!("{err:#}"));
+                        warn!(%err, kind = ?diag.kind, "failed to send StartStream");
+                        if let Ok(mut s) = net_status.lock() {
+                            *s = format!("{} · {backoff_secs}秒后重连", diag.format_for_title());
+                        }
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(10);
                         continue;
                     }
+                    let stage_timings = Arc::new(Mutex::new(StageTimings {
+                        relay_online_ms,
+                        quic_connect_ms: Some(quic_connect_ms),
+                        auth_stream_info_ms: None,
+                        first_frame_ms: None,
+                    }));
 
                     net_dec_reset.store(true, Ordering::Relaxed);
                     net_auto_muted.store(false, Ordering::Relaxed);
@@ -421,10 +514,13 @@ pub fn run_remote_desktop_gui(
                     );
                     let session_ended = Arc::new(AtomicBool::new(false));
                     let auth_failed = Arc::new(AtomicBool::new(false));
+                    let auth_error: Arc<Mutex<Option<DiagnosedError>>> = Arc::new(Mutex::new(None));
                     let monitor_label = Arc::new(Mutex::new(format!("屏#{}", net_cfg.monitor)));
 
                     let recv_ended = Arc::clone(&session_ended);
                     let recv_auth_failed = Arc::clone(&auth_failed);
+                    let recv_auth_error = Arc::clone(&auth_error);
+                    let recv_timings = Arc::clone(&stage_timings);
                     let recv_status = Arc::clone(&net_status);
                     let recv_clip = Arc::clone(&net_clip);
                     let recv_mon = Arc::clone(&monitor_label);
@@ -435,9 +531,13 @@ pub fn run_remote_desktop_gui(
                         {
                             match msg {
                                 ControlMessage::AuthFailed { reason } => {
-                                    warn!(%reason, "remote host rejected session authentication");
+                                    let diag = classify_error(ConnectStage::Authenticate, &reason);
+                                    warn!(%reason, kind = ?diag.kind, "remote host rejected session");
                                     if let Ok(mut s) = recv_status.lock() {
-                                        *s = format!("认证失败：{reason}");
+                                        *s = diag.format_for_title();
+                                    }
+                                    if let Ok(mut slot) = recv_auth_error.lock() {
+                                        *slot = Some(diag);
                                     }
                                     recv_auth_failed.store(true, Ordering::Relaxed);
                                     break;
@@ -451,6 +551,11 @@ pub fn run_remote_desktop_gui(
                                     monitor_count,
                                     ..
                                 } => {
+                                    if let Ok(mut t) = recv_timings.lock()
+                                        && t.auth_stream_info_ms.is_none()
+                                    {
+                                        t.auth_stream_info_ms = Some(auth_t0.elapsed().as_millis() as u64);
+                                    }
                                     info!(
                                         width,
                                         height,
@@ -481,6 +586,7 @@ pub fn run_remote_desktop_gui(
                     let rx_ended = Arc::clone(&session_ended);
                     let rx_stop = Arc::clone(&net_stop);
                     let rx_encoded = Arc::clone(&net_encoded);
+                    let rx_timings = Arc::clone(&stage_timings);
                     let latest_frame_id = Arc::new(AtomicU64::new(0));
                     let video_rx_sem = Arc::new(Semaphore::new(4));
                     let video_rx_task = tokio::spawn(async move {
@@ -494,12 +600,25 @@ pub fn run_remote_desktop_gui(
                             };
                             let slot_ref = Arc::clone(&rx_encoded);
                             let latest_ref = Arc::clone(&latest_frame_id);
+                            let timings_ref = Arc::clone(&rx_timings);
+                            let path_conn = rx_conn.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 match read_video_frame(&mut uni).await {
                                     Ok((header, payload)) => {
                                         let prev =
                                             latest_ref.fetch_max(header.frame_id, Ordering::Relaxed);
+                                        if prev == 0
+                                            && let Ok(mut t) = timings_ref.lock()
+                                            && t.first_frame_ms.is_none()
+                                        {
+                                            t.first_frame_ms = Some(auth_t0.elapsed().as_millis() as u64);
+                                            let path_snap = inspect_active_path(&path_conn);
+                                            info!(
+                                                timings = %t.format_summary(&path_snap.kind.to_string()),
+                                                "first remote video frame arrived"
+                                            );
+                                        }
                                         if header.frame_id > prev {
                                             slot_ref.push(RawEncodedVideo { header, payload });
                                         }
@@ -674,7 +793,18 @@ pub fn run_remote_desktop_gui(
                     }
 
                     if auth_failed.load(Ordering::Relaxed) {
-                        eprintln!("Authentication failed: check --access-token / meshdesk.toml");
+                        let diag = auth_error
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                            .unwrap_or_else(|| {
+                                classify_error(
+                                    ConnectStage::Authenticate,
+                                    "authentication failed",
+                                )
+                            });
+                        eprintln!("{}", diag.to_stderr_line());
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
                         net_stop.store(true, Ordering::Relaxed);
                         break;
                     }

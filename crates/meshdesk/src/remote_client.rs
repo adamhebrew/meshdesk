@@ -186,6 +186,7 @@ impl ProbeSession for IrohProbeSession {
                         path: inspect_active_path(&self.conn),
                         host_note,
                     }),
+                    Some(ControlMessage::AuthFailed { reason }) => bail!("远端拒绝：{reason}"),
                     Some(other) => bail!("收到非预期探测响应：{other:?}"),
                     None => bail!("远端已关闭探测通道"),
                 }
@@ -823,6 +824,61 @@ mod tests {
         assert_eq!(single.payload, "oneshot");
 
         h.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loopback_allowlist_denial_surfaces_structured_reason() -> Result<()> {
+        let unique = format!("meshdesk-allowlist-{}-{}", std::process::id(), now_us());
+        let temp_root = std::env::temp_dir().join(unique);
+        let host_dir = temp_root.join("host-shared");
+        tokio::fs::create_dir_all(&host_dir).await?;
+
+        let host_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await?;
+        let host_addr = host_ep.addr();
+        let only_allowed = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
+        let host_cfg = HostRuntimeConfig {
+            allow_peers: Arc::new(HashSet::from([only_allowed])),
+            access_token: None,
+            transfer_dir: Arc::new(host_dir),
+            enable_file_transfer: false,
+            max_upload_file_mb: 64,
+            max_transfer_dir_mb: 128,
+            allow_input: false,
+            enable_clipboard: false,
+            enable_audio: false,
+            default_monitor: 0,
+            default_bitrate_kbps: 2000,
+        };
+        let router = spawn_host_router(host_ep, Arc::new(RwLock::new(host_cfg)));
+
+        let client_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let client = IrohRemoteClient::new(client_ep.clone());
+        let target = PeerTarget {
+            addr: host_addr,
+            access_token: None,
+            timeout: Some(Duration::from_secs(5)),
+        };
+
+        let err = client
+            .ping_once(&target, "allowlist-check")
+            .await
+            .expect_err("unlisted peer must be rejected");
+        assert!(
+            err.to_string().contains("peer not in allowlist"),
+            "unexpected error: {err}"
+        );
+
+        client_ep.close().await;
+        let _ = router.shutdown().await;
+        let _ = tokio::fs::remove_dir_all(&temp_root).await;
         Ok(())
     }
 }

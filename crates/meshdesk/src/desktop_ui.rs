@@ -1,6 +1,7 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -14,6 +15,7 @@ use tokio::runtime::Handle;
 use tracing::{info, warn};
 
 use crate::autostart::{describe_uninstall_targets, uninstall_and_clean_all};
+use crate::connect_diag::{DiagnosedError, parse_child_stderr_error};
 use crate::console_state::{ConsoleState, DeviceDraft, FileRow, format_bytes};
 use crate::console_tasks::{
     ConsoleTaskCoordinator, MAX_TRANSFER_HISTORY, ProbeOutcome, RemoteFilesState, RepaintHook,
@@ -569,6 +571,9 @@ struct MeshDeskApp {
     confirm_uninstall_all: bool,
     uninstall_busy: bool,
     toml_preview: String,
+    session_err_tx: std_mpsc::Sender<(String, DiagnosedError)>,
+    session_err_rx: std_mpsc::Receiver<(String, DiagnosedError)>,
+    last_session_error: Option<(String, DiagnosedError)>,
 }
 
 impl MeshDeskApp {
@@ -595,6 +600,7 @@ impl MeshDeskApp {
         let tasks = ConsoleTaskCoordinator::new(init.rt_handle, remote_client);
         tasks.refresh_monitors_async(None);
         tasks.refresh_autostart_async(None);
+        let (session_err_tx, session_err_rx) = std_mpsc::channel();
 
         Self {
             state,
@@ -626,6 +632,9 @@ impl MeshDeskApp {
             confirm_uninstall_all: false,
             uninstall_busy: false,
             toml_preview,
+            session_err_tx,
+            session_err_rx,
+            last_session_error: None,
         }
     }
 
@@ -701,7 +710,13 @@ impl MeshDeskApp {
         }
     }
 
-    fn launch_remote_desktop(&mut self, override_target: Option<&str>, force_view_only: bool) {
+    fn launch_remote_desktop(
+        &mut self,
+        ctx: &egui::Context,
+        override_target: Option<&str>,
+        force_view_only: bool,
+    ) {
+        self.last_session_error = None;
         let (target, spec) = match self
             .state
             .build_session_spec(override_target, force_view_only)
@@ -714,11 +729,28 @@ impl MeshDeskApp {
         };
 
         match spec.spawn_child_window() {
-            Ok(pid) => {
+            Ok(mut child) => {
+                let pid = child.id();
                 info!(pid, %target, "launched native remote desktop window via session spec");
                 if let Some(rendered) = self.state.touch_device_connected(&target) {
                     self.toml_preview = truncate_utf8(rendered, 65536);
                 }
+                let err_tx = self.session_err_tx.clone();
+                let repaint = repaint_hook(ctx);
+                let watch_target = target.clone();
+                let _ = std::thread::Builder::new()
+                    .name("meshdesk-session-watch".to_string())
+                    .spawn(move || {
+                        let mut stderr_buf = String::new();
+                        if let Some(mut stderr) = child.stderr.take() {
+                            let _ = stderr.read_to_string(&mut stderr_buf);
+                        }
+                        let exit_code = child.wait().ok().and_then(|s| s.code());
+                        if let Some(diag) = parse_child_stderr_error(&stderr_buf, exit_code) {
+                            let _ = err_tx.send((watch_target, diag));
+                            repaint();
+                        }
+                    });
                 let mode_tag = if spec.view_only {
                     "仅观看"
                 } else {
@@ -798,6 +830,10 @@ impl MeshDeskApp {
         }
         for (msg, is_err) in report.notices {
             self.set_notice(msg, is_err);
+        }
+        while let Ok((target, diag)) = self.session_err_rx.try_recv() {
+            self.set_notice(diag.format_for_banner(), true);
+            self.last_session_error = Some((target, diag));
         }
     }
 
@@ -1193,9 +1229,9 @@ impl MeshDeskApp {
                     .clicked();
 
                 if enter_pressed || connect_clicked {
-                    self.launch_remote_desktop(None, false);
+                    self.launch_remote_desktop(ctx, None, false);
                 } else if view_clicked {
-                    self.launch_remote_desktop(None, true);
+                    self.launch_remote_desktop(ctx, None, true);
                 }
             });
 
@@ -1402,7 +1438,7 @@ impl MeshDeskApp {
                 self.state.refresh_local_storage_stats();
                 self.trigger_list_files(ctx, Some(&peer));
             } else {
-                self.launch_remote_desktop(Some(&peer), view_only);
+                self.launch_remote_desktop(ctx, Some(&peer), view_only);
             }
         }
 
@@ -1739,7 +1775,7 @@ impl MeshDeskApp {
             match act {
                 DeviceAction::Connect(peer, view_only) => {
                     self.state.draft.quick_target = peer.clone();
-                    self.launch_remote_desktop(Some(&peer), view_only);
+                    self.launch_remote_desktop(ctx, Some(&peer), view_only);
                 }
                 DeviceAction::Ping(peer) => {
                     self.state.draft.quick_target = peer.clone();
@@ -2960,6 +2996,65 @@ impl eframe::App for MeshDeskApp {
                     .inner_margin(egui::Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| {
+                // Persistent Session Failure Diagnostic Banner
+                let mut dismiss_session_err = false;
+                if let Some((target, diag)) = &self.last_session_error {
+                    egui::Frame::group(ui.style())
+                        .fill(palette.danger_soft)
+                        .stroke(egui::Stroke::new(1.0_f32, palette.danger))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                pill_badge(
+                                    ui,
+                                    &format!("连接失败 · {}", diag.stage.label_zh()),
+                                    palette.danger,
+                                    egui::Color32::WHITE,
+                                );
+                                ui.label(
+                                    egui::RichText::new(&diag.summary)
+                                        .color(palette.danger_text)
+                                        .strong()
+                                        .size(13.0),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("({})", short_id(target)))
+                                        .monospace()
+                                        .color(palette.text_muted)
+                                        .size(11.5),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("关闭").clicked() {
+                                            dismiss_session_err = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!("排查建议：{}", diag.action_hint))
+                                    .color(palette.text_primary)
+                                    .size(12.0),
+                            );
+                            if !diag.raw_detail.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!("诊断详情：{}", diag.raw_detail))
+                                        .monospace()
+                                        .color(palette.text_muted)
+                                        .size(11.0),
+                                );
+                            }
+                        });
+                    ui.add_space(8.0);
+                }
+                if dismiss_session_err {
+                    self.last_session_error = None;
+                }
+
                 // Persistent Dirty / Restart-Required banners
                 if self.state.dirty() {
                     egui::Frame::group(ui.style())
