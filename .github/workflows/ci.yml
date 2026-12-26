@@ -21,7 +21,7 @@ jobs:
       - name: Install Linux audio/display build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libx11-dev libxdo-dev libdbus-1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libasound2-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev libx11-dev libxdo-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev clang libgbm-dev libdrm-dev pkg-config
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

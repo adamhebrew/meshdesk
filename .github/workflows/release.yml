@@ -217,7 +217,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: release-files
-        run: sha256sum * > SHA256SUMS.txt
+        run: sha256sum -- * > SHA256SUMS.txt
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
