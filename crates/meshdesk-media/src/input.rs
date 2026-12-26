@@ -1,8 +1,252 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use meshdesk_proto::{InputEvent, KeyCode, MouseButtonKind};
+use meshdesk_proto::{InputEvent, KeyCode, MouseButtonKind, PlatformOs};
+
+/// 跨平台键位映射模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeymapMode {
+    /// 智能模式：Windows/Linux ↔ macOS 互控时自动互换 `Control ↔ Meta(Cmd)`，同平台直通。
+    #[default]
+    Smart,
+    /// 直通模式：不做修饰键互换，所有按键 1:1 透传。
+    Raw,
+}
+
+impl KeymapMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Smart => Self::Raw,
+            Self::Raw => Self::Smart,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Smart => "智能键位",
+            Self::Raw => "直通键位",
+        }
+    }
+}
+
+/// Windows ↔ macOS 四象限修饰键映射器。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrossPlatformKeyMapper {
+    client_os: PlatformOs,
+    host_os: PlatformOs,
+    mode: KeymapMode,
+}
+
+impl CrossPlatformKeyMapper {
+    pub fn new(client_os: PlatformOs, host_os: PlatformOs, mode: KeymapMode) -> Self {
+        Self {
+            client_os,
+            host_os,
+            mode,
+        }
+    }
+
+    /// 是否处于 macOS 与非 macOS（Windows/Linux）跨平台互控场景。
+    pub fn is_cross_macos_pair(&self) -> bool {
+        matches!(
+            (self.client_os, self.host_os),
+            (PlatformOs::Macos, PlatformOs::Windows | PlatformOs::Linux)
+                | (PlatformOs::Windows | PlatformOs::Linux, PlatformOs::Macos)
+        )
+    }
+
+    pub fn client_os(&self) -> PlatformOs {
+        self.client_os
+    }
+
+    pub fn host_os(&self) -> PlatformOs {
+        self.host_os
+    }
+
+    /// 是否实际启用了 Control ↔ Meta 互换。
+    pub fn swaps_ctrl_meta(&self) -> bool {
+        self.mode == KeymapMode::Smart && self.is_cross_macos_pair()
+    }
+
+    /// 将主控端按键映射为目标被控端按键。
+    pub fn map_key(&self, key: KeyCode) -> KeyCode {
+        if !self.swaps_ctrl_meta() {
+            return key;
+        }
+        match key {
+            KeyCode::Control => KeyCode::Meta,
+            KeyCode::Meta => KeyCode::Control,
+            other => other,
+        }
+    }
+}
+
+/// 将主控端 framebuffer 内的像素坐标精确归一化到 `[0.0, 1.0]`（覆盖 `[0, width-1]` 全范围并防御 NaN/Inf）。
+pub fn normalize_window_cursor(mx: f32, my: f32, buf_w: usize, buf_h: usize) -> (f32, f32) {
+    let denom_x = buf_w.saturating_sub(1).max(1) as f32;
+    let denom_y = buf_h.saturating_sub(1).max(1) as f32;
+    let nx = if mx.is_finite() {
+        (mx / denom_x).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ny = if my.is_finite() {
+        (my / denom_y).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (nx, ny)
+}
+
+/// 高频鼠标移动合并器：
+/// - 限制 `MouseMove` 发送频率（默认 18ms ≈ 55Hz）与微抖动死区，防止控制队列积压；
+/// - 在点击/松开/滚轮前调用 `flush_pending()` 强制刷出最新坐标，确保拖拽与点击像素级准确。
+#[derive(Debug, Clone)]
+pub struct MouseCoalescer {
+    min_interval: Duration,
+    epsilon: f32,
+    last_sent: Option<(f32, f32)>,
+    last_sent_at: Option<Instant>,
+    pending: Option<(f32, f32)>,
+}
+
+impl Default for MouseCoalescer {
+    fn default() -> Self {
+        Self::new(Duration::from_millis(18), 0.0008)
+    }
+}
+
+impl MouseCoalescer {
+    pub fn new(min_interval: Duration, epsilon: f32) -> Self {
+        Self {
+            min_interval,
+            epsilon,
+            last_sent: None,
+            last_sent_at: None,
+            pending: None,
+        }
+    }
+
+    fn differs(&self, x: f32, y: f32) -> bool {
+        match self.last_sent {
+            Some((px, py)) => (x - px).abs() > self.epsilon || (y - py).abs() > self.epsilon,
+            None => true,
+        }
+    }
+
+    /// 输入最新归一化坐标：满足间隔或首次移动时立即返回待发坐标，否则暂存等待合并。
+    pub fn on_move(&mut self, x: f32, y: f32, now: Instant) -> Option<(f32, f32)> {
+        let nx = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else {
+            return None;
+        };
+        let ny = if y.is_finite() {
+            y.clamp(0.0, 1.0)
+        } else {
+            return None;
+        };
+        if !self.differs(nx, ny) {
+            return None;
+        }
+        let interval_ready = self
+            .last_sent_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.min_interval);
+        if interval_ready {
+            self.last_sent = Some((nx, ny));
+            self.last_sent_at = Some(now);
+            self.pending = None;
+            Some((nx, ny))
+        } else {
+            self.pending = Some((nx, ny));
+            None
+        }
+    }
+
+    /// 在鼠标按下/松开或滚轮事件前调用，确保挂起的最新坐标先于按键发出。
+    pub fn flush_pending(&mut self, now: Instant) -> Option<(f32, f32)> {
+        let (nx, ny) = self.pending.take()?;
+        if !self.differs(nx, ny) {
+            return None;
+        }
+        self.last_sent = Some((nx, ny));
+        self.last_sent_at = Some(now);
+        Some((nx, ny))
+    }
+
+    /// 窗口失焦或切屏时重置状态。
+    pub fn reset(&mut self) {
+        self.last_sent = None;
+        self.last_sent_at = None;
+        self.pending = None;
+    }
+}
+
+/// 跨平台滚轮归一化器（小数残差累加 + 方向统一 + 防滚飞限幅）。
+/// - `minifb` 向上滚动返回正 `sy`，而 `enigo 0.6` 约定 `scroll(n, Axis::Vertical)` 负值向上、正值向下；
+/// - macOS 触控板/鼠标高频率细粒度增量通过缩放与残差累加避免慢滚丢失或快滚飞页。
+#[derive(Debug, Clone)]
+pub struct ScrollNormalizer {
+    acc_x: f32,
+    acc_y: f32,
+    max_step: i32,
+}
+
+impl Default for ScrollNormalizer {
+    fn default() -> Self {
+        Self {
+            acc_x: 0.0,
+            acc_y: 0.0,
+            max_step: 6,
+        }
+    }
+}
+
+impl ScrollNormalizer {
+    pub fn reset(&mut self) {
+        self.acc_x = 0.0;
+        self.acc_y = 0.0;
+    }
+
+    /// 将 `minifb::Window::get_scroll_wheel()` 原始增量转换为 `enigo::scroll` 整数步长。
+    pub fn normalize(
+        &mut self,
+        raw_dx: f32,
+        raw_dy: f32,
+        client_os: PlatformOs,
+        host_os: PlatformOs,
+    ) -> Option<(i32, i32)> {
+        if !raw_dx.is_finite() || !raw_dy.is_finite() {
+            return None;
+        }
+        let scale = match (client_os, host_os) {
+            // macOS 触控板事件频次高且增量大，向 Windows/Linux 转发时温和缩放防止滚飞
+            (PlatformOs::Macos, PlatformOs::Windows | PlatformOs::Linux) => 0.45,
+            (PlatformOs::Macos, PlatformOs::Macos) => 0.6,
+            // Windows 滚轮向 macOS 转发时适度放大，让逐格滚动手感自然
+            (PlatformOs::Windows | PlatformOs::Linux, PlatformOs::Macos) => 1.5,
+            _ => 1.0,
+        };
+        // minifb 向上为正、enigo 垂直向上为负，统一翻转 Y 轴符号
+        self.acc_x += raw_dx * scale;
+        self.acc_y += -raw_dy * scale;
+
+        let out_x = self.acc_x.trunc() as i32;
+        let out_y = self.acc_y.trunc() as i32;
+        self.acc_x -= out_x as f32;
+        self.acc_y -= out_y as f32;
+
+        let clamped_x = out_x.clamp(-self.max_step, self.max_step);
+        let clamped_y = out_y.clamp(-self.max_step, self.max_step);
+        if clamped_x == 0 && clamped_y == 0 {
+            None
+        } else {
+            Some((clamped_x, clamped_y))
+        }
+    }
+}
 
 /// 活动显示器的虚拟桌面坐标边界（含多屏原点偏移与 DPI 缩放系数）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -303,5 +547,119 @@ mod tests {
         let (b2, k2) = tracker.drain_held();
         assert!(b2.is_empty());
         assert!(k2.is_empty());
+    }
+
+    #[test]
+    fn cross_platform_key_mapper_handles_all_four_quadrants_and_raw_mode() {
+        let mac_to_win = CrossPlatformKeyMapper::new(
+            PlatformOs::Macos,
+            PlatformOs::Windows,
+            KeymapMode::Smart,
+        );
+        assert!(mac_to_win.swaps_ctrl_meta());
+        assert_eq!(mac_to_win.map_key(KeyCode::Meta), KeyCode::Control);
+        assert_eq!(mac_to_win.map_key(KeyCode::Control), KeyCode::Meta);
+        assert_eq!(mac_to_win.map_key(KeyCode::Alt), KeyCode::Alt);
+        assert_eq!(mac_to_win.map_key(KeyCode::Char('c')), KeyCode::Char('c'));
+
+        let win_to_mac = CrossPlatformKeyMapper::new(
+            PlatformOs::Windows,
+            PlatformOs::Macos,
+            KeymapMode::Smart,
+        );
+        assert!(win_to_mac.swaps_ctrl_meta());
+        assert_eq!(win_to_mac.map_key(KeyCode::Control), KeyCode::Meta);
+        assert_eq!(win_to_mac.map_key(KeyCode::Meta), KeyCode::Control);
+
+        let win_to_win = CrossPlatformKeyMapper::new(
+            PlatformOs::Windows,
+            PlatformOs::Windows,
+            KeymapMode::Smart,
+        );
+        assert!(!win_to_win.swaps_ctrl_meta());
+        assert_eq!(win_to_win.map_key(KeyCode::Control), KeyCode::Control);
+
+        let mac_to_mac = CrossPlatformKeyMapper::new(
+            PlatformOs::Macos,
+            PlatformOs::Macos,
+            KeymapMode::Smart,
+        );
+        assert!(!mac_to_mac.swaps_ctrl_meta());
+        assert_eq!(mac_to_mac.map_key(KeyCode::Meta), KeyCode::Meta);
+
+        let raw = CrossPlatformKeyMapper::new(
+            PlatformOs::Macos,
+            PlatformOs::Windows,
+            KeymapMode::Raw,
+        );
+        assert!(!raw.swaps_ctrl_meta());
+        assert_eq!(raw.map_key(KeyCode::Meta), KeyCode::Meta);
+        assert_eq!(raw.map_key(KeyCode::Control), KeyCode::Control);
+    }
+
+    #[test]
+    fn mouse_coalescer_throttles_moves_and_flushes_before_click() {
+        let mut coalescer = MouseCoalescer::new(Duration::from_millis(20), 0.001);
+        let t0 = Instant::now();
+
+        assert_eq!(coalescer.on_move(0.1, 0.1, t0), Some((0.1, 0.1)));
+        assert_eq!(
+            coalescer.on_move(0.1004, 0.1002, t0 + Duration::from_millis(5)),
+            None
+        );
+        assert_eq!(
+            coalescer.on_move(0.3, 0.4, t0 + Duration::from_millis(5)),
+            None
+        );
+        assert_eq!(
+            coalescer.on_move(0.5, 0.6, t0 + Duration::from_millis(10)),
+            None
+        );
+        assert_eq!(
+            coalescer.flush_pending(t0 + Duration::from_millis(12)),
+            Some((0.5, 0.6))
+        );
+        assert_eq!(
+            coalescer.flush_pending(t0 + Duration::from_millis(13)),
+            None
+        );
+        assert_eq!(
+            coalescer.on_move(0.8, 0.9, t0 + Duration::from_millis(35)),
+            Some((0.8, 0.9))
+        );
+    }
+
+    #[test]
+    fn scroll_normalizer_accumulates_fractional_deltas_and_clamps_spikes() {
+        let mut norm = ScrollNormalizer::default();
+        assert_eq!(
+            norm.normalize(0.0, 1.0, PlatformOs::Macos, PlatformOs::Windows),
+            None
+        );
+        assert_eq!(
+            norm.normalize(0.0, 1.0, PlatformOs::Macos, PlatformOs::Windows),
+            None
+        );
+        assert_eq!(
+            norm.normalize(0.0, 1.0, PlatformOs::Macos, PlatformOs::Windows),
+            Some((0, -1))
+        );
+        assert_eq!(
+            norm.normalize(0.0, -50.0, PlatformOs::Windows, PlatformOs::Windows),
+            Some((0, 6))
+        );
+    }
+
+    #[test]
+    fn normalize_window_cursor_reaches_exact_edges() {
+        assert_eq!(normalize_window_cursor(0.0, 0.0, 1920, 1080), (0.0, 0.0));
+        assert_eq!(
+            normalize_window_cursor(1919.0, 1079.0, 1920, 1080),
+            (1.0, 1.0)
+        );
+        assert_eq!(
+            normalize_window_cursor(f32::NAN, -5.0, 1920, 1080),
+            (0.0, 0.0)
+        );
     }
 }

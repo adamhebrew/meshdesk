@@ -17,11 +17,15 @@ use meshdesk_media::{
         WatchdogAction,
     },
     freshness::FreshnessSlot,
+    input::{
+        CrossPlatformKeyMapper, KeymapMode, MouseCoalescer, ScrollNormalizer,
+        normalize_window_cursor,
+    },
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioStartRequest, AudioStartResponse,
-    ControlMessage, InputEvent, KeyCode, MouseButtonKind, VideoFrameHeader, read_audio_frame,
-    read_frame, read_video_frame, write_frame,
+    ControlMessage, InputEvent, KeyCode, MouseButtonKind, PlatformOs, VideoFrameHeader,
+    read_audio_frame, read_frame, read_video_frame, write_frame,
 };
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
@@ -135,33 +139,62 @@ fn save_screenshot_bmp(
     Ok(filename)
 }
 
-/// 切入仅观看模式时自动释放所有已按下的鼠标与键盘键，避免被控端卡键。
-fn release_all_inputs(
-    last_buttons: &mut [bool; 3],
-    last_keys: &mut HashSet<Key>,
-    ctrl_tx: &mpsc::Sender<ControlMessage>,
-) {
-    let kinds = [
-        MouseButtonKind::Left,
-        MouseButtonKind::Right,
-        MouseButtonKind::Middle,
-    ];
-    for (idx, kind) in kinds.iter().enumerate() {
-        if last_buttons[idx] {
-            last_buttons[idx] = false;
-            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseButton {
-                button: *kind,
-                pressed: false,
-            }));
-        }
+/// 本地远控热键修饰键：macOS 使用右 Option（MacBook 无右 Ctrl），Windows/Linux 使用右 Ctrl。
+fn is_hotkey_modifier_down(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        window.is_key_down(Key::RightAlt)
     }
-    for key in last_keys.drain() {
-        if let Some(code) = map_minifb_key(key) {
-            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::Key {
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.is_key_down(Key::RightCtrl)
+    }
+}
+
+fn hotkey_modifier_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "右Option"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "右Ctrl"
+    }
+}
+
+#[derive(Default)]
+struct ClientInputState {
+    mouse: MouseCoalescer,
+    scroll: ScrollNormalizer,
+    buttons: [bool; 3],
+    pressed_remote_keys: HashSet<KeyCode>,
+}
+
+impl ClientInputState {
+    /// 切入仅观看模式、窗口失焦或切换键位模式时自动释放所有已按下的远端键鼠，避免被控端卡键。
+    fn release_all(&mut self, prio_tx: &mpsc::Sender<ControlMessage>) {
+        let kinds = [
+            MouseButtonKind::Left,
+            MouseButtonKind::Right,
+            MouseButtonKind::Middle,
+        ];
+        for (idx, kind) in kinds.iter().enumerate() {
+            if self.buttons[idx] {
+                self.buttons[idx] = false;
+                let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::MouseButton {
+                    button: *kind,
+                    pressed: false,
+                }));
+            }
+        }
+        for code in self.pressed_remote_keys.drain() {
+            let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::Key {
                 key: code,
                 pressed: false,
             }));
         }
+        self.mouse.reset();
+        self.scroll.reset();
     }
 }
 
@@ -183,6 +216,7 @@ pub fn run_remote_desktop_gui(
     let app_epoch = Instant::now();
     let last_user_input_ms = Arc::new(AtomicU64::new(0));
     let status_text = Arc::new(Mutex::new("正在连接...".to_string()));
+    let remote_host_os = Arc::new(Mutex::new(PlatformOs::Unknown));
     let shared_notice: Arc<Mutex<Option<(String, Instant)>>> = Arc::new(Mutex::new(None));
     let live_fps = Arc::new(AtomicU32::new(0));
     let clipboard_state = ClipboardState::shared();
@@ -298,6 +332,7 @@ pub fn run_remote_desktop_gui(
     let net_stop = Arc::clone(&stop_flag);
     let net_encoded = Arc::clone(&encoded_slot);
     let net_status = Arc::clone(&status_text);
+    let net_host_os = Arc::clone(&remote_host_os);
     let net_notice = Arc::clone(&shared_notice);
     let net_fps = Arc::clone(&live_fps);
     let net_clip = Arc::clone(&clipboard_state);
@@ -541,6 +576,7 @@ pub fn run_remote_desktop_gui(
                     let recv_auth_error = Arc::clone(&auth_error);
                     let recv_timings = Arc::clone(&stage_timings);
                     let recv_status = Arc::clone(&net_status);
+                    let recv_host_os = Arc::clone(&net_host_os);
                     let recv_clip = Arc::clone(&net_clip);
                     let recv_mon = Arc::clone(&monitor_label);
                     let clip_enabled = net_cfg.enable_clipboard;
@@ -568,12 +604,18 @@ pub fn run_remote_desktop_gui(
                                     codec,
                                     monitor_index,
                                     monitor_count,
+                                    host_os,
                                     ..
                                 } => {
                                     if let Ok(mut t) = recv_timings.lock()
                                         && t.auth_stream_info_ms.is_none()
                                     {
                                         t.auth_stream_info_ms = Some(auth_t0.elapsed().as_millis() as u64);
+                                    }
+                                    if host_os != PlatformOs::Unknown
+                                        && let Ok(mut os_slot) = recv_host_os.lock()
+                                    {
+                                        *os_slot = host_os;
                                     }
                                     info!(
                                         width,
@@ -582,6 +624,7 @@ pub fn run_remote_desktop_gui(
                                         %codec,
                                         monitor_index,
                                         monitor_count,
+                                        ?host_os,
                                         "stream info updated"
                                     );
                                     if let Ok(mut m) = recv_mon.lock() {
@@ -958,10 +1001,12 @@ pub fn run_remote_desktop_gui(
     // 按远控目标帧率限制本地窗口刷新率，避免无意义 60Hz 空转消耗 CPU
     window.set_target_fps((cfg.fps as usize).clamp(15, 60));
 
+    let client_os = PlatformOs::current();
+    let mut keymap_mode = KeymapMode::Smart;
+    let mut last_host_os = PlatformOs::Unknown;
     let mut view_only = cfg.view_only;
-    let mut last_mouse: Option<(f32, f32)> = None;
-    let mut last_buttons = [false; 3];
-    let mut last_keys: HashSet<Key> = HashSet::new();
+    let mut input_state = ClientInputState::default();
+    let mut was_active = true;
     let mut last_hotkey_time = Instant::now() - Duration::from_secs(1);
     let mut flash_notice: Option<(String, Instant)> = None;
 
@@ -969,7 +1014,18 @@ pub fn run_remote_desktop_gui(
     let mut fps_timer = Instant::now();
 
     while window.is_open() && !stop_flag.load(Ordering::Relaxed) {
-        if window.is_key_down(Key::RightCtrl) {
+        let host_os = remote_host_os
+            .lock()
+            .map(|os| *os)
+            .unwrap_or(PlatformOs::Unknown);
+        if host_os != last_host_os {
+            input_state.release_all(&prio_tx);
+            last_host_os = host_os;
+        }
+        let mapper = CrossPlatformKeyMapper::new(client_os, host_os, keymap_mode);
+
+        let hotkey_mod = is_hotkey_modifier_down(&window);
+        if hotkey_mod {
             if window.is_key_down(Key::Escape) {
                 break;
             }
@@ -988,15 +1044,22 @@ pub fn run_remote_desktop_gui(
 
                 if let Some(idx) = switch_mon {
                     let _ = prio_tx.try_send(ControlMessage::SwitchMonitor { monitor_index: idx });
+                    input_state.mouse.reset();
                     last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::R) {
                     let _ = prio_tx.try_send(ControlMessage::RequestKeyframe);
                     flash_notice = Some(("已刷新关键帧".to_string(), Instant::now()));
                     last_hotkey_time = Instant::now();
+                } else if window.is_key_down(Key::K) {
+                    input_state.release_all(&prio_tx);
+                    keymap_mode = keymap_mode.toggle();
+                    info!(?keymap_mode, ?client_os, ?host_os, "toggled keymap mode");
+                    flash_notice = Some((keymap_mode.label_zh().to_string(), Instant::now()));
+                    last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::V) {
                     view_only = !view_only;
                     if view_only {
-                        release_all_inputs(&mut last_buttons, &mut last_keys, &ctrl_tx);
+                        input_state.release_all(&prio_tx);
                     }
                     info!(view_only, "toggled view-only mode");
                     flash_notice = Some((
@@ -1056,6 +1119,13 @@ pub fn run_remote_desktop_gui(
                 .unwrap_or_default();
             let dropped = encoded_slot.dropped_count() + display_slot.dropped_count();
             let mut badges = String::new();
+            let host_tag = host_os.short_label();
+            if !host_tag.is_empty() {
+                badges.push_str(&format!(" [{host_tag}]"));
+            }
+            if mapper.is_cross_macos_pair() {
+                badges.push_str(&format!(" [{}]", keymap_mode.label_zh()));
+            }
             if dual_mode {
                 badges.push_str(" [双端互控]");
             }
@@ -1084,8 +1154,9 @@ pub fn run_remote_desktop_gui(
             } else {
                 String::new()
             };
+            let hk = hotkey_modifier_label();
             window.set_title(&format!(
-                "MeshDesk · {width}×{height} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  右Ctrl: 1-4切屏 S截图 V仅观看 M静音 R关键帧 Esc退出"
+                "MeshDesk · {width}×{height} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 S截图 V仅观看 M静音 R关键帧 K键位 Esc退出"
             ));
         }
 
@@ -1093,15 +1164,20 @@ pub fn run_remote_desktop_gui(
             .update_with_buffer(&framebuffer, width, height)
             .context("failed to present framebuffer")?;
 
-        if !view_only && !window.is_key_down(Key::RightCtrl) {
+        let is_active = window.is_active();
+        if was_active && !is_active {
+            input_state.release_all(&prio_tx);
+        }
+        was_active = is_active;
+
+        if is_active && !view_only && !hotkey_mod {
             let sent_input = forward_window_inputs(
                 &window,
-                width,
-                height,
-                &mut last_mouse,
-                &mut last_buttons,
-                &mut last_keys,
+                (width, height),
+                &mut input_state,
+                mapper,
                 &ctrl_tx,
+                &prio_tx,
             );
             if sent_input {
                 last_user_input_ms.store(
@@ -1369,31 +1445,29 @@ pub async fn run_diagnostic_mode(job: DiagnosticJob) -> Result<()> {
 
 fn forward_window_inputs(
     window: &Window,
-    buf_w: usize,
-    buf_h: usize,
-    last_mouse: &mut Option<(f32, f32)>,
-    last_buttons: &mut [bool; 3],
-    last_keys: &mut HashSet<Key>,
+    buf_size: (usize, usize),
+    state: &mut ClientInputState,
+    mapper: CrossPlatformKeyMapper,
     ctrl_tx: &mpsc::Sender<ControlMessage>,
+    prio_tx: &mpsc::Sender<ControlMessage>,
 ) -> bool {
+    let now = Instant::now();
+    let (buf_w, buf_h) = buf_size;
     let mut sent = false;
+
+    // 1) 高频鼠标移动经 MouseCoalescer 节流合并后发往常规通道，避免拥塞控制流
     if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
-        let nx = (mx / (buf_w.max(1) as f32)).clamp(0.0, 1.0);
-        let ny = (my / (buf_h.max(1) as f32)).clamp(0.0, 1.0);
-        let moved = match *last_mouse {
-            Some((px, py)) => (nx - px).abs() > 0.0005 || (ny - py).abs() > 0.0005,
-            None => true,
-        };
-        if moved {
-            *last_mouse = Some((nx, ny));
+        let (nx, ny) = normalize_window_cursor(mx, my, buf_w, buf_h);
+        if let Some((sx, sy)) = state.mouse.on_move(nx, ny, now) {
             let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
-                x: nx,
-                y: ny,
+                x: sx,
+                y: sy,
             }));
             sent = true;
         }
     }
 
+    // 2) 离散点击/拖拽起止事件走高优先级 prio_tx，并在按键前强制 flush 挂起坐标确保点击零漂移
     let buttons = [
         (MouseButton::Left, MouseButtonKind::Left),
         (MouseButton::Right, MouseButtonKind::Right),
@@ -1401,9 +1475,15 @@ fn forward_window_inputs(
     ];
     for (idx, (mb, kind)) in buttons.iter().enumerate() {
         let down = window.get_mouse_down(*mb);
-        if down != last_buttons[idx] {
-            last_buttons[idx] = down;
-            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseButton {
+        if down != state.buttons[idx] {
+            if let Some((sx, sy)) = state.mouse.flush_pending(now) {
+                let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
+                    x: sx,
+                    y: sy,
+                }));
+            }
+            state.buttons[idx] = down;
+            let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::MouseButton {
                 button: *kind,
                 pressed: down,
             }));
@@ -1411,35 +1491,45 @@ fn forward_window_inputs(
         }
     }
 
-    if let Some((sx, sy)) = window.get_scroll_wheel() {
-        let dx = sx.round() as i32;
-        let dy = sy.round() as i32;
-        if dx != 0 || dy != 0 {
-            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseWheel { dx, dy }));
-            sent = true;
+    // 3) 跨平台滚轮归一化（小数累加 + 方向统一 + 防滚飞限幅）
+    if let Some((sx, sy)) = window.get_scroll_wheel()
+        && let Some((dx, dy)) =
+            state
+                .scroll
+                .normalize(sx, sy, mapper.client_os(), mapper.host_os())
+    {
+        if let Some((mx, my)) = state.mouse.flush_pending(now) {
+            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
+                x: mx,
+                y: my,
+            }));
         }
+        let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseWheel { dx, dy }));
+        sent = true;
     }
 
-    let current_keys: HashSet<Key> = window.get_keys().into_iter().collect();
-    for key in current_keys.difference(last_keys) {
-        if let Some(code) = map_minifb_key(*key) {
-            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::Key {
-                key: code,
-                pressed: true,
-            }));
-            sent = true;
-        }
+    // 4) 跨平台键盘映射（追踪实际发给被控端的 KeyCode 集合，离散按键走高优先级 prio_tx 杜绝卡键）
+    let current_remote_keys: HashSet<KeyCode> = window
+        .get_keys()
+        .into_iter()
+        .filter_map(map_minifb_key)
+        .map(|code| mapper.map_key(code))
+        .collect();
+    for code in current_remote_keys.difference(&state.pressed_remote_keys) {
+        let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::Key {
+            key: *code,
+            pressed: true,
+        }));
+        sent = true;
     }
-    for key in last_keys.difference(&current_keys) {
-        if let Some(code) = map_minifb_key(*key) {
-            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::Key {
-                key: code,
-                pressed: false,
-            }));
-            sent = true;
-        }
+    for code in state.pressed_remote_keys.difference(&current_remote_keys) {
+        let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::Key {
+            key: *code,
+            pressed: false,
+        }));
+        sent = true;
     }
-    *last_keys = current_keys;
+    state.pressed_remote_keys = current_remote_keys;
     sent
 }
 
@@ -1471,28 +1561,30 @@ fn map_minifb_key(key: Key) -> Option<KeyCode> {
         Key::X => KeyCode::Char('x'),
         Key::Y => KeyCode::Char('y'),
         Key::Z => KeyCode::Char('z'),
-        Key::Key0 => KeyCode::Char('0'),
-        Key::Key1 => KeyCode::Char('1'),
-        Key::Key2 => KeyCode::Char('2'),
-        Key::Key3 => KeyCode::Char('3'),
-        Key::Key4 => KeyCode::Char('4'),
-        Key::Key5 => KeyCode::Char('5'),
-        Key::Key6 => KeyCode::Char('6'),
-        Key::Key7 => KeyCode::Char('7'),
-        Key::Key8 => KeyCode::Char('8'),
-        Key::Key9 => KeyCode::Char('9'),
-        Key::Minus => KeyCode::Char('-'),
+        Key::Key0 | Key::NumPad0 => KeyCode::Char('0'),
+        Key::Key1 | Key::NumPad1 => KeyCode::Char('1'),
+        Key::Key2 | Key::NumPad2 => KeyCode::Char('2'),
+        Key::Key3 | Key::NumPad3 => KeyCode::Char('3'),
+        Key::Key4 | Key::NumPad4 => KeyCode::Char('4'),
+        Key::Key5 | Key::NumPad5 => KeyCode::Char('5'),
+        Key::Key6 | Key::NumPad6 => KeyCode::Char('6'),
+        Key::Key7 | Key::NumPad7 => KeyCode::Char('7'),
+        Key::Key8 | Key::NumPad8 => KeyCode::Char('8'),
+        Key::Key9 | Key::NumPad9 => KeyCode::Char('9'),
+        Key::Minus | Key::NumPadMinus => KeyCode::Char('-'),
         Key::Equal => KeyCode::Char('='),
+        Key::NumPadPlus => KeyCode::Char('+'),
+        Key::NumPadAsterisk => KeyCode::Char('*'),
         Key::LeftBracket => KeyCode::Char('['),
         Key::RightBracket => KeyCode::Char(']'),
         Key::Backslash => KeyCode::Char('\\'),
         Key::Semicolon => KeyCode::Char(';'),
         Key::Apostrophe => KeyCode::Char('\''),
         Key::Comma => KeyCode::Char(','),
-        Key::Period => KeyCode::Char('.'),
-        Key::Slash => KeyCode::Char('/'),
+        Key::Period | Key::NumPadDot => KeyCode::Char('.'),
+        Key::Slash | Key::NumPadSlash => KeyCode::Char('/'),
         Key::Backquote => KeyCode::Char('`'),
-        Key::Enter => KeyCode::Enter,
+        Key::Enter | Key::NumPadEnter => KeyCode::Enter,
         Key::Tab => KeyCode::Tab,
         Key::Backspace => KeyCode::Backspace,
         Key::Escape => KeyCode::Escape,

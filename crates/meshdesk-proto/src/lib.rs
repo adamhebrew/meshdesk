@@ -85,6 +85,49 @@ impl Crc32 {
     }
 }
 
+/// 节点操作系统类型（用于 Windows ↔ macOS 双向键鼠与滚轮自动适配）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformOs {
+    Windows,
+    Macos,
+    Linux,
+    #[default]
+    Unknown,
+}
+
+impl PlatformOs {
+    /// 返回当前编译目标对应的操作系统。
+    pub fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::Macos
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::Linux
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        {
+            Self::Unknown
+        }
+    }
+
+    /// 用于窗口标题栏的简短平台标识。
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Windows => "Win",
+            Self::Macos => "Mac",
+            Self::Linux => "Linux",
+            Self::Unknown => "",
+        }
+    }
+}
+
 /// 跨平台鼠标按键定义。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,6 +228,9 @@ pub enum ControlMessage {
         monitor_index: usize,
         #[serde(default)]
         monitor_count: usize,
+        /// 被控端操作系统，用于主控端自动启用 Windows ↔ macOS 双向键鼠适配
+        #[serde(default)]
+        host_os: PlatformOs,
     },
     /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
     StreamFeedback {
@@ -501,4 +547,40 @@ where
 
     let msg = serde_json::from_slice(&payload).context("deserialize control message")?;
     Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_info_deserializes_legacy_payload_without_host_os() {
+        let legacy = br#"{"type":"stream_info","width":1280,"height":720,"fps":30,"codec":"h264","screen_width":1920,"screen_height":1080}"#;
+        let msg: ControlMessage = serde_json::from_slice(legacy).expect("legacy stream_info");
+        match msg {
+            ControlMessage::StreamInfo { host_os, .. } => assert_eq!(host_os, PlatformOs::Unknown),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stream_info_roundtrips_host_os() {
+        let orig = ControlMessage::StreamInfo {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            codec: "h264".to_string(),
+            screen_width: 1920,
+            screen_height: 1080,
+            monitor_index: 0,
+            monitor_count: 1,
+            host_os: PlatformOs::Macos,
+        };
+        let json = serde_json::to_vec(&orig).expect("serialize");
+        let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");
+        match parsed {
+            ControlMessage::StreamInfo { host_os, .. } => assert_eq!(host_os, PlatformOs::Macos),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
 }
