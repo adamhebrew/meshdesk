@@ -38,7 +38,7 @@ if [ ! -f "$CONFIG_PATH" ]; then
         cat > "$CONFIG_PATH" <<EOF
 enable_relay = true
 enable_quic_addr_discovery = true
-http_bind_addr = "[::]:80"
+http_bind_addr = "[::]:8081"
 enable_metrics = true
 metrics_bind_addr = "127.0.0.1:9090"
 
@@ -48,7 +48,7 @@ cert_mode = "LetsEncrypt"
 cert_dir = "/app/certs"
 contact = "${RELAY_EMAIL}"
 prod_tls = true
-https_bind_addr = "[::]:443"
+https_bind_addr = "[::]:8443"
 quic_bind_addr = "[::]:7842"
 
 [limits.client.rx]

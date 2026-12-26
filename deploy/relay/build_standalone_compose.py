@@ -76,12 +76,8 @@ services:
     pids_limit: 128
     cap_drop:
       - ALL
-    cap_add:
-      - NET_BIND_SERVICE
     security_opt:
       - no-new-privileges:true
-    sysctls:
-      net.ipv4.ip_unprivileged_port_start: 0
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=32m
     logging:
@@ -113,8 +109,8 @@ services:
       # 限制 iroh-relay 异步工作线程数，防止多核机器空耗内存与 CPU
       TOKIO_WORKER_THREADS: ${{TOKIO_WORKER_THREADS:-2}}
     ports:
-      - "80:80"
-      - "443:443"
+      - "80:8081"
+      - "443:8443"
       - "7842:7842/udp"
       - "3340:3340"
       - "${{RELAY_ADMIN_BIND_HOST:-0.0.0.0}}:${{RELAY_ADMIN_PORT:-8080}}:${{RELAY_ADMIN_PORT:-8080}}"
@@ -156,8 +152,8 @@ services:
         WORKDIR /app
         USER relay
 
-        # 80: ACME HTTP, 443: HTTPS TLS 中继, 7842/udp: QUIC 地址发现, 3340: 开发模式 HTTP 中继, 8080: B/S 管理台
-        EXPOSE 80 443 7842/udp 3340 8080
+        # 8081: ACME HTTP (宿主机 80), 8443: HTTPS TLS 中继 (宿主机 443), 7842/udp: QUIC 地址发现, 3340: 开发模式 HTTP 中继, 8080: B/S 管理台
+        EXPOSE 8081 8443 7842/udp 3340 8080
 
         ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 """

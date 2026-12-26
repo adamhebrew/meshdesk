@@ -27,8 +27,8 @@ RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/admin_server.py \
 WORKDIR /app
 USER relay
 
-# 80: ACME HTTP, 443: HTTPS TLS relay, 7842/udp: QUIC addr discovery, 3340: dev HTTP relay, 8080: B/S Web Admin Console
-EXPOSE 80 443 7842/udp 3340 8080
+# 8081: ACME HTTP (mapped from host 80), 8443: HTTPS TLS relay (mapped from host 443), 7842/udp: QUIC addr discovery, 3340: dev HTTP relay, 8080: B/S Web Admin Console
+EXPOSE 8081 8443 7842/udp 3340 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD ["python3", "/usr/local/bin/admin_server.py", "--healthcheck"]

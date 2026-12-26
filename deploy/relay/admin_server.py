@@ -311,7 +311,7 @@ def write_relay_toml(settings: dict, config_path: Path | None = None) -> str:
     lines = [
         "enable_relay = true",
         f"enable_quic_addr_discovery = {quic}",
-        'http_bind_addr = "[::]:80"',
+        'http_bind_addr = "[::]:8081"',
         "enable_metrics = true",
         f'metrics_bind_addr = "{METRICS_HOST}:{METRICS_PORT}"',
         "",
@@ -321,7 +321,7 @@ def write_relay_toml(settings: dict, config_path: Path | None = None) -> str:
         'cert_dir = "/app/certs"',
         f'contact = "{safe_email}"',
         "prod_tls = true",
-        'https_bind_addr = "[::]:443"',
+        'https_bind_addr = "[::]:8443"',
         'quic_bind_addr = "[::]:7842"',
         "",
         "[limits.client.rx]",
