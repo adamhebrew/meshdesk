@@ -1255,8 +1255,10 @@ fn map_key(code: KeyCode) -> Option<Key> {
         KeyCode::Pause => Key::Pause,
         #[cfg(not(target_os = "macos"))]
         KeyCode::NumLock => Key::Numlock,
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         KeyCode::ScrollLock => Key::ScrollLock,
+        #[cfg(target_os = "windows")]
+        KeyCode::ScrollLock => return None,
         #[cfg(target_os = "macos")]
         KeyCode::Insert
         | KeyCode::PrintScreen
