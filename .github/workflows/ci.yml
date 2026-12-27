@@ -71,7 +71,9 @@ jobs:
   rust-macos:
     name: Rust Test & Clippy (macOS arm64)
     if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
-    runs-on: macos-15
+    # GitHub 免费公仓 macOS arm64 (macos-15/macos-26) 存在平台级容量排队瓶颈（actions/runner-images#15291）；
+    # 切换至独立硬件池 macos-15-intel 运行原生 macOS 单测/Clippy，并交叉校验 aarch64-apple-darwin 目标。
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -81,17 +83,21 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-apple-darwin
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-macos
+          key: ci-macos-intel
 
       - name: Run workspace unit tests
         run: cargo test --workspace
 
       - name: Run Clippy & Check across all targets
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cross-check Apple Silicon target (aarch64-apple-darwin)
+        run: cargo check --workspace --target aarch64-apple-darwin
 
   rust-windows:
     name: Rust Test & Clippy (Windows x86_64)
