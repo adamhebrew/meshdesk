@@ -58,3 +58,10 @@ The GUI-free desktop console domain module that owns configuration drafts, TOML 
 
 **Console Task Coordinator**:
 The GUI-free desktop console async module layered over the **Remote Client** seam that schedules **Probes**, **File Transfers**, monitor discovery, and autostart actions while enforcing transfer busy-guards and bounded history via main-thread `drain()` polling.
+
+**View Scale Mode**:
+The client-side viewport presentation policy (`Adaptive` aspect-fit or `Original1x` 1:1 centered without upscaling) shared identically between `softbuffer` pixel blitting and physical cursor-to-normalized coordinate mapping so displayed pixels and pointer hits never diverge.
+
+**Physical Key Input**:
+The V2 keyboard input protocol (`INPUT_PROTOCOL_V2_SCANCODE = 1`, negotiated via `StreamInfo.input_protocol_version`) that transmits platform-neutral USB HID Usage Page 0x07 physical keycodes (`InputEvent::PhysicalKey`) with `InputEvent::Text` fallback and explicit `InputEvent::ReleaseAll` stuck-key recovery, automatically falling back to legacy logical `KeyCode` when connected to older **Hosts**.
+

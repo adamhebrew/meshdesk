@@ -35,7 +35,7 @@
 
 - **P2P 优先、局域网 mDNS 与加密中继兜底**：支持局域网 mDNS 自动发现与 QUIC keepalive 保活，默认优先打洞直连（`DIRECT`），受限网络自动回退自建 TLS 中继（`RELAY`）并提供结构化断连诊断；全程端到端加密，中继无法解密任何画面、音频、文件或键鼠输入。
 - **防卡死视频管线与多通道 ALPN 隔离**：控制/视频、桌面音频、文件传输运行在独立通道；高优先级信令与高频鼠标输入隔离，内置首帧/关键帧看门狗、采集器异常自重建与高延迟音频自动静音保护。
-- **跨平台无缝键鼠与桌面体验**：支持 Windows ↔ macOS 双向智能键位映射（`Cmd ↔ Ctrl` 自动互换，可随时切直通）、高频鼠标合并与滚轮归一化、多显示器实时切换、自适应码率（ABR）、双向剪贴板、无损截图、仅观看模式与内置开机后台自启。
+- **跨平台无缝键鼠与桌面体验**：支持 USB HID 物理扫描码优先输入协议（V2 自动协商，Windows 直走 `SendInput(KEYEVENTF_SCANCODE)`、macOS 直走 `kVK_*` 绕过中文输入法与布局漂移，并兼容旧版被控端）、Windows ↔ macOS 双向智能键位映射（`Cmd ↔ Ctrl` 自动互换，可随时切直通）、失焦/快捷键防卡键回收、自适应与原始 1:1 视口缩放、多显示器实时切换、自适应码率（ABR）、双向剪贴板、无损截图、仅观看模式与内置开机后台自启。
 - **严格的安全与资源边界**：内置中继/节点双层白名单、常量时间访问口令校验、RAII 并发许可、共享目录与截图配额治理以及 CPU/内存/磁盘硬限制。
 
 ## 架构概览
@@ -142,7 +142,7 @@ docker compose logs -f meshdesk-relay
 
 ### Windows / macOS 原生客户端（C/S）
 
-端侧采用纯 Rust 原生 GUI（`eframe/egui` 控制台 + `minifb` 远控渲染窗口），自动加载系统原生中文字体（macOS `PingFang` / Windows `Microsoft YaHei`），支持深浅色主题切换。
+端侧采用纯 Rust 原生 GUI（`eframe/egui` 控制台 + `winit + softbuffer` 统一物理像素远控视口），自动加载系统原生中文字体（macOS `PingFang` / Windows `Microsoft YaHei`），支持深浅色主题切换。
 
 | 运行模式 | 触发方式 | 行为说明 |
 | :--- | :--- | :--- |
@@ -174,6 +174,7 @@ docker compose logs -f meshdesk-relay
 | 快捷键 | 功能 |
 | :--- | :--- |
 | `<前缀> + 1 / 2 / 3 / 4` | 实时切换远端第 1–4 块显示器 |
+| `<前缀> + Z` | 在「自适应（等比居中）」与「原始 1:1（不放大居中）」视口缩放模式间切换 |
 | `<前缀> + S` | 无损保存当前画面至 `screenshots/meshdesk-shot-<时间戳>.bmp` |
 | `<前缀> + V` | 切换「操控模式 / 仅观看模式（`[仅观看]`）」，切入仅观看时自动释放已按键鼠 |
 | `<前缀> + M` | 切换远控音频「静音（`[静音]`）/ 恢复播放」 |
@@ -183,7 +184,7 @@ docker compose logs -f meshdesk-relay
 | `<前缀> + Esc` | 关闭主控窗口并退出 |
 
 窗口标题栏每秒刷新实时状态示例：
-`MeshDesk · 2560×1440 · P2P直连 19ms · 屏#0/1 · 30fps [Win] [智能键位]  |  右Option: 1-4切屏 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出`
+`MeshDesk · 2560×1440 · P2P直连 19ms · 屏#0/1 · 30fps [Win] [智能键位]  |  右Option: 1-4切屏 Z缩放 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出`
 
 ### 独立 QUIC 文件传输
 
@@ -260,7 +261,7 @@ docker compose logs -f meshdesk-relay
 ```text
 .
 ├── crates/
-│   ├── meshdesk/                  # 纯原生 C/S 桌面主程序（eframe/egui 控制台 + minifb 远控窗口 + 内置自启）
+│   ├── meshdesk/                  # 纯原生 C/S 桌面主程序（eframe/egui 控制台 + winit/softbuffer 远控窗口 + 内置自启）
 │   │   └── src/
 │   │       ├── console_state.rs   # 桌面控制台状态与配置热重载深模块
 │   │       ├── console_tasks.rs   # 异步任务编排器（连接、探测、文件列表与自启状态）
