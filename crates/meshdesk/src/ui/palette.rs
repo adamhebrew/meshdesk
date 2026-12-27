@@ -53,7 +53,7 @@ impl UiTheme {
     pub fn card_frame(&self) -> egui::Frame {
         egui::Frame::new()
             .fill(self.bg_card)
-            .stroke(Stroke::new(1.0, self.border))
+            .stroke(Stroke::new(1.0_f32, self.border))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(Margin::same(12))
     }

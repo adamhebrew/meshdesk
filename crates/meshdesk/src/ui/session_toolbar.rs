@@ -28,7 +28,7 @@ pub fn render_session_toolbar(
             if !session.toolbar_expanded {
                 let handle = egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 235))
-                    .stroke(Stroke::new(1.0, theme.border))
+                    .stroke(Stroke::new(1.0_f32, theme.border))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(12, 3))
                     .show(ui, |ui| {
@@ -58,7 +58,7 @@ pub fn render_session_toolbar(
 
             let bar = egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 242))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(51, 65, 85)))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(51, 65, 85)))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::symmetric(10, 5))
                 .show(ui, |ui| {
@@ -214,7 +214,7 @@ fn render_popover(
     let sid = session.id;
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 248))
-        .stroke(Stroke::new(1.0, theme.border))
+        .stroke(Stroke::new(1.0_f32, theme.border))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {

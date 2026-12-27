@@ -22,7 +22,7 @@ pub fn render_tab_bar(
         .frame(
             egui::Frame::new()
                 .fill(theme.bg_panel)
-                .stroke(Stroke::new(1.0, theme.border))
+                .stroke(Stroke::new(1.0_f32, theme.border))
                 .inner_margin(Margin::symmetric(10, 4)),
         )
         .show(ctx, |ui| {
@@ -36,7 +36,7 @@ pub fn render_tab_bar(
                         Color32::TRANSPARENT
                     };
                     let stroke = if is_active {
-                        Stroke::new(1.0, theme.border)
+                        Stroke::new(1.0_f32, theme.border)
                     } else {
                         Stroke::NONE
                     };

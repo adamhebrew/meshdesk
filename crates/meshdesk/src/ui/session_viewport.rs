@@ -155,7 +155,7 @@ fn render_chat_drawer(
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(theme.bg_panel)
-                .stroke(Stroke::new(1.0, theme.border))
+                .stroke(Stroke::new(1.0_f32, theme.border))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
