@@ -71,7 +71,7 @@ pub fn parse_resolution_preset(raw: &str) -> Option<(u16, u16)> {
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
         return None;
     }
-    let normalized = trimmed.replace('×', "x").replace('X', "x");
+    let normalized = trimmed.replace(['×', 'X'], "x");
     let (w_str, h_str) = normalized.split_once('x')?;
     let w: u16 = w_str.trim().parse().ok()?;
     let h: u16 = h_str.trim().parse().ok()?;
