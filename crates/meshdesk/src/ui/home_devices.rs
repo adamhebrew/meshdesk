@@ -53,7 +53,7 @@ pub fn render_home_devices(
 
         ui.horizontal(|ui| {
             let input = ui.add_sized(
-                [ui.available_width().saturating_sub(255.0).max(160.0), 32.0],
+                [(ui.available_width() - 255.0).max(160.0), 32.0],
                 egui::TextEdit::singleline(quick_target)
                     .hint_text("输入远端节点 ID 或连接凭证，按 Enter 立即连接..."),
             );

@@ -328,59 +328,61 @@ impl MeshDeskShell {
         actions: &mut Vec<UiAction>,
         home_cmds: &mut Vec<HomeDeviceCommand>,
     ) {
-        let d = &self.console.draft;
-        let relay = (!d.relay_url_str.trim().is_empty()).then_some(d.relay_url_str.as_str());
-        let id_view = HomeIdentityView {
-            local_peer_id: &self.local_peer_id,
-            local_ticket: &self.local_ticket,
-            host_enabled: d.host_enabled,
-            access_token: if !d.host_access_token.is_empty() {
-                &d.host_access_token
-            } else {
-                &d.access_token_str
-            },
-            reveal_token: self.workspace.home.reveal_access_token,
-            allowlist_count: self.console.allow_peers().len(),
-            relay_url: relay,
-            allow_input: d.host_allow_input,
-            allow_audio: d.host_audio,
-            allow_file_transfer: d.host_file_transfer,
-            allow_clipboard: d.host_clipboard,
-        };
-        let cards: Vec<DeviceCardItem<'_>> = self
-            .console
-            .devices()
-            .iter()
-            .enumerate()
-            .map(|(index, dev)| DeviceCardItem {
-                index,
-                name: &dev.name,
-                peer_id: &dev.peer_id,
-                group: &dev.group,
-                note: &dev.note,
-                pinned: dev.pinned,
-            })
-            .collect();
+        let mut target = self.console.draft.quick_target.clone();
+        {
+            let d = &self.console.draft;
+            let relay = (!d.relay_url_str.trim().is_empty()).then_some(d.relay_url_str.as_str());
+            let id_view = HomeIdentityView {
+                local_peer_id: &self.local_peer_id,
+                local_ticket: &self.local_ticket,
+                host_enabled: d.host_enabled,
+                access_token: if !d.host_access_token.is_empty() {
+                    &d.host_access_token
+                } else {
+                    &d.access_token_str
+                },
+                reveal_token: self.workspace.home.reveal_access_token,
+                allowlist_count: self.console.allow_peers().len(),
+                relay_url: relay,
+                allow_input: d.host_allow_input,
+                allow_audio: d.host_audio,
+                allow_file_transfer: d.host_file_transfer,
+                allow_clipboard: d.host_clipboard,
+            };
+            let cards: Vec<DeviceCardItem<'_>> = self
+                .console
+                .devices()
+                .iter()
+                .enumerate()
+                .map(|(index, dev)| DeviceCardItem {
+                    index,
+                    name: &dev.name,
+                    peer_id: &dev.peer_id,
+                    group: &dev.group,
+                    note: &dev.note,
+                    pinned: dev.pinned,
+                })
+                .collect();
 
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(300.0);
-                render_home_identity(ui, &id_view, theme, actions);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(300.0);
+                    render_home_identity(ui, &id_view, theme, actions);
+                });
+                ui.separator();
+                render_home_devices(
+                    ui,
+                    &mut target,
+                    &self.workspace.home,
+                    &cards,
+                    theme,
+                    actions,
+                    home_cmds,
+                );
             });
-            ui.separator();
-            let mut target = self.console.draft.quick_target.clone();
-            render_home_devices(
-                ui,
-                &mut target,
-                &self.workspace.home,
-                &cards,
-                theme,
-                actions,
-                home_cmds,
-            );
-            if target != self.console.draft.quick_target {
-                self.console.draft.quick_target = target;
-            }
-        });
+        }
+        if target != self.console.draft.quick_target {
+            self.console.draft.quick_target = target;
+        }
     }
 }
