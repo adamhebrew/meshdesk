@@ -10,14 +10,16 @@ use meshdesk_media::{
     capture::ScreenCapturer,
     codec::H264Encoder,
     convert::compute_target_dims,
+    display_mode::{DisplayModeGuard, ModeSwitchOutcome},
     freshness::FreshnessSlot,
     input::MonitorBounds,
     power::{DisplayAwakeGuard, is_input_desktop_accessible, wake_display_now},
 };
 use meshdesk_proto::{
-    CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V1_VIEWPORT, FLAG_KEYFRAME, HostDesktopState,
+    CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_KEYFRAME, HostDesktopState,
     INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs, VideoFrameHeader, write_video_frame,
 };
+use meshdesk_transport::config::default_data_dir;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -63,9 +65,14 @@ struct DynamicStreamSettings {
     fps: u8,
     monitor_index: usize,
     max_width: usize,
+    viewport_logical: (u16, u16),
+    viewport_scale_x100: u16,
+    request_host_mode_match: bool,
     reconfigure_encoder: bool,
     switch_monitor: bool,
     update_max_width: bool,
+    update_host_mode: bool,
+    restore_host_mode: bool,
 }
 
 impl DynamicStreamSettings {
@@ -86,6 +93,31 @@ impl DynamicStreamSettings {
             self.max_width = clamped;
             self.update_max_width = true;
         }
+    }
+
+    fn apply_viewport(
+        &mut self,
+        logical_width: u16,
+        logical_height: u16,
+        scale_factor_x100: u16,
+        encode_max_width: u16,
+        request_host_mode_match: bool,
+    ) {
+        if encode_max_width > 0 {
+            self.apply_max_width(encode_max_width as usize);
+        }
+        if logical_width > 0 && logical_height > 0 {
+            self.viewport_logical = (logical_width, logical_height);
+            self.viewport_scale_x100 = scale_factor_x100.clamp(50, 500);
+            self.request_host_mode_match = request_host_mode_match;
+            self.update_host_mode = true;
+        }
+    }
+
+    fn request_restore_host_mode(&mut self) {
+        self.request_host_mode_match = false;
+        self.update_host_mode = false;
+        self.restore_host_mode = true;
     }
 }
 
@@ -194,7 +226,7 @@ fn emit_stream_info(
         monitor_count: capturer.monitor_count(),
         host_os: PlatformOs::current(),
         input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
-        display_protocol_version: DISPLAY_PROTOCOL_V1_VIEWPORT,
+        display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
     });
 }
 
@@ -273,9 +305,14 @@ impl VideoPipeline {
             fps: layout.fps,
             monitor_index: layout.monitor_index,
             max_width: layout.max_width as usize,
+            viewport_logical: (0, 0),
+            viewport_scale_x100: 100,
+            request_host_mode_match: false,
             reconfigure_encoder: false,
             switch_monitor: false,
             update_max_width: false,
+            update_host_mode: false,
+            restore_host_mode: false,
         }));
         let abr = AdaptiveController::new(layout.bitrate_kbps, layout.fps);
         let slot = FreshnessSlot::<OutgoingVideoFrame>::shared();
@@ -292,8 +329,9 @@ impl VideoPipeline {
         std::thread::Builder::new()
             .name("meshdesk-capture-encode".to_string())
             .spawn(move || {
-                // 活跃远控期间持有系统防息屏/防休眠断言，并在启动时主动唤醒显示器
+                // 活跃远控期间持有系统防息屏/防休眠断言与物理分辨率回滚守卫，并在启动时主动唤醒显示器
                 let _awake_guard = DisplayAwakeGuard::acquire();
+                let mut display_guard = DisplayModeGuard::new(default_data_dir());
                 wake_display_now();
 
                 let mut capturer = match ScreenCapturer::by_index(layout.monitor_index) {
@@ -358,26 +396,51 @@ impl VideoPipeline {
                         cap_idr.store(true, Ordering::Relaxed);
                     }
 
-                    let (do_reconf, do_switch, do_max_w, target_br, target_fps, target_mon, target_max_w) = {
+                    let (
+                        do_reconf,
+                        do_switch,
+                        do_max_w,
+                        do_host_mode,
+                        do_restore_host_mode,
+                        target_br,
+                        target_fps,
+                        target_mon,
+                        target_max_w,
+                        vp_logical,
+                        vp_scale_x100,
+                        req_host_mode,
+                    ) = {
                         let mut guard = cap_settings.lock().unwrap_or_else(|e| e.into_inner());
                         let reconf = guard.reconfigure_encoder;
                         let sw = guard.switch_monitor;
                         let umw = guard.update_max_width;
+                        let uhm = guard.update_host_mode;
+                        let rhm = guard.restore_host_mode;
                         guard.reconfigure_encoder = false;
                         guard.switch_monitor = false;
                         guard.update_max_width = false;
+                        guard.update_host_mode = false;
+                        guard.restore_host_mode = false;
                         (
                             reconf,
                             sw,
                             umw,
+                            uhm,
+                            rhm,
                             guard.bitrate_kbps,
                             guard.fps,
                             guard.monitor_index,
                             guard.max_width,
+                            guard.viewport_logical,
+                            guard.viewport_scale_x100,
+                            guard.request_host_mode_match,
                         )
                     };
 
                     if do_switch {
+                        if display_guard.restore_now() {
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
                         match ScreenCapturer::by_index(target_mon) {
                             Ok(new_cap) => {
                                 let (sw, sh) = new_cap.screen_dimensions();
@@ -396,6 +459,66 @@ impl VideoPipeline {
                                 encoder.force_keyframe();
                             }
                             Err(err) => warn!(%err, "failed to switch monitor"),
+                        }
+                    }
+
+                    if do_restore_host_mode && display_guard.restore_now() {
+                        std::thread::sleep(Duration::from_millis(120));
+                        if let Ok(new_cap) = ScreenCapturer::by_index(cur_mon) {
+                            cur_mon = new_cap.monitor_index();
+                            cur_bounds = new_cap.monitor_bounds();
+                            last_frame_dims = None;
+                            capture_error_streak = 0;
+                            emit_stream_info(
+                                &cap_ctrl_tx,
+                                &cap_input_tx,
+                                &new_cap,
+                                cap_max_w.load(Ordering::Relaxed),
+                                cur_fps,
+                            );
+                            capturer = new_cap;
+                            encoder.force_keyframe();
+                        }
+                    }
+
+                    if do_host_mode {
+                        let mode_changed = if req_host_mode {
+                            match display_guard.match_to_viewport(
+                                cur_bounds,
+                                vp_logical.0 as u32,
+                                vp_logical.1 as u32,
+                                vp_scale_x100,
+                            ) {
+                                Ok(ModeSwitchOutcome::Switched(_)) => true,
+                                Ok(
+                                    ModeSwitchOutcome::Unchanged
+                                    | ModeSwitchOutcome::FallbackEncodeOnly,
+                                ) => false,
+                                Err(err) => {
+                                    warn!(%err, "host display mode match failed; falling back to encode-only");
+                                    false
+                                }
+                            }
+                        } else {
+                            display_guard.restore_now()
+                        };
+                        if mode_changed {
+                            std::thread::sleep(Duration::from_millis(120));
+                            if let Ok(new_cap) = ScreenCapturer::by_index(cur_mon) {
+                                cur_mon = new_cap.monitor_index();
+                                cur_bounds = new_cap.monitor_bounds();
+                                last_frame_dims = None;
+                                capture_error_streak = 0;
+                                emit_stream_info(
+                                    &cap_ctrl_tx,
+                                    &cap_input_tx,
+                                    &new_cap,
+                                    cap_max_w.load(Ordering::Relaxed),
+                                    cur_fps,
+                                );
+                                capturer = new_cap;
+                                encoder.force_keyframe();
+                            }
                         }
                     }
 
@@ -716,15 +839,31 @@ impl VideoPipeline {
         guard.request_monitor_switch(monitor_index);
     }
 
-    pub fn set_encode_max_width(&self, max_width: u16) {
-        if max_width == 0 {
-            return;
-        }
+    pub fn apply_viewport(
+        &self,
+        logical_width: u16,
+        logical_height: u16,
+        scale_factor_x100: u16,
+        encode_max_width: u16,
+        request_host_mode_match: bool,
+    ) {
         let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-        guard.apply_max_width(max_width as usize);
-        if guard.update_max_width {
+        guard.apply_viewport(
+            logical_width,
+            logical_height,
+            scale_factor_x100,
+            encode_max_width,
+            request_host_mode_match,
+        );
+        if guard.update_max_width || guard.update_host_mode {
             self.force_idr.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub fn restore_host_display(&self) {
+        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        guard.request_restore_host_mode();
+        self.force_idr.store(true, Ordering::Relaxed);
     }
 
     pub fn request_keyframe(&self) {
@@ -823,9 +962,14 @@ mod tests {
             fps: 30,
             monitor_index: 0,
             max_width: 1920,
+            viewport_logical: (0, 0),
+            viewport_scale_x100: 100,
+            request_host_mode_match: false,
             reconfigure_encoder: false,
             switch_monitor: false,
             update_max_width: false,
+            update_host_mode: false,
+            restore_host_mode: false,
         };
         settings.apply_abr_decision(2000, 20);
         assert!(settings.reconfigure_encoder);
@@ -836,12 +980,15 @@ mod tests {
         assert!(settings.switch_monitor);
         assert_eq!(settings.monitor_index, 2);
 
-        settings.apply_max_width(1280);
+        settings.apply_viewport(1440, 900, 200, 1280, true);
         assert!(settings.update_max_width);
+        assert!(settings.update_host_mode);
+        assert!(settings.request_host_mode_match);
         assert_eq!(settings.max_width, 1280);
+        assert_eq!(settings.viewport_logical, (1440, 900));
 
-        settings.update_max_width = false;
-        settings.apply_max_width(1280);
-        assert!(!settings.update_max_width);
+        settings.request_restore_host_mode();
+        assert!(settings.restore_host_mode);
+        assert!(!settings.request_host_mode_match);
     }
 }

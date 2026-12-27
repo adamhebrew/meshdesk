@@ -27,9 +27,9 @@ use meshdesk_media::{
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioStartRequest, AudioStartResponse,
-    ControlMessage, DISPLAY_PROTOCOL_V1_VIEWPORT, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE,
-    InputEvent, KeyCode, MouseButtonKind, PlatformOs, VideoFrameHeader, read_audio_frame,
-    read_frame, read_video_frame, write_frame,
+    ControlMessage, DISPLAY_PROTOCOL_V1_VIEWPORT, DISPLAY_PROTOCOL_V2_HOST_MODE, HostDesktopState,
+    INPUT_PROTOCOL_V2_SCANCODE, InputEvent, KeyCode, MouseButtonKind, PlatformOs,
+    VideoFrameHeader, read_audio_frame, read_frame, read_video_frame, write_frame,
 };
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
@@ -1256,11 +1256,13 @@ pub fn run_remote_desktop_gui(
         view_scale_mode: ViewScaleMode::Adaptive,
         scale_filter: ScaleFilter::Auto,
         auto_aspect_snap: true,
+        match_host_display_mode: false,
         initial_fit_applied: false,
         last_resize_at: None,
         last_snapped_logical: None,
         pending_viewport_sync_at: None,
         last_sent_encode_width: cfg.max_width,
+        last_sent_host_mode_logical: None,
         view_only: cfg.view_only,
         is_focused: true,
         hotkey_mod_down: false,
@@ -1603,11 +1605,13 @@ struct ViewerApp {
     view_scale_mode: ViewScaleMode,
     scale_filter: ScaleFilter,
     auto_aspect_snap: bool,
+    match_host_display_mode: bool,
     initial_fit_applied: bool,
     last_resize_at: Option<Instant>,
     last_snapped_logical: Option<(u32, u32)>,
     pending_viewport_sync_at: Option<Instant>,
     last_sent_encode_width: u16,
+    last_sent_host_mode_logical: Option<(u16, u16)>,
     view_only: bool,
     is_focused: bool,
     hotkey_mod_down: bool,
@@ -1627,6 +1631,10 @@ impl ViewerApp {
 
     fn supports_display_v1(&self) -> bool {
         self.remote_display_proto_ver.load(Ordering::Relaxed) >= DISPLAY_PROTOCOL_V1_VIEWPORT
+    }
+
+    fn supports_display_v2(&self) -> bool {
+        self.remote_display_proto_ver.load(Ordering::Relaxed) >= DISPLAY_PROTOCOL_V2_HOST_MODE
     }
 
     fn current_monitor_logical_size(&self) -> Option<(u32, u32)> {
@@ -1691,7 +1699,7 @@ impl ViewerApp {
         }
     }
 
-    fn maybe_sync_dynamic_viewport(&mut self) {
+    fn maybe_sync_dynamic_viewport(&mut self, force_host_mode: bool) {
         if !self.supports_display_v1() {
             return;
         }
@@ -1704,6 +1712,8 @@ impl ViewerApp {
         }
         let scale = vp.window.scale_factor().max(0.5);
         let logical = phys.to_logical::<f64>(scale);
+        let lw = logical.width.round().clamp(1.0, u16::MAX as f64) as u16;
+        let lh = logical.height.round().clamp(1.0, u16::MAX as f64) as u16;
         let (sw, sh) = self
             .remote_screen_size
             .lock()
@@ -1719,23 +1729,36 @@ impl ViewerApp {
             remote_screen,
             self.initial_max_width as usize,
         );
-        if target_w >= 640 && target_w.abs_diff(self.last_sent_encode_width) >= 64 {
+        let want_host_mode = self.match_host_display_mode && self.supports_display_v2();
+        let encode_changed = target_w >= 640 && target_w.abs_diff(self.last_sent_encode_width) >= 64;
+        let host_mode_changed = want_host_mode
+            && (force_host_mode
+                || self.last_sent_host_mode_logical.is_none_or(|(pw, ph)| {
+                    pw.abs_diff(lw) > 16 || ph.abs_diff(lh) > 16
+                }));
+        if encode_changed || host_mode_changed {
             let scale_x100 = (scale * 100.0).round().clamp(50.0, 500.0) as u16;
             let msg = ControlMessage::SetViewport {
-                logical_width: logical.width.round().clamp(1.0, u16::MAX as f64) as u16,
-                logical_height: logical.height.round().clamp(1.0, u16::MAX as f64) as u16,
+                logical_width: lw,
+                logical_height: lh,
                 scale_factor_x100: scale_x100,
                 encode_max_width: target_w,
-                request_host_mode_match: false,
+                request_host_mode_match: want_host_mode,
             };
             if self.prio_tx.try_send(msg).is_ok() {
-                self.last_sent_encode_width = target_w;
+                if target_w >= 640 {
+                    self.last_sent_encode_width = target_w;
+                }
+                if want_host_mode {
+                    self.last_sent_host_mode_logical = Some((lw, lh));
+                }
                 info!(
                     target_encode_width = target_w,
-                    phys_w = phys.width,
-                    phys_h = phys.height,
+                    logical_w = lw,
+                    logical_h = lh,
                     scale,
-                    "requested dynamic encode width"
+                    want_host_mode,
+                    "sent dynamic viewport sync"
                 );
             }
         }
@@ -1871,6 +1894,9 @@ impl ViewerApp {
         if self.scale_filter != ScaleFilter::Auto {
             badges.push_str(&format!(" [滤镜:{}]", self.scale_filter.label_zh()));
         }
+        if self.match_host_display_mode {
+            badges.push_str(" [匹配远端分辨率]");
+        }
         if self.dual_mode {
             badges.push_str(" [双端互控]");
         }
@@ -1905,7 +1931,7 @@ impl ViewerApp {
         let hk = hotkey_modifier_label();
         if let Some(vp) = &self.viewport {
             vp.window.set_title(&format!(
-                "MeshDesk · {}×{} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 Z缩放 A贴合 F滤镜 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出",
+                "MeshDesk · {}×{} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 Z缩放 A贴合 F滤镜 D分辨率 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出",
                 self.frame_width, self.frame_height
             ));
         }
@@ -1984,6 +2010,31 @@ impl ViewerApp {
                     format!("滤镜: {}", self.scale_filter.label_zh()),
                     Instant::now(),
                 ));
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyD => {
+                if !self.supports_display_v2() {
+                    self.flash_notice = Some((
+                        "被控端版本不支持物理分辨率匹配".to_string(),
+                        Instant::now(),
+                    ));
+                } else if self.match_host_display_mode {
+                    self.match_host_display_mode = false;
+                    self.last_sent_host_mode_logical = None;
+                    let _ = self.prio_tx.try_send(ControlMessage::RestoreHostDisplay);
+                    self.flash_notice = Some((
+                        "已还原被控端原始分辨率".to_string(),
+                        Instant::now(),
+                    ));
+                } else {
+                    self.match_host_display_mode = true;
+                    self.last_sent_host_mode_logical = None;
+                    self.maybe_sync_dynamic_viewport(true);
+                    self.flash_notice = Some((
+                        "远端分辨率匹配: 开启（断连自动还原）".to_string(),
+                        Instant::now(),
+                    ));
+                }
                 self.last_hotkey_time = Instant::now();
             }
             WinitKeyCode::KeyR => {
@@ -2479,7 +2530,7 @@ impl ApplicationHandler for ViewerApp {
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
         {
             self.pending_viewport_sync_at = None;
-            self.maybe_sync_dynamic_viewport();
+            self.maybe_sync_dynamic_viewport(false);
         }
 
         if self.fps_timer.elapsed() >= Duration::from_secs(1) {

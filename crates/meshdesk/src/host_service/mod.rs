@@ -20,7 +20,7 @@ use meshdesk_media::{
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
-    AudioStartResponse, ControlMessage, Crc32, DISPLAY_PROTOCOL_V1_VIEWPORT, FILE_CHUNK_SIZE,
+    AudioStartResponse, ControlMessage, Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE,
     FileRequest, FileResponse, INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES,
     MAX_FILE_PATH_DEPTH, PlatformOs, RemoteFileEntry, read_frame, sanitize_relative_path,
     write_audio_frame, write_frame,
@@ -390,7 +390,7 @@ impl ProtocolHandler for SessionHandler {
                             monitor_count: layout.monitor_count,
                             host_os: PlatformOs::current(),
                             input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
-                            display_protocol_version: DISPLAY_PROTOCOL_V1_VIEWPORT,
+                            display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
                         })
                         .await;
 
@@ -451,11 +451,25 @@ impl ProtocolHandler for SessionHandler {
                     }
                 }
                 ControlMessage::SetViewport {
+                    logical_width,
+                    logical_height,
+                    scale_factor_x100,
                     encode_max_width,
-                    ..
+                    request_host_mode_match,
                 } => {
-                    if let Some(active) = &pipeline && encode_max_width > 0 {
-                        active.set_encode_max_width(encode_max_width);
+                    if let Some(active) = &pipeline {
+                        active.apply_viewport(
+                            logical_width,
+                            logical_height,
+                            scale_factor_x100,
+                            encode_max_width,
+                            request_host_mode_match,
+                        );
+                    }
+                }
+                ControlMessage::RestoreHostDisplay => {
+                    if let Some(active) = &pipeline {
+                        active.restore_host_display();
                     }
                 }
                 ControlMessage::RequestKeyframe => {
