@@ -19,7 +19,7 @@ use meshdesk_media::{
     freshness::FreshnessSlot,
     input::{
         CrossPlatformKeyMapper, KeymapMode, MouseCoalescer, ScrollNormalizer,
-        normalize_window_cursor,
+        map_viewport_cursor_to_normalized,
     },
 };
 use meshdesk_proto::{
@@ -163,7 +163,7 @@ fn hotkey_modifier_label() -> &'static str {
 }
 
 /// 窗口焦点检测：规避 minifb 0.29 在 macOS 上 `Window::is_active()` 返回值取反的上游缺陷（#414）。
-/// macOS 上 Cocoa 仅在窗口激活时投递点击/键盘事件，配合非拖拽期 `MouseMode::Discard` 即可隔离窗口外悬停。
+/// macOS 上 Cocoa 仅在窗口激活时投递点击/键盘事件，配合非拖拽期视口边界过滤即可隔离窗口外与黑边悬停。
 fn is_window_focused(window: &Window) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -173,6 +173,99 @@ fn is_window_focused(window: &Window) -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         window.is_active()
+    }
+}
+
+/// 读取当前主控窗口内容区的实时逻辑尺寸（与 `get_unscaled_mouse_pos` 严格同坐标系）。
+/// 规避 minifb 0.29 在 macOS 上点击绿色缩放/全屏/系统自适应缩放后 `Window::get_size()` 滞后的上游缺陷：
+/// 直接通过 `NSWindow.contentView.bounds` 查询实时尺寸，失败时安全回退 `window.get_size()`。
+fn live_view_size(window: &Window) -> (usize, usize) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(size) = macos_live_content_view_size(window) {
+            return size;
+        }
+    }
+    window.get_size()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_live_content_view_size(window: &Window) -> Option<(usize, usize)> {
+    use std::ffi::{c_char, c_void};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSPoint {
+        _x: f64,
+        _y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSRect {
+        _origin: NSPoint,
+        size: NSSize,
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(str: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+        #[cfg(target_arch = "x86_64")]
+        fn objc_msgSend_stret();
+    }
+
+    let ns_window = window.get_window_handle();
+    if ns_window.is_null() {
+        return None;
+    }
+
+    // SAFETY: `get_window_handle()` 在 macOS 上返回有效的 `NSWindow*`；此处在主线程（窗口事件循环）
+    // 仅调用只读 Objective-C getter `contentView` 与 `bounds`，并对空指针做显式防御。
+    unsafe {
+        let sel_content_view = sel_registerName(c"contentView".as_ptr());
+        let sel_bounds = sel_registerName(c"bounds".as_ptr());
+        let send_ptr_fn: unsafe extern "C" fn() = objc_msgSend;
+        let msg_send_ptr: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
+            >(send_ptr_fn);
+        let content_view = msg_send_ptr(ns_window, sel_content_view);
+        if content_view.is_null() {
+            return None;
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let send_rect_fn: unsafe extern "C" fn() = objc_msgSend_stret;
+        #[cfg(not(target_arch = "x86_64"))]
+        let send_rect_fn: unsafe extern "C" fn() = objc_msgSend;
+
+        let msg_send_rect: unsafe extern "C" fn(*mut c_void, *const c_void) -> NSRect =
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *const c_void) -> NSRect,
+            >(send_rect_fn);
+        let rect = msg_send_rect(content_view, sel_bounds);
+        if rect.size.width.is_finite()
+            && rect.size.height.is_finite()
+            && rect.size.width >= 1.0
+            && rect.size.height >= 1.0
+        {
+            Some((
+                rect.size.width.round() as usize,
+                rect.size.height.round() as usize,
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -1515,27 +1608,43 @@ fn forward_window_inputs(
 ) -> bool {
     let now = Instant::now();
     let (buf_w, buf_h) = buf_size;
+    let view_size = live_view_size(window);
+    let dragging = state.buttons.iter().any(|&pressed| pressed);
     let mut sent = false;
 
-    // 1) 高频鼠标移动经 MouseCoalescer 节流合并后发往常规通道，避免拥塞控制流；
-    // 仅在按住拖拽时使用 Clamp，平时使用 Discard 避免窗口外光标误触远端鼠标
-    let mouse_mode = if state.buttons.iter().any(|&pressed| pressed) {
-        MouseMode::Clamp
-    } else {
-        MouseMode::Discard
-    };
-    if let Some((mx, my)) = window.get_mouse_pos(mouse_mode) {
-        let (nx, ny) = normalize_window_cursor(mx, my, buf_w, buf_h);
-        if let Some((sx, sy)) = state.mouse.on_move(nx, ny, now) {
-            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
-                x: sx,
-                y: sy,
-            }));
-            sent = true;
-        }
+    // 1) 使用原始视口坐标 + 实时视图尺寸 + AspectRatioStretch 逆投影，彻底消除窗口与帧缓冲尺寸不一致
+    // 以及上下/左右黑边（letterbox/pillarbox）导致的鼠标比例偏移；
+    // 非拖拽时移入黑边/窗口外自动忽略，按住拖拽时钳制到远端最近边界以保证拖选顺滑。
+    let raw_mouse = window.get_unscaled_mouse_pos(MouseMode::Pass);
+    let cursor_in_viewport = raw_mouse
+        .and_then(|(mx, my)| map_viewport_cursor_to_normalized(mx, my, view_size, buf_size, false))
+        .is_some();
+    if let Some((mx, my)) = raw_mouse
+        && let Some((nx, ny)) =
+            map_viewport_cursor_to_normalized(mx, my, view_size, buf_size, dragging)
+        && let Some((sx, sy)) = state.mouse.on_move(nx, ny, now)
+    {
+        debug!(
+            mx,
+            my,
+            view_w = view_size.0,
+            view_h = view_size.1,
+            buf_w,
+            buf_h,
+            nx = sx,
+            ny = sy,
+            dragging,
+            "mapped viewport cursor to normalized coordinates"
+        );
+        let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
+            x: sx,
+            y: sy,
+        }));
+        sent = true;
     }
 
-    // 2) 离散点击/拖拽起止事件走高优先级 prio_tx，并在按键前强制 flush 挂起坐标确保点击零漂移
+    // 2) 离散点击/拖拽起止事件走高优先级 prio_tx，并在按键前强制 flush 挂起坐标确保点击零漂移；
+    // 黑边/窗口外不发起新按下事件，但松开事件始终透传防止远端卡键。
     let buttons = [
         (MouseButton::Left, MouseButtonKind::Left),
         (MouseButton::Right, MouseButtonKind::Right),
@@ -1544,6 +1653,9 @@ fn forward_window_inputs(
     for (idx, (mb, kind)) in buttons.iter().enumerate() {
         let down = window.get_mouse_down(*mb);
         if down != state.buttons[idx] {
+            if down && !cursor_in_viewport {
+                continue;
+            }
             if let Some((sx, sy)) = state.mouse.flush_pending(now) {
                 let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
                     x: sx,
@@ -1560,7 +1672,8 @@ fn forward_window_inputs(
     }
 
     // 3) 跨平台滚轮归一化（小数累加 + 方向统一 + 防滚飞限幅）
-    if let Some((sx, sy)) = window.get_scroll_wheel()
+    if cursor_in_viewport
+        && let Some((sx, sy)) = window.get_scroll_wheel()
         && let Some((dx, dy)) =
             state
                 .scroll

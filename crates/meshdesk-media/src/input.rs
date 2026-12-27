@@ -86,6 +86,69 @@ impl CrossPlatformKeyMapper {
     }
 }
 
+/// 视口内由 `ScaleMode::AspectRatioStretch` 等比居中渲染后的有效画面矩形（单位与主控窗口一致）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportRect {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub draw_w: f32,
+    pub draw_h: f32,
+}
+
+/// 按 `ScaleMode::AspectRatioStretch` 计算远端帧缓冲在当前视口中的居中渲染区域。
+/// 任一维度为 0 时返回 `None`。
+pub fn compute_aspect_ratio_viewport(
+    view_size: (usize, usize),
+    buf_size: (usize, usize),
+) -> Option<ViewportRect> {
+    let (view_w, view_h) = view_size;
+    let (buf_w, buf_h) = buf_size;
+    if view_w == 0 || view_h == 0 || buf_w == 0 || buf_h == 0 {
+        return None;
+    }
+    let vw = view_w as f64;
+    let vh = view_h as f64;
+    let bw = buf_w as f64;
+    let bh = buf_h as f64;
+    let scale = (vw / bw).min(vh / bh);
+    let draw_w = bw * scale;
+    let draw_h = bh * scale;
+    let offset_x = (vw - draw_w) * 0.5;
+    let offset_y = (vh - draw_h) * 0.5;
+    Some(ViewportRect {
+        offset_x: offset_x as f32,
+        offset_y: offset_y as f32,
+        draw_w: draw_w as f32,
+        draw_h: draw_h as f32,
+    })
+}
+
+/// 将主控窗口原始视口坐标 `(mx, my)` 经 `AspectRatioStretch` 逆投影为远端画面归一化坐标 `[0.0, 1.0]`。
+/// - `clamp_letterbox = false`（非拖拽悬停）：光标位于窗口外或上下/左右黑边（letterbox/pillarbox）时返回 `None`，避免误触远端；
+/// - `clamp_letterbox = true`（按住拖拽中）：光标移入黑边或窗口外时钳制到 `0.0..=1.0` 最近边缘，保证拖选与拖窗顺滑不中断。
+pub fn map_viewport_cursor_to_normalized(
+    mx: f32,
+    my: f32,
+    view_size: (usize, usize),
+    buf_size: (usize, usize),
+    clamp_letterbox: bool,
+) -> Option<(f32, f32)> {
+    if !mx.is_finite() || !my.is_finite() {
+        return None;
+    }
+    let vp = compute_aspect_ratio_viewport(view_size, buf_size)?;
+    let rel_x = mx - vp.offset_x;
+    let rel_y = my - vp.offset_y;
+    if !clamp_letterbox && (rel_x < 0.0 || rel_y < 0.0 || rel_x > vp.draw_w || rel_y > vp.draw_h) {
+        return None;
+    }
+    let denom_x = (vp.draw_w - 1.0).max(1.0);
+    let denom_y = (vp.draw_h - 1.0).max(1.0);
+    let nx = (rel_x / denom_x).clamp(0.0, 1.0);
+    let ny = (rel_y / denom_y).clamp(0.0, 1.0);
+    Some((nx, ny))
+}
+
 /// 将主控端 framebuffer 内的像素坐标精确归一化到 `[0.0, 1.0]`（覆盖 `[0, width-1]` 全范围并防御 NaN/Inf）。
 pub fn normalize_window_cursor(mx: f32, my: f32, buf_w: usize, buf_h: usize) -> (f32, f32) {
     let denom_x = buf_w.saturating_sub(1).max(1) as f32;
@@ -810,5 +873,169 @@ mod tests {
             map_abs_to_windows_virtual_desktop(99999, 99999, vd),
             (65535, 65535)
         );
+    }
+
+    #[test]
+    fn viewport_mapping_fixes_buf_ne_win_scale_and_reaches_all_four_corners() {
+        // 复现实测场景：主控窗口 1920×1080 观看 2560×1440 原生流（0.75 倍缩放，无黑边）
+        let view = (1920, 1080);
+        let buf = (2560, 1440);
+        let win_bounds = MonitorBounds {
+            origin_x: 0,
+            origin_y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.5,
+        };
+
+        // 四角与中心精确覆盖（误差 <= 1px）
+        let (nx0, ny0) = map_viewport_cursor_to_normalized(0.0, 0.0, view, buf, false).unwrap();
+        assert_eq!(win_bounds.map_normalized_to_abs(nx0, ny0), (0, 0));
+
+        let (nx1, ny1) =
+            map_viewport_cursor_to_normalized(1919.0, 1079.0, view, buf, false).unwrap();
+        assert_eq!(win_bounds.map_normalized_to_abs(nx1, ny1), (2559, 1439));
+
+        let (nxc, nyc) =
+            map_viewport_cursor_to_normalized(959.5, 539.5, view, buf, false).unwrap();
+        let (cx, cy) = win_bounds.map_normalized_to_abs(nxc, nyc);
+        assert!((cx - 1280).abs() <= 1 && (cy - 720).abs() <= 1);
+
+        // 复现实拍「文件传输」位置（~14.8%, 33.7%）不再缩水为 0.75 倍
+        let (nxf, nyf) =
+            map_viewport_cursor_to_normalized(284.0, 364.0, view, buf, false).unwrap();
+        assert!((nxf - 0.148).abs() < 0.002, "unexpected nxf={nxf}");
+        assert!((nyf - 0.337).abs() < 0.002, "unexpected nyf={nyf}");
+    }
+
+    #[test]
+    fn viewport_mapping_handles_top_bottom_letterbox_hover_ignore_and_drag_clamp() {
+        // 16:10 MacBook Retina 全屏（1512×982 逻辑点）观看 16:9 Windows（2560×1440）
+        // scale = 1512/2560 = 0.590625 => draw = 1512×850.5, offset_y = 65.75
+        let view = (1512, 982);
+        let buf = (2560, 1440);
+        let vp = compute_aspect_ratio_viewport(view, buf).unwrap();
+        assert!(vp.offset_x.abs() < 1e-3);
+        assert!((vp.offset_y - 65.75).abs() < 1e-3);
+        assert!((vp.draw_w - 1512.0).abs() < 1e-3);
+        assert!((vp.draw_h - 850.5).abs() < 1e-3);
+
+        // 非拖拽时移入顶部/底部黑边应忽略返回 None
+        assert_eq!(
+            map_viewport_cursor_to_normalized(756.0, 20.0, view, buf, false),
+            None
+        );
+        assert_eq!(
+            map_viewport_cursor_to_normalized(756.0, 960.0, view, buf, false),
+            None
+        );
+
+        // 按住拖拽时移入黑边应钳制到远端顶边/底边
+        let (tx, ty) = map_viewport_cursor_to_normalized(756.0, 20.0, view, buf, true).unwrap();
+        assert!((tx - 0.5).abs() < 0.002 && ty == 0.0);
+        let (bx, by) = map_viewport_cursor_to_normalized(756.0, 960.0, view, buf, true).unwrap();
+        assert!((bx - 0.5).abs() < 0.002 && by == 1.0);
+
+        // 有效画面左上与右下角精确落在 (0.0, 0.0) 与 (1.0, 1.0)
+        assert_eq!(
+            map_viewport_cursor_to_normalized(0.0, 65.75, view, buf, false),
+            Some((0.0, 0.0))
+        );
+        let (rx, ry) =
+            map_viewport_cursor_to_normalized(1511.0, 65.75 + 849.5, view, buf, false).unwrap();
+        assert!((rx - 1.0).abs() < 1e-4 && (ry - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn viewport_mapping_handles_left_right_pillarbox_and_invalid_inputs() {
+        // 21:9 带鱼屏（2560×1080）观看 16:9 远端（1920×1080）=> 左右各 320px 黑边
+        let view = (2560, 1080);
+        let buf = (1920, 1080);
+
+        // 左右黑边非拖拽忽略、拖拽钳制
+        assert_eq!(
+            map_viewport_cursor_to_normalized(100.0, 540.0, view, buf, false),
+            None
+        );
+        assert_eq!(
+            map_viewport_cursor_to_normalized(2400.0, 540.0, view, buf, false),
+            None
+        );
+        let (lx, _) = map_viewport_cursor_to_normalized(100.0, 540.0, view, buf, true).unwrap();
+        assert_eq!(lx, 0.0);
+        let (rx, _) = map_viewport_cursor_to_normalized(2400.0, 540.0, view, buf, true).unwrap();
+        assert_eq!(rx, 1.0);
+
+        // 有效区域边界精确直达
+        assert_eq!(
+            map_viewport_cursor_to_normalized(320.0, 0.0, view, buf, false),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            map_viewport_cursor_to_normalized(2239.0, 1079.0, view, buf, false),
+            Some((1.0, 1.0))
+        );
+
+        // NaN / Inf / 零尺寸安全防御
+        assert_eq!(
+            map_viewport_cursor_to_normalized(f32::NAN, 100.0, view, buf, true),
+            None
+        );
+        assert_eq!(
+            map_viewport_cursor_to_normalized(100.0, f32::INFINITY, view, buf, false),
+            None
+        );
+        assert_eq!(
+            map_viewport_cursor_to_normalized(100.0, 100.0, (0, 1080), buf, true),
+            None
+        );
+        assert_eq!(
+            map_viewport_cursor_to_normalized(100.0, 100.0, view, (1920, 0), true),
+            None
+        );
+    }
+
+    #[test]
+    fn end_to_end_macos_retina_and_windows_hidpi_negative_origin_pipeline() {
+        // macOS Retina 被控端（逻辑尺寸 1512×982, scale=2.0）+ Windows 1280×720 窗口观看
+        let mac_bounds = MonitorBounds {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1512,
+            height: 982,
+            scale_factor: 2.0,
+        };
+        // 视口 1280×720 观看 1512×982（高受限：scale = 720/982 => draw_w ≈ 1108.6, offset_x ≈ 85.7）
+        let vp = compute_aspect_ratio_viewport((1280, 720), (1512, 982)).unwrap();
+        let (nx, ny) = map_viewport_cursor_to_normalized(
+            vp.offset_x + vp.draw_w * 0.5,
+            vp.offset_y + vp.draw_h * 0.5,
+            (1280, 720),
+            (1512, 982),
+            false,
+        )
+        .unwrap();
+        let (mx, my) = mac_bounds.map_normalized_to_abs(nx, ny);
+        assert!((mx - 756).abs() <= 1 && (my - 491).abs() <= 1);
+
+        // Windows 负原点左侧副屏（-1920, 0, 1920×1080）+ 虚拟桌面 4480×1440
+        let left_win = MonitorBounds {
+            origin_x: -1920,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+            scale_factor: 1.25,
+        };
+        let vd = VirtualDesktopRect {
+            origin_x: -1920,
+            origin_y: 0,
+            width: 4480,
+            height: 1440,
+        };
+        let (nx0, ny0) =
+            map_viewport_cursor_to_normalized(0.0, 0.0, (1280, 720), (1920, 1080), false).unwrap();
+        let (ax, ay) = left_win.map_normalized_to_abs(nx0, ny0);
+        assert_eq!((ax, ay), (-1920, 0));
+        assert_eq!(map_abs_to_windows_virtual_desktop(ax, ay, vd), (0, 0));
     }
 }
