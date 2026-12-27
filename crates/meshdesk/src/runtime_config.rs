@@ -23,12 +23,12 @@ use crate::host_service::HostRuntimeConfig;
 pub const DEFAULT_KEY_FILE: &str = "meshdesk.key";
 /// 默认本机文件传输共享目录名。
 pub const DEFAULT_TRANSFER_DIR: &str = "meshdesk-shared";
-/// 默认远控画面最大编码宽度。
-pub const DEFAULT_MAX_WIDTH: u16 = 1280;
+/// 默认远控画面最大编码宽度（0 表示不限，原生直出最高 4K/Retina）。
+pub const DEFAULT_MAX_WIDTH: u16 = 0;
 /// 默认目标帧率。
 pub const DEFAULT_FPS: u8 = 30;
-/// 默认初始码率上限（kbps）。
-pub const DEFAULT_BITRATE_KBPS: u32 = 4000;
+/// 默认初始码率上限（kbps，运行时随分辨率与 BPP 动态联动）。
+pub const DEFAULT_BITRATE_KBPS: u32 = 8000;
 /// 默认显示器编号。
 pub const DEFAULT_MONITOR: usize = 0;
 

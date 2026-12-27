@@ -2532,7 +2532,7 @@ impl MeshDeskApp {
         ui.columns(4, |cols| {
             for (idx, (title, sub, mw, fps, br)) in [
                 ("低带宽省流", "1280px · 20帧 · 1.5M", 1280u16, 20u8, 1500u32),
-                ("均衡推荐", "1280px · 30帧 · 4M", 1280, 30, 4000),
+                ("均衡推荐", "原生 · 30帧 · 8M", 0, 30, 8000),
                 ("办公高清", "1920px · 30帧 · 8M", 1920, 30, 8000),
                 ("原生高帧", "原生 · 60帧 · 16M", 0, 60, 16000),
             ]
@@ -2618,6 +2618,7 @@ impl MeshDeskApp {
                             (1600, "1600 px（高清）"),
                             (1920, "1920 px（1080p）"),
                             (2560, "2560 px（2K 超清）"),
+                            (3840, "3840 px（4K 原生）"),
                         ] {
                             if ui
                                 .selectable_value(&mut self.state.draft.client_max_width, val, label)

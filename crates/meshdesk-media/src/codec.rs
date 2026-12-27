@@ -11,12 +11,17 @@ use openh264::formats::YUVSource;
 use openh264::nal_units;
 
 use crate::convert::{
-    compute_target_dims, frame_fingerprint_rgba, i420_to_xrgb_u32_into, rgba_to_i420_scaled_into,
+    ColorSpace, compute_target_dims, frame_fingerprint_rgba, i420_to_xrgb_u32_with_color_into,
+    rgba_to_i420_scaled_with_color_into,
 };
 
 /// 定期 IDR 间隔（约 6 秒 @ 30fps）：在具备闭环 `RequestKeyframe` 与发送端丢帧补 IDR 后，
 /// 适当拉长周期 IDR 可减少平稳链路上的带宽毛刺。
 const PERIODIC_IDR_INTERVAL_FRAMES: u64 = 180;
+
+/// 画面静止超过该时长后补发一帧高码率高清 IDR（still-frame refinement），
+/// 消除动态编码阶段遗留的文字振铃与块效应。
+const STILL_REFINE_DELAY: Duration = Duration::from_millis(250);
 
 /// H.264 编码后的一帧 Annex-B 数据包。
 #[derive(Debug, Clone)]
@@ -330,17 +335,22 @@ impl<'a> YUVSource for ReusableI420<'a> {
 /// 跨平台低延迟、低资源占用桌面 H.264 Annex-B 编码器：
 /// - 严格限制 OpenH264 最多使用 2 个编码线程，防止打满全部 CPU 核心；
 /// - 复用内部 I420 缓冲区，消除每帧数 MB 堆分配；
-/// - 内置静止画面指纹检测，桌面无变化时跳过转换与编码。
+/// - 支持协商色彩矩阵（BT.601 Studio 兼容旧端 / BT.709 Full-Range 消除桌面文字偏色）；
+/// - 内置静止画面指纹检测与 250ms 静止高清补帧（still-frame refinement）。
 pub struct H264Encoder {
     encoder: Encoder,
     max_width: usize,
     bitrate_kbps: u32,
     fps: u8,
+    color_space: ColorSpace,
     encoded_frames: u64,
     last_encoded_dims: Option<(usize, usize)>,
     yuv_scratch: Vec<u8>,
     last_fingerprint: Option<u64>,
     pending_force_idr: bool,
+    last_change_at: Instant,
+    still_refined: bool,
+    boosted_for_still: bool,
 }
 
 impl H264Encoder {
@@ -349,18 +359,35 @@ impl H264Encoder {
     }
 
     pub fn with_settings(max_width: usize, bitrate_kbps: u32, fps: u8) -> Result<Self> {
+        Self::with_settings_and_color(max_width, bitrate_kbps, fps, ColorSpace::Bt601Studio)
+    }
+
+    pub fn with_settings_and_color(
+        max_width: usize,
+        bitrate_kbps: u32,
+        fps: u8,
+        color_space: ColorSpace,
+    ) -> Result<Self> {
         let encoder = Self::build_encoder(bitrate_kbps, fps)?;
         Ok(Self {
             encoder,
             max_width,
             bitrate_kbps,
             fps,
+            color_space,
             encoded_frames: 0,
             last_encoded_dims: None,
             yuv_scratch: Vec::new(),
             last_fingerprint: None,
             pending_force_idr: true,
+            last_change_at: Instant::now(),
+            still_refined: false,
+            boosted_for_still: false,
         })
+    }
+
+    pub fn color_space(&self) -> ColorSpace {
+        self.color_space
     }
 
     fn build_encoder(bitrate_kbps: u32, fps: u8) -> Result<Encoder> {
@@ -382,12 +409,15 @@ impl H264Encoder {
 
     /// 运行时动态调整码率与帧率（ABR 触发时调用），并立即强制输出 IDR 关键帧。
     pub fn reconfigure(&mut self, bitrate_kbps: u32, fps: u8) -> Result<()> {
-        if bitrate_kbps == self.bitrate_kbps && fps == self.fps {
+        if bitrate_kbps == self.bitrate_kbps && fps == self.fps && !self.boosted_for_still {
             return Ok(());
         }
         self.encoder = Self::build_encoder(bitrate_kbps, fps)?;
         self.bitrate_kbps = bitrate_kbps;
         self.fps = fps;
+        self.boosted_for_still = false;
+        self.still_refined = false;
+        self.last_change_at = Instant::now();
         self.last_encoded_dims = None;
         self.last_fingerprint = None;
         self.pending_force_idr = true;
@@ -404,6 +434,8 @@ impl H264Encoder {
         self.max_width = max_width;
         self.last_fingerprint = None;
         self.pending_force_idr = true;
+        self.still_refined = false;
+        self.last_change_at = Instant::now();
         true
     }
 
@@ -411,6 +443,8 @@ impl H264Encoder {
     pub fn force_keyframe(&mut self) {
         self.last_fingerprint = None;
         self.pending_force_idr = true;
+        self.still_refined = false;
+        self.last_change_at = Instant::now();
         self.encoder.force_intra_frame();
     }
 
@@ -427,16 +461,52 @@ impl H264Encoder {
         let dims_changed = self
             .last_encoded_dims
             .is_some_and(|prev| prev != (dst_w, dst_h));
-        let need_idr = force_idr || self.pending_force_idr || dims_changed;
+        let mut need_idr = force_idr || self.pending_force_idr || dims_changed;
         let fp = frame_fingerprint_rgba(rgba, src_w, src_h);
         if !need_idr && self.last_fingerprint == Some(fp) {
             return Ok(None);
         }
+        if self.boosted_for_still {
+            self.encoder = Self::build_encoder(self.bitrate_kbps, self.fps)?;
+            self.boosted_for_still = false;
+            need_idr = true;
+        }
         let pkt = self.encode_rgba_inner(rgba, src_w, src_h, need_idr)?;
         if !pkt.data.is_empty() {
             self.last_fingerprint = Some(fp);
+            self.last_change_at = Instant::now();
+            self.still_refined = false;
         }
         Ok(Some(pkt))
+    }
+
+    /// 当画面静止满 `STILL_REFINE_DELAY`（250ms）且尚未补发高清帧时，
+    /// 临时提升码率（1.5×，封顶 20 Mbps）输出 1 帧高清晰度 IDR，并在下次画面变化时自动恢复原码率。
+    pub fn encode_still_refinement_if_due(
+        &mut self,
+        rgba: &[u8],
+        src_w: usize,
+        src_h: usize,
+        now: Instant,
+    ) -> Result<Option<H264EncodedPacket>> {
+        if self.still_refined || self.last_fingerprint.is_none() || self.pending_force_idr {
+            return Ok(None);
+        }
+        if now.saturating_duration_since(self.last_change_at) < STILL_REFINE_DELAY {
+            return Ok(None);
+        }
+        let refine_br = (self.bitrate_kbps.saturating_mul(3) / 2).clamp(6000, 20_000);
+        if refine_br != self.bitrate_kbps {
+            self.encoder = Self::build_encoder(refine_br, self.fps)?;
+            self.boosted_for_still = true;
+        }
+        let pkt = self.encode_rgba_inner(rgba, src_w, src_h, true)?;
+        self.still_refined = true;
+        if pkt.data.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(pkt))
+        }
     }
 
     /// 无条件编码一帧 RGBA 画面为 H.264 Annex-B 码流。
@@ -447,10 +517,17 @@ impl H264Encoder {
         src_h: usize,
         force_idr: bool,
     ) -> Result<H264EncodedPacket> {
-        let need_idr = force_idr || self.pending_force_idr;
+        let mut need_idr = force_idr || self.pending_force_idr;
+        if self.boosted_for_still {
+            self.encoder = Self::build_encoder(self.bitrate_kbps, self.fps)?;
+            self.boosted_for_still = false;
+            need_idr = true;
+        }
         let pkt = self.encode_rgba_inner(rgba, src_w, src_h, need_idr)?;
         if !pkt.data.is_empty() {
             self.last_fingerprint = Some(frame_fingerprint_rgba(rgba, src_w, src_h));
+            self.last_change_at = Instant::now();
+            self.still_refined = false;
         }
         Ok(pkt)
     }
@@ -468,11 +545,21 @@ impl H264Encoder {
             .is_some_and(|prev| prev != (dst_w, dst_h));
         if dims_changed {
             self.encoder = Self::build_encoder(self.bitrate_kbps, self.fps)?;
+            self.boosted_for_still = false;
+            self.still_refined = false;
             self.last_fingerprint = None;
             self.pending_force_idr = true;
         }
 
-        rgba_to_i420_scaled_into(rgba, src_w, src_h, dst_w, dst_h, &mut self.yuv_scratch);
+        rgba_to_i420_scaled_with_color_into(
+            rgba,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            self.color_space,
+            &mut self.yuv_scratch,
+        );
 
         let y_size = dst_w * dst_h;
         let uv_size = (dst_w / 2) * (dst_h / 2);
@@ -512,6 +599,7 @@ impl H264Encoder {
 
 /// 跨平台 H.264 Annex-B 解码器：
 /// - 直接将 OpenH264 输出的 I420 平面单遍转换为 `0x00RRGGBB`（省去中间 RGBA 3.7~8.3MB 缓冲与二次拷贝）；
+/// - 支持按帧色彩空间标志（BT.601 Studio / BT.709 Full-Range）精准还原色彩；
 /// - 支持外部回收复用 `Vec<u32>` 帧缓冲，消除每帧数 MB 堆分配；
 /// - 不再静默吞掉解码错误，向上游返回 `Err` 以触发 IDR 恢复闭环。
 pub struct H264Decoder {
@@ -525,12 +613,13 @@ impl H264Decoder {
         Ok(Self { decoder })
     }
 
-    /// 解码一帧 H.264 Annex-B 码流到可复用的 `reuse_xrgb` 缓冲中（零每帧堆分配）。
-    pub fn decode_to_display_into(
+    /// 按指定色彩矩阵解码一帧 H.264 Annex-B 码流到可复用的 `reuse_xrgb` 缓冲中（零每帧堆分配）。
+    pub fn decode_to_display_with_color_into(
         &mut self,
         frame_id: u64,
         pts_us: u64,
         annex_b: &[u8],
+        color_space: ColorSpace,
         mut reuse_xrgb: Vec<u32>,
     ) -> Result<Option<DecodedDisplayFrame>> {
         let mut decoded_dims = None;
@@ -541,7 +630,7 @@ impl H264Decoder {
                 Ok(Some(yuv)) => {
                     let (w, h) = yuv.dimensions();
                     let (y_stride, u_stride, v_stride) = yuv.strides();
-                    i420_to_xrgb_u32_into(
+                    i420_to_xrgb_u32_with_color_into(
                         yuv.y(),
                         yuv.u(),
                         yuv.v(),
@@ -550,6 +639,7 @@ impl H264Decoder {
                         v_stride,
                         w,
                         h,
+                        color_space,
                         &mut reuse_xrgb,
                     );
                     decoded_dims = Some((w, h));
@@ -576,6 +666,23 @@ impl H264Decoder {
         }
 
         Ok(None)
+    }
+
+    /// 解码一帧 H.264 Annex-B 码流到可复用的 `reuse_xrgb` 缓冲中（默认 BT.601 Studio 兼容接口）。
+    pub fn decode_to_display_into(
+        &mut self,
+        frame_id: u64,
+        pts_us: u64,
+        annex_b: &[u8],
+        reuse_xrgb: Vec<u32>,
+    ) -> Result<Option<DecodedDisplayFrame>> {
+        self.decode_to_display_with_color_into(
+            frame_id,
+            pts_us,
+            annex_b,
+            ColorSpace::Bt601Studio,
+            reuse_xrgb,
+        )
     }
 
     /// 解码一帧 H.264 Annex-B 码流为 `0x00RRGGBB` 缓冲（兼容接口）。
@@ -758,6 +865,71 @@ mod tests {
             .expect("dec 480")
             .expect("disp 480");
         assert_eq!((d3.width, d3.height), (480, 270));
+    }
+
+    #[test]
+    fn h264_bt709_full_roundtrip_and_still_refinement_fires_once_per_pause() {
+        let mut enc = H264Encoder::with_settings_and_color(640, 2000, 30, ColorSpace::Bt709Full)
+            .expect("init bt709 encoder");
+        assert_eq!(enc.color_space(), ColorSpace::Bt709Full);
+        let mut dec = H264Decoder::new().expect("init decoder");
+
+        let f1 = make_frame_rgba(320, 180, 12);
+        let p1 = enc
+            .encode_rgba_if_changed(&f1, 320, 180, true)
+            .expect("enc 1")
+            .expect("pkt 1");
+        assert!(p1.keyframe);
+        let d1 = dec
+            .decode_to_display_with_color_into(1, 1000, &p1.data, ColorSpace::Bt709Full, Vec::new())
+            .expect("dec 1")
+            .expect("disp 1");
+        assert_eq!((d1.width, d1.height), (320, 180));
+
+        // 静止不足 250ms 不触发补帧
+        assert!(
+            enc.encode_still_refinement_if_due(&f1, 320, 180, Instant::now())
+                .expect("still early")
+                .is_none()
+        );
+
+        // 静止超过 250ms 后触发 1 次高码率高清 IDR，且同一静止期不重复触发
+        let later = Instant::now() + Duration::from_millis(300);
+        let refine = enc
+            .encode_still_refinement_if_due(&f1, 320, 180, later)
+            .expect("still refine")
+            .expect("should emit refinement IDR");
+        assert!(refine.keyframe);
+        let d_ref = dec
+            .decode_to_display_with_color_into(
+                2,
+                2000,
+                &refine.data,
+                ColorSpace::Bt709Full,
+                d1.xrgb,
+            )
+            .expect("dec refine")
+            .expect("disp refine");
+        assert_eq!((d_ref.width, d_ref.height), (320, 180));
+        assert!(
+            enc.encode_still_refinement_if_due(&f1, 320, 180, later + Duration::from_secs(1))
+                .expect("still second")
+                .is_none(),
+            "refinement must fire at most once per static pause"
+        );
+
+        // 下一次画面变化时自动恢复原码率并安全输出 IDR
+        let f2 = make_frame_rgba(320, 180, 55);
+        let p3 = enc
+            .encode_rgba_if_changed(&f2, 320, 180, false)
+            .expect("enc next change")
+            .expect("pkt next change");
+        assert!(p3.keyframe, "restoring bitrate after still refinement must emit IDR");
+        let d3 = dec
+            .decode_to_display_with_color_into(3, 3000, &p3.data, ColorSpace::Bt709Full, d_ref.xrgb)
+            .expect("dec next change")
+            .expect("disp next change");
+        assert_eq!((d3.width, d3.height), (320, 180));
     }
 
     #[test]

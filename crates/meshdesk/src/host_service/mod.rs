@@ -292,6 +292,7 @@ impl ProtocolHandler for SessionHandler {
                     bitrate_kbps,
                     monitor_index,
                     access_token,
+                    color_bt709_full,
                 } => {
                     if let Some(active) = &pipeline {
                         active.request_keyframe();
@@ -352,6 +353,7 @@ impl ProtocolHandler for SessionHandler {
                         monitor_index,
                         default_monitor: snap.default_monitor,
                         default_bitrate_kbps: snap.default_bitrate_kbps,
+                        color_bt709_full,
                     }) {
                         Ok(l) => l,
                         Err(err) => {
@@ -372,10 +374,13 @@ impl ProtocolHandler for SessionHandler {
                         mon_count = layout.monitor_count,
                         screen_w = layout.screen_width,
                         screen_h = layout.screen_height,
+                        capture_w = layout.capture_width,
+                        capture_h = layout.capture_height,
                         enc_w = layout.enc_width,
                         enc_h = layout.enc_height,
                         fps = layout.fps,
                         bitrate_kbps = layout.bitrate_kbps,
+                        color_space = ?layout.color_space,
                         "starting adaptive screen stream"
                     );
 
@@ -396,6 +401,8 @@ impl ProtocolHandler for SessionHandler {
                             codec: "h264".to_string(),
                             screen_width: layout.screen_width,
                             screen_height: layout.screen_height,
+                            capture_width: layout.capture_width,
+                            capture_height: layout.capture_height,
                             monitor_index: layout.monitor_index,
                             monitor_count: layout.monitor_count,
                             host_os: PlatformOs::current(),
@@ -468,7 +475,7 @@ impl ProtocolHandler for SessionHandler {
                     encode_max_width,
                     request_host_mode_match,
                 } => {
-                    if let Some(active) = &pipeline {
+                    if let Some(active) = pipeline.as_mut() {
                         active.apply_viewport(
                             logical_width,
                             logical_height,

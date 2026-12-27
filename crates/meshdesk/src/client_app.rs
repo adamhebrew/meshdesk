@@ -17,6 +17,7 @@ use meshdesk_media::{
         DecodedDisplayFrame, H264Decoder, RecoveryDecision, VideoRecoveryTracker, VideoWatchdog,
         WatchdogAction,
     },
+    convert::ColorSpace,
     freshness::FreshnessSlot,
     input::{
         CrossPlatformKeyMapper, KeymapMode, MouseCoalescer, ScaleFilter, ScrollNormalizer,
@@ -298,7 +299,7 @@ pub fn run_remote_desktop_gui(
     let remote_host_os = Arc::new(Mutex::new(PlatformOs::Unknown));
     let remote_input_proto_ver = Arc::new(AtomicU8::new(0));
     let remote_display_proto_ver = Arc::new(AtomicU8::new(0));
-    let remote_screen_size = Arc::new(Mutex::new((0u16, 0u16)));
+    let remote_capture_size = Arc::new(Mutex::new((0u16, 0u16)));
     let remote_available_modes: Arc<Mutex<Vec<RemoteDisplayModeInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let shared_notice: Arc<Mutex<Option<(String, Instant)>>> = Arc::new(Mutex::new(None));
     let live_fps = Arc::new(AtomicU32::new(0));
@@ -364,11 +365,17 @@ pub fn run_remote_desktop_gui(
                         dec_awaiting.store(recovery.is_awaiting_keyframe(), Ordering::Relaxed);
                     }
                 }
+                let color_space = if pkt.header.is_bt709_full() {
+                    ColorSpace::Bt709Full
+                } else {
+                    ColorSpace::Bt601Studio
+                };
                 let reuse_buf = dec_recycle.try_take().unwrap_or_default();
-                match decoder.decode_to_display_into(
+                match decoder.decode_to_display_with_color_into(
                     pkt.header.frame_id,
                     pkt.header.pts_us,
                     &pkt.payload,
+                    color_space,
                     reuse_buf,
                 ) {
                     Ok(Some(frame)) => {
@@ -420,7 +427,7 @@ pub fn run_remote_desktop_gui(
     let net_host_os = Arc::clone(&remote_host_os);
     let net_input_proto_ver = Arc::clone(&remote_input_proto_ver);
     let net_display_proto_ver = Arc::clone(&remote_display_proto_ver);
-    let net_screen_size = Arc::clone(&remote_screen_size);
+    let net_capture_size = Arc::clone(&remote_capture_size);
     let net_available_modes = Arc::clone(&remote_available_modes);
     let net_notice = Arc::clone(&shared_notice);
     let net_fps = Arc::clone(&live_fps);
@@ -721,6 +728,7 @@ pub fn run_remote_desktop_gui(
                             bitrate_kbps: net_cfg.bitrate_kbps,
                             monitor_index: net_cfg.monitor,
                             access_token: net_cfg.access_token.clone(),
+                            color_bt709_full: true,
                         },
                     )
                     .await
@@ -764,7 +772,7 @@ pub fn run_remote_desktop_gui(
                     let recv_host_os = Arc::clone(&net_host_os);
                     let recv_input_proto_ver = Arc::clone(&net_input_proto_ver);
                     let recv_display_proto_ver = Arc::clone(&net_display_proto_ver);
-                    let recv_screen_size = Arc::clone(&net_screen_size);
+                    let recv_capture_size = Arc::clone(&net_capture_size);
                     let recv_available_modes = Arc::clone(&net_available_modes);
                     let recv_host_locked = Arc::clone(&net_host_locked);
                     let recv_notice = Arc::clone(&net_notice);
@@ -795,6 +803,8 @@ pub fn run_remote_desktop_gui(
                                     codec,
                                     screen_width,
                                     screen_height,
+                                    capture_width,
+                                    capture_height,
                                     monitor_index,
                                     monitor_count,
                                     host_os,
@@ -816,10 +826,15 @@ pub fn run_remote_desktop_gui(
                                         .store(input_protocol_version, Ordering::Relaxed);
                                     recv_display_proto_ver
                                         .store(display_protocol_version, Ordering::Relaxed);
-                                    if screen_width > 0 && screen_height > 0
-                                        && let Ok(mut scr) = recv_screen_size.lock()
+                                    let (cap_w, cap_h) = if capture_width > 0 && capture_height > 0 {
+                                        (capture_width, capture_height)
+                                    } else {
+                                        (screen_width, screen_height)
+                                    };
+                                    if cap_w > 0 && cap_h > 0
+                                        && let Ok(mut scr) = recv_capture_size.lock()
                                     {
-                                        *scr = (screen_width, screen_height);
+                                        *scr = (cap_w, cap_h);
                                     }
                                     if !available_modes.is_empty()
                                         && let Ok(mut modes_slot) = recv_available_modes.lock()
@@ -831,6 +846,8 @@ pub fn run_remote_desktop_gui(
                                         height,
                                         screen_width,
                                         screen_height,
+                                        capture_width = cap_w,
+                                        capture_height = cap_h,
                                         fps,
                                         %codec,
                                         monitor_index,
@@ -1222,7 +1239,11 @@ pub fn run_remote_desktop_gui(
         })
         .context("failed to spawn network runtime thread")?;
 
-    let init_width = (cfg.max_width as usize).clamp(640, 1920);
+    let init_width = if cfg.max_width == 0 {
+        1280
+    } else {
+        (cfg.max_width as usize).clamp(640, 1920)
+    };
     let init_height = (init_width * 9 / 16).max(360);
     let poll_interval = Duration::from_millis((500 / (cfg.fps as u64).clamp(15, 60)).clamp(4, 16));
 
@@ -1249,7 +1270,7 @@ pub fn run_remote_desktop_gui(
         remote_host_os,
         remote_input_proto_ver,
         remote_display_proto_ver,
-        remote_screen_size,
+        remote_capture_size,
         remote_available_modes,
         shared_notice,
         live_fps,
@@ -1604,7 +1625,7 @@ struct ViewerApp {
     remote_host_os: Arc<Mutex<PlatformOs>>,
     remote_input_proto_ver: Arc<AtomicU8>,
     remote_display_proto_ver: Arc<AtomicU8>,
-    remote_screen_size: Arc<Mutex<(u16, u16)>>,
+    remote_capture_size: Arc<Mutex<(u16, u16)>>,
     remote_available_modes: Arc<Mutex<Vec<RemoteDisplayModeInfo>>>,
     shared_notice: Arc<Mutex<Option<(String, Instant)>>>,
     live_fps: Arc<AtomicU32>,
@@ -1735,7 +1756,7 @@ impl ViewerApp {
         let lw = logical.width.round().clamp(1.0, u16::MAX as f64) as u16;
         let lh = logical.height.round().clamp(1.0, u16::MAX as f64) as u16;
         let (sw, sh) = self
-            .remote_screen_size
+            .remote_capture_size
             .lock()
             .map(|s| *s)
             .unwrap_or((0, 0));
@@ -1749,8 +1770,11 @@ impl ViewerApp {
             remote_screen,
             self.initial_max_width as usize,
         );
+        let native_aligned_w = (remote_screen.0 & !7).clamp(640, 3840) as u16;
         let want_host_mode = self.match_host_display_mode && self.supports_display_v2();
-        let encode_changed = target_w >= 640 && target_w.abs_diff(self.last_sent_encode_width) >= 64;
+        let encode_changed = target_w >= 640
+            && (target_w.abs_diff(self.last_sent_encode_width) >= 64
+                || (target_w == native_aligned_w && target_w != self.last_sent_encode_width));
         let host_mode_changed = want_host_mode
             && (force_host_mode
                 || self.last_sent_host_mode_logical.is_none_or(|(pw, ph)| {
@@ -1948,11 +1972,23 @@ impl ViewerApp {
         } else {
             String::new()
         };
+        let (cap_w, cap_h) = self
+            .remote_capture_size
+            .lock()
+            .map(|s| *s)
+            .unwrap_or((0, 0));
+        let res_label = if cap_w > 0
+            && cap_h > 0
+            && (cap_w as usize).abs_diff(self.frame_width) > 8
+        {
+            format!("{}×{} (源{}×{})", self.frame_width, self.frame_height, cap_w, cap_h)
+        } else {
+            format!("{}×{}", self.frame_width, self.frame_height)
+        };
         let hk = hotkey_modifier_label();
         if let Some(vp) = &self.viewport {
             vp.window.set_title(&format!(
-                "MeshDesk · {}×{} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 Z缩放 A贴合 F滤镜 D分辨率 P切分辨率 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出",
-                self.frame_width, self.frame_height
+                "MeshDesk · {res_label} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 Z缩放 A贴合 F滤镜 D分辨率 P切分辨率 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出"
             ));
         }
     }
@@ -2084,7 +2120,12 @@ impl ViewerApp {
                         if let Some(idx) = next_idx {
                             let mode = &modes[idx];
                             let scale_x100 = if mode.hidpi { 200 } else { 100 };
-                            let enc_w = mode.width.clamp(640, self.initial_max_width.max(2560));
+                            let cap = if self.initial_max_width == 0 {
+                                3840
+                            } else {
+                                self.initial_max_width.clamp(640, 3840)
+                            };
+                            let enc_w = mode.width.clamp(640, cap);
                             let _ = self.prio_tx.try_send(ControlMessage::SetViewport {
                                 logical_width: mode.width,
                                 logical_height: mode.height,
@@ -2603,7 +2644,12 @@ impl ApplicationHandler for ViewerApp {
                         .map(|vp| (vp.window.scale_factor().max(0.5) * 100.0).round() as u16)
                         .unwrap_or(100)
                         .clamp(50, 500);
-                    let enc_w = pw.clamp(640, self.initial_max_width.max(2560));
+                    let cap = if self.initial_max_width == 0 {
+                        3840
+                    } else {
+                        self.initial_max_width.clamp(640, 3840)
+                    };
+                    let enc_w = pw.clamp(640, cap);
                     if self
                         .prio_tx
                         .try_send(ControlMessage::SetViewport {

@@ -786,7 +786,11 @@ pub fn compute_initial_fitted_logical_size(
     Some(((w.round() as u32).max(320), (h.round() as u32).max(200)))
 }
 
-/// 根据主控视口物理尺寸与被控屏原始尺寸计算动态编码最大宽度（64px 量化、下限 640、上限 2560 或用户显式上限）。
+/// 根据主控视口物理尺寸与被控屏物理采集尺寸计算动态编码最大宽度：
+/// - `user_cap_width == 0` 表示不限（默认原生直出，最高支持 3840 4K/Retina）；
+/// - `user_cap_width > 0` 表示显式上限（钳制到 `640..=3840`）；
+/// - 当视口已足够容纳源画面（`draw_w >= sw`）时直接返回源宽 8px 对齐值，避免 64px 量化损失原生像素；
+/// - 否则采用 64px 阶梯量化，防止窗口微小拖拽频繁触发编码器重建。
 pub fn compute_dynamic_encode_width(
     view_phys: (usize, usize),
     remote_screen: (usize, usize),
@@ -794,15 +798,24 @@ pub fn compute_dynamic_encode_width(
 ) -> u16 {
     let (vw, vh) = view_phys;
     let (sw, sh) = remote_screen;
+    let ceiling = if user_cap_width == 0 {
+        3840
+    } else {
+        user_cap_width.clamp(640, 3840)
+    };
     if vw == 0 || vh == 0 || sw == 0 || sh == 0 {
-        return (user_cap_width.clamp(640, 2560)) as u16;
+        return ceiling as u16;
     }
     let fit_scale = (vw as f64 / sw as f64).min(vh as f64 / sh as f64);
     let draw_w = (sw as f64 * fit_scale).round() as usize;
-    // 64px 阶梯量化，防止窗口微小变动频繁触发编码器重建
-    let quantized = ((draw_w + 31) / 64).saturating_mul(64).max(640);
-    let upper = sw.min(2560.max(user_cap_width));
-    quantized.min(upper).max(640.min(sw)) as u16
+    let upper = sw.min(ceiling);
+    let target = if draw_w >= sw {
+        (sw & !7).max(640.min(sw))
+    } else {
+        // 64px 阶梯量化，防止窗口微小变动频繁触发编码器重建
+        ((draw_w + 31) / 64).saturating_mul(64).max(640)
+    };
+    target.min(upper).max(640.min(sw)) as u16
 }
 
 /// 将主控端 framebuffer 内的像素坐标精确归一化到 `[0.0, 1.0]`（覆盖 `[0, width-1]` 全范围并防御 NaN/Inf）。
@@ -2138,9 +2151,15 @@ mod tests {
 
     #[test]
     fn dynamic_encode_width_quantizes_and_clamps_across_dpi_and_aspects() {
-        assert_eq!(compute_dynamic_encode_width((3024, 1964), (2560, 1440), 1280), 2560);
-        assert_eq!(compute_dynamic_encode_width((960, 540), (2560, 1440), 1280), 960);
-        assert_eq!(compute_dynamic_encode_width((2560, 1080), (1920, 1080), 1280), 1920);
-        assert_eq!(compute_dynamic_encode_width((400, 300), (1920, 1080), 1280), 640);
+        // user_cap_width == 0（原生不限）：最高直出 4K / Retina 物理宽度
+        assert_eq!(compute_dynamic_encode_width((3024, 1964), (3024, 1964), 0), 3024);
+        assert_eq!(compute_dynamic_encode_width((3840, 2160), (3840, 2160), 0), 3840);
+        assert_eq!(compute_dynamic_encode_width((3024, 1964), (2560, 1440), 0), 2560);
+        assert_eq!(compute_dynamic_encode_width((960, 540), (2560, 1440), 0), 960);
+        assert_eq!(compute_dynamic_encode_width((2560, 1080), (1920, 1080), 0), 1920);
+        assert_eq!(compute_dynamic_encode_width((400, 300), (1920, 1080), 0), 640);
+        // 显式指定上限时严格遵守
+        assert_eq!(compute_dynamic_encode_width((3024, 1964), (2560, 1440), 1920), 1920);
+        assert_eq!(compute_dynamic_encode_width((3024, 1964), (2560, 1440), 1280), 1280);
     }
 }
