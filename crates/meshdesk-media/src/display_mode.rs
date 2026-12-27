@@ -387,6 +387,37 @@ impl Drop for DisplayModeGuard {
     }
 }
 
+/// 枚举指定显示器所有桌面可用模式，按 `(logical_width, logical_height, is_hidpi)` 去重并按面积降序返回（上限 24 项）。
+pub fn list_usable_display_modes(bounds: MonitorBounds) -> Vec<DisplayMode> {
+    let Ok(Some((_, _, raw_modes))) = platform_query_display(bounds) else {
+        return Vec::new();
+    };
+    let mut dedup: Vec<DisplayMode> = Vec::new();
+    for m in raw_modes.into_iter().filter(is_candidate_desktop_usable) {
+        if let Some(existing) = dedup.iter_mut().find(|e| {
+            e.logical_width == m.logical_width
+                && e.logical_height == m.logical_height
+                && e.is_hidpi == m.is_hidpi
+        }) {
+            if m.refresh_hz_x100 > existing.refresh_hz_x100 {
+                *existing = m;
+            }
+        } else {
+            dedup.push(m);
+        }
+    }
+    dedup.sort_by(|a, b| {
+        let area_a = (a.logical_width as u64) * (a.logical_height as u64);
+        let area_b = (b.logical_width as u64) * (b.logical_height as u64);
+        area_b
+            .cmp(&area_a)
+            .then_with(|| b.is_hidpi.cmp(&a.is_hidpi))
+            .then_with(|| b.refresh_hz_x100.cmp(&a.refresh_hz_x100))
+    });
+    dedup.truncate(24);
+    dedup
+}
+
 fn platform_query_display(
     bounds: MonitorBounds,
 ) -> Result<Option<(DisplayTargetKey, DisplayMode, Vec<DisplayMode>)>> {

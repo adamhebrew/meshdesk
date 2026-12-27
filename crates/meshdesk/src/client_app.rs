@@ -29,7 +29,8 @@ use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioStartRequest, AudioStartResponse,
     ControlMessage, DISPLAY_PROTOCOL_V1_VIEWPORT, DISPLAY_PROTOCOL_V2_HOST_MODE, HostDesktopState,
     INPUT_PROTOCOL_V2_SCANCODE, InputEvent, KeyCode, MouseButtonKind, PlatformOs,
-    VideoFrameHeader, read_audio_frame, read_frame, read_video_frame, write_frame,
+    RemoteDisplayModeInfo, VideoFrameHeader, read_audio_frame, read_frame, read_video_frame,
+    write_frame,
 };
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
@@ -61,6 +62,7 @@ use crate::remote_client::{
 };
 use crate::runtime_config::{
     DiagnosticJob, DiagnosticMode, FileTransferAction, FileTransferJob, RemoteSessionSpec,
+    parse_resolution_preset,
 };
 
 struct RawEncodedVideo {
@@ -297,6 +299,7 @@ pub fn run_remote_desktop_gui(
     let remote_input_proto_ver = Arc::new(AtomicU8::new(0));
     let remote_display_proto_ver = Arc::new(AtomicU8::new(0));
     let remote_screen_size = Arc::new(Mutex::new((0u16, 0u16)));
+    let remote_available_modes: Arc<Mutex<Vec<RemoteDisplayModeInfo>>> = Arc::new(Mutex::new(Vec::new()));
     let shared_notice: Arc<Mutex<Option<(String, Instant)>>> = Arc::new(Mutex::new(None));
     let live_fps = Arc::new(AtomicU32::new(0));
     let video_rtt_ms = Arc::new(AtomicU32::new(0));
@@ -418,6 +421,7 @@ pub fn run_remote_desktop_gui(
     let net_input_proto_ver = Arc::clone(&remote_input_proto_ver);
     let net_display_proto_ver = Arc::clone(&remote_display_proto_ver);
     let net_screen_size = Arc::clone(&remote_screen_size);
+    let net_available_modes = Arc::clone(&remote_available_modes);
     let net_notice = Arc::clone(&shared_notice);
     let net_fps = Arc::clone(&live_fps);
     let net_video_rtt_ms = Arc::clone(&video_rtt_ms);
@@ -761,6 +765,7 @@ pub fn run_remote_desktop_gui(
                     let recv_input_proto_ver = Arc::clone(&net_input_proto_ver);
                     let recv_display_proto_ver = Arc::clone(&net_display_proto_ver);
                     let recv_screen_size = Arc::clone(&net_screen_size);
+                    let recv_available_modes = Arc::clone(&net_available_modes);
                     let recv_host_locked = Arc::clone(&net_host_locked);
                     let recv_notice = Arc::clone(&net_notice);
                     let recv_clip = Arc::clone(&net_clip);
@@ -795,6 +800,7 @@ pub fn run_remote_desktop_gui(
                                     host_os,
                                     input_protocol_version,
                                     display_protocol_version,
+                                    available_modes,
                                 } => {
                                     if let Ok(mut t) = recv_timings.lock()
                                         && t.auth_stream_info_ms.is_none()
@@ -814,6 +820,11 @@ pub fn run_remote_desktop_gui(
                                         && let Ok(mut scr) = recv_screen_size.lock()
                                     {
                                         *scr = (screen_width, screen_height);
+                                    }
+                                    if !available_modes.is_empty()
+                                        && let Ok(mut modes_slot) = recv_available_modes.lock()
+                                    {
+                                        *modes_slot = available_modes;
                                     }
                                     info!(
                                         width,
@@ -1239,6 +1250,7 @@ pub fn run_remote_desktop_gui(
         remote_input_proto_ver,
         remote_display_proto_ver,
         remote_screen_size,
+        remote_available_modes,
         shared_notice,
         live_fps,
         app_epoch,
@@ -1254,9 +1266,14 @@ pub fn run_remote_desktop_gui(
         last_host_os: PlatformOs::Unknown,
         keymap_mode: KeymapMode::Smart,
         view_scale_mode: ViewScaleMode::Adaptive,
-        scale_filter: ScaleFilter::Auto,
-        auto_aspect_snap: true,
-        match_host_display_mode: false,
+        scale_filter: ScaleFilter::from_config_str(&cfg.scale_filter),
+        auto_aspect_snap: cfg.auto_aspect_snap,
+        match_host_display_mode: cfg.match_host_display_mode,
+        preferred_remote_resolution: cfg
+            .preferred_remote_resolution
+            .as_deref()
+            .and_then(parse_resolution_preset),
+        selected_mode_index: None,
         initial_fit_applied: false,
         last_resize_at: None,
         last_snapped_logical: None,
@@ -1588,6 +1605,7 @@ struct ViewerApp {
     remote_input_proto_ver: Arc<AtomicU8>,
     remote_display_proto_ver: Arc<AtomicU8>,
     remote_screen_size: Arc<Mutex<(u16, u16)>>,
+    remote_available_modes: Arc<Mutex<Vec<RemoteDisplayModeInfo>>>,
     shared_notice: Arc<Mutex<Option<(String, Instant)>>>,
     live_fps: Arc<AtomicU32>,
     app_epoch: Instant,
@@ -1606,6 +1624,8 @@ struct ViewerApp {
     scale_filter: ScaleFilter,
     auto_aspect_snap: bool,
     match_host_display_mode: bool,
+    preferred_remote_resolution: Option<(u16, u16)>,
+    selected_mode_index: Option<usize>,
     initial_fit_applied: bool,
     last_resize_at: Option<Instant>,
     last_snapped_logical: Option<(u32, u32)>,
@@ -1931,7 +1951,7 @@ impl ViewerApp {
         let hk = hotkey_modifier_label();
         if let Some(vp) = &self.viewport {
             vp.window.set_title(&format!(
-                "MeshDesk · {}×{} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 Z缩放 A贴合 F滤镜 D分辨率 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出",
+                "MeshDesk · {}×{} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 Z缩放 A贴合 F滤镜 D分辨率 P切分辨率 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出",
                 self.frame_width, self.frame_height
             ));
         }
@@ -2034,6 +2054,72 @@ impl ViewerApp {
                         "远端分辨率匹配: 开启（断连自动还原）".to_string(),
                         Instant::now(),
                     ));
+                }
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyP => {
+                if !self.supports_display_v2() {
+                    self.flash_notice = Some((
+                        "被控端版本不支持手动切换分辨率".to_string(),
+                        Instant::now(),
+                    ));
+                } else {
+                    let modes = self
+                        .remote_available_modes
+                        .lock()
+                        .map(|m| m.clone())
+                        .unwrap_or_default();
+                    if modes.is_empty() {
+                        self.flash_notice = Some((
+                            "被控端未上报可用原生分辨率列表".to_string(),
+                            Instant::now(),
+                        ));
+                    } else {
+                        let next_idx = match self.selected_mode_index {
+                            None => Some(0),
+                            Some(i) if i + 1 < modes.len() => Some(i + 1),
+                            Some(_) => None,
+                        };
+                        self.selected_mode_index = next_idx;
+                        if let Some(idx) = next_idx {
+                            let mode = &modes[idx];
+                            let scale_x100 = if mode.hidpi { 200 } else { 100 };
+                            let enc_w = mode.width.clamp(640, self.initial_max_width.max(2560));
+                            let _ = self.prio_tx.try_send(ControlMessage::SetViewport {
+                                logical_width: mode.width,
+                                logical_height: mode.height,
+                                scale_factor_x100: scale_x100,
+                                encode_max_width: enc_w,
+                                request_host_mode_match: true,
+                            });
+                            self.match_host_display_mode = true;
+                            self.last_sent_host_mode_logical = Some((mode.width, mode.height));
+                            let hz_tag = if mode.refresh_hz > 0 {
+                                format!(" @{}Hz", mode.refresh_hz)
+                            } else {
+                                String::new()
+                            };
+                            let hidpi_tag = if mode.hidpi { " HiDPI" } else { "" };
+                            self.flash_notice = Some((
+                                format!(
+                                    "远端分辨率: {}×{}{hz_tag}{hidpi_tag} ({}/{})",
+                                    mode.width,
+                                    mode.height,
+                                    idx + 1,
+                                    modes.len()
+                                ),
+                                Instant::now(),
+                            ));
+                        } else {
+                            self.match_host_display_mode = false;
+                            self.last_sent_host_mode_logical = None;
+                            let _ = self.prio_tx.try_send(ControlMessage::RestoreHostDisplay);
+                            self.flash_notice = Some((
+                                "已还原被控端原始分辨率".to_string(),
+                                Instant::now(),
+                            ));
+                        }
+                    }
                 }
                 self.last_hotkey_time = Instant::now();
             }
@@ -2508,7 +2594,35 @@ impl ApplicationHandler for ViewerApp {
             if !self.initial_fit_applied {
                 self.initial_fit_applied = true;
                 self.request_aspect_snap(true);
-                self.pending_viewport_sync_at = Some(Instant::now());
+                if let Some((pw, ph)) = self.preferred_remote_resolution
+                    && self.supports_display_v2()
+                {
+                    let scale_x100 = self
+                        .viewport
+                        .as_ref()
+                        .map(|vp| (vp.window.scale_factor().max(0.5) * 100.0).round() as u16)
+                        .unwrap_or(100)
+                        .clamp(50, 500);
+                    let enc_w = pw.clamp(640, self.initial_max_width.max(2560));
+                    if self
+                        .prio_tx
+                        .try_send(ControlMessage::SetViewport {
+                            logical_width: pw,
+                            logical_height: ph,
+                            scale_factor_x100: scale_x100,
+                            encode_max_width: enc_w,
+                            request_host_mode_match: true,
+                        })
+                        .is_ok()
+                    {
+                        self.match_host_display_mode = true;
+                        self.last_sent_host_mode_logical = Some((pw, ph));
+                    }
+                } else if self.match_host_display_mode && self.supports_display_v2() {
+                    self.maybe_sync_dynamic_viewport(true);
+                } else {
+                    self.pending_viewport_sync_at = Some(Instant::now());
+                }
             } else if dims_changed && self.frame_height > 0 {
                 let new_aspect = self.frame_width as f64 / self.frame_height as f64;
                 if prev_aspect > 0.0 && ((new_aspect - prev_aspect) / prev_aspect).abs() > 0.02 {

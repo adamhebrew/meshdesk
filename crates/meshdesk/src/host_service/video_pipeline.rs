@@ -10,14 +10,15 @@ use meshdesk_media::{
     capture::ScreenCapturer,
     codec::H264Encoder,
     convert::compute_target_dims,
-    display_mode::{DisplayModeGuard, ModeSwitchOutcome},
+    display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
     freshness::FreshnessSlot,
     input::MonitorBounds,
     power::{DisplayAwakeGuard, is_input_desktop_accessible, wake_display_now},
 };
 use meshdesk_proto::{
     CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_KEYFRAME, HostDesktopState,
-    INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs, VideoFrameHeader, write_video_frame,
+    INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs, RemoteDisplayModeInfo, VideoFrameHeader,
+    write_video_frame,
 };
 use meshdesk_transport::config::default_data_dir;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -215,6 +216,15 @@ fn emit_stream_info(
     if let Some(tx) = input_tx {
         let _ = tx.try_send(InputCommand::UpdateBounds(capturer.monitor_bounds()));
     }
+    let available_modes = list_usable_display_modes(capturer.monitor_bounds())
+        .into_iter()
+        .map(|m| RemoteDisplayModeInfo {
+            width: m.logical_width.min(u16::MAX as u32) as u16,
+            height: m.logical_height.min(u16::MAX as u32) as u16,
+            refresh_hz: (m.refresh_hz_x100 / 100).min(u16::MAX as u32) as u16,
+            hidpi: m.is_hidpi,
+        })
+        .collect();
     let _ = ctrl_tx.try_send(ControlMessage::StreamInfo {
         width: ew as u16,
         height: eh as u16,
@@ -227,6 +237,7 @@ fn emit_stream_info(
         host_os: PlatformOs::current(),
         input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
         display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
+        available_modes,
     });
 }
 

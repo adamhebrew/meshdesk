@@ -212,6 +212,17 @@ fn default_scale_factor_x100() -> u16 {
     100
 }
 
+/// 被控端当前显示器支持的桌面分辨率模式摘要（用于主控端手动分辨率列表与切换）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDisplayModeInfo {
+    pub width: u16,
+    pub height: u16,
+    #[serde(default)]
+    pub refresh_hz: u16,
+    #[serde(default)]
+    pub hidpi: bool,
+}
+
 /// 被控端桌面当前可用状态（用于区分正常桌面、锁屏/UAC 安全桌面与采图异常）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -275,9 +286,12 @@ pub enum ControlMessage {
         /// 被控端支持的输入协议版本（0 = 旧版逻辑键；1 = 物理 HID 扫描码 + Text + ReleaseAll）
         #[serde(default)]
         input_protocol_version: u8,
-        /// 被控端支持的显示/视口协商协议版本（0 = 静态 StartStream；1 = 支持 SetViewport 动态编码分辨率）
+        /// 被控端支持的显示/视口协商协议版本（0 = 静态 StartStream；1 = 动态编码分辨率；2 = 原生模式匹配与列表）
         #[serde(default)]
         display_protocol_version: u8,
+        /// 被控端当前活跃显示器支持的桌面分辨率列表（向后兼容，旧版默认为空）
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        available_modes: Vec<RemoteDisplayModeInfo>,
     },
     /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
     StreamFeedback {
@@ -702,7 +716,13 @@ mod tests {
             monitor_count: 1,
             host_os: PlatformOs::Macos,
             input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
-            display_protocol_version: DISPLAY_PROTOCOL_V1_VIEWPORT,
+            display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
+            available_modes: vec![RemoteDisplayModeInfo {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                hidpi: true,
+            }],
         };
         let json = serde_json::to_vec(&orig).expect("serialize");
         let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");
@@ -711,11 +731,14 @@ mod tests {
                 host_os,
                 input_protocol_version,
                 display_protocol_version,
+                available_modes,
                 ..
             } => {
                 assert_eq!(host_os, PlatformOs::Macos);
                 assert_eq!(input_protocol_version, INPUT_PROTOCOL_V2_SCANCODE);
-                assert_eq!(display_protocol_version, DISPLAY_PROTOCOL_V1_VIEWPORT);
+                assert_eq!(display_protocol_version, DISPLAY_PROTOCOL_V2_HOST_MODE);
+                assert_eq!(available_modes.len(), 1);
+                assert_eq!(available_modes[0].width, 1920);
             }
             other => panic!("unexpected message: {other:?}"),
         }

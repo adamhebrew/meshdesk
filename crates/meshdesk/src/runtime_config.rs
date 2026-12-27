@@ -57,6 +57,39 @@ pub fn clamp_fps(fps: u8) -> u8 {
     fps.clamp(MIN_FPS, MAX_FPS)
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_scale_filter() -> String {
+    "auto".to_string()
+}
+
+/// 解析用户手动指定的远端分辨率字符串（如 `"1920x1080"` / `"2560×1440"`），无效或 `"auto"` 返回 `None`。
+pub fn parse_resolution_preset(raw: &str) -> Option<(u16, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let normalized = trimmed.replace(['×', 'X'], "x");
+    let (w_str, h_str) = normalized.split_once('x')?;
+    let w: u16 = w_str.trim().parse().ok()?;
+    let h: u16 = h_str.trim().parse().ok()?;
+    if (640..=7680).contains(&w) && (360..=4320).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn normalize_scale_filter(raw: Option<&str>) -> String {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("nearest") => "nearest".to_string(),
+        Some("bilinear") => "bilinear".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
 /// CLI 覆盖参数（由 `main.rs::Args` 映射而来，不含一次性系统动作标志）。
 #[derive(Debug, Default, Clone)]
 pub struct CliOverrides {
@@ -114,6 +147,14 @@ pub struct RemoteSessionSpec {
     pub enable_audio: bool,
     pub auto_reconnect: bool,
     pub max_screenshots_mb: u64,
+    #[serde(default = "default_true")]
+    pub auto_aspect_snap: bool,
+    #[serde(default = "default_scale_filter")]
+    pub scale_filter: String,
+    #[serde(default)]
+    pub match_host_display_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_remote_resolution: Option<String>,
 }
 
 impl RemoteSessionSpec {
@@ -358,6 +399,14 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
         enable_audio: !cli.no_audio && cp.audio.unwrap_or(true),
         auto_reconnect: !cli.no_reconnect && cp.auto_reconnect.unwrap_or(true),
         max_screenshots_mb,
+        auto_aspect_snap: cp.auto_aspect_snap.unwrap_or(true),
+        scale_filter: normalize_scale_filter(cp.scale_filter.as_deref()),
+        match_host_display_mode: cp.match_host_display_mode.unwrap_or(false),
+        preferred_remote_resolution: cp
+            .preferred_remote_resolution
+            .as_deref()
+            .and_then(parse_resolution_preset)
+            .map(|(w, h)| format!("{w}x{h}")),
     };
 
     let file_transfer = if cli.list_remote_files {
@@ -497,6 +546,14 @@ pub fn build_session_spec_from_app(
         max_screenshots_mb: clamp_screenshots_mb(
             cp.max_screenshots_mb.unwrap_or(DEFAULT_MAX_SCREENSHOTS_MB),
         ),
+        auto_aspect_snap: cp.auto_aspect_snap.unwrap_or(true),
+        scale_filter: normalize_scale_filter(cp.scale_filter.as_deref()),
+        match_host_display_mode: cp.match_host_display_mode.unwrap_or(false),
+        preferred_remote_resolution: cp
+            .preferred_remote_resolution
+            .as_deref()
+            .and_then(parse_resolution_preset)
+            .map(|(w, h)| format!("{w}x{h}")),
     })
 }
 
@@ -594,6 +651,10 @@ mod tests {
             enable_audio: true,
             auto_reconnect: false,
             max_screenshots_mb: 1,
+            auto_aspect_snap: false,
+            scale_filter: "bilinear".to_string(),
+            match_host_display_mode: true,
+            preferred_remote_resolution: Some("1920x1080".to_string()),
         };
 
         let json = spec.to_json().unwrap();
@@ -602,6 +663,8 @@ mod tests {
         spec.max_screenshots_mb = MIN_SCREENSHOTS_MB;
         assert_eq!(decoded, spec);
         assert!(decoded.parsed_relay_url().unwrap().is_some());
+        assert_eq!(parse_resolution_preset("2560×1440"), Some((2560, 1440)));
+        assert_eq!(parse_resolution_preset("auto"), None);
     }
 
     #[test]
