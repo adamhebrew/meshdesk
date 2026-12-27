@@ -202,12 +202,28 @@ fn main() -> Result<()> {
     // Windows 下尽早声明 Per-Monitor DPI Aware v2，统一采图与输入注入坐标系
     meshdesk_media::power::init_process_dpi_awareness();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "meshdesk=info,meshdesk_transport=info,meshdesk_media=info".into()),
-        )
-        .init();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "meshdesk=info,meshdesk_transport=info,meshdesk_media=info".into());
+    if let Some(log_file) = std::env::var_os("MESHDESK_LOG_FILE")
+        .filter(|p| !p.is_empty())
+        .and_then(|p| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .ok()
+        })
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log_file))
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .init();
+    }
 
     let args = Args::parse();
 
