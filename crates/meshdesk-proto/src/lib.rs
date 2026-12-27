@@ -3,14 +3,31 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// 远控桌面控制与视频流 ALPN，在 QUIC TLS 握手阶段协商。
-pub const ALPN: &[u8] = b"/meshdesk/v1";
+/// 远控桌面控制与视频流中性 ALPN（在 QUIC TLS 握手阶段协商，避免明文暴露产品名）。
+pub const ALPN: &[u8] = b"/sync-media/v1";
 
-/// 独立文件传输协议 ALPN（与画面/输入彻底隔离，避免大文件阻塞桌面帧）。
-pub const ALPN_FILE: &[u8] = b"/meshdesk/file/v1";
+/// 独立文件传输中性 ALPN（与画面/输入彻底隔离，避免大文件阻塞桌面帧）。
+pub const ALPN_FILE: &[u8] = b"/sync-blob/v1";
 
-/// 独立实时音频流协议 ALPN（与视频/文件彻底隔离，避免关键帧或大文件引起音频卡顿）。
-pub const ALPN_AUDIO: &[u8] = b"/meshdesk/audio/v1";
+/// 独立实时音频流中性 ALPN（与视频/文件彻底隔离，避免关键帧或大文件引起音频卡顿）。
+pub const ALPN_AUDIO: &[u8] = b"/sync-stream/v1";
+
+/// 旧版兼容 ALPN（仅被控端双栈监听以平滑兼容旧客户端，客户端默认不再发送）。
+pub const ALPN_LEGACY: &[u8] = b"/meshdesk/v1";
+pub const ALPN_FILE_LEGACY: &[u8] = b"/meshdesk/file/v1";
+pub const ALPN_AUDIO_LEGACY: &[u8] = b"/meshdesk/audio/v1";
+
+/// 返回被控端需要声明接受的全部 ALPN 列表（新中性 ALPN + 旧版兼容 ALPN）。
+pub fn host_alpns() -> Vec<Vec<u8>> {
+    vec![
+        ALPN.to_vec(),
+        ALPN_FILE.to_vec(),
+        ALPN_AUDIO.to_vec(),
+        ALPN_LEGACY.to_vec(),
+        ALPN_FILE_LEGACY.to_vec(),
+        ALPN_AUDIO_LEGACY.to_vec(),
+    ]
+}
 
 /// 输入事件协议版本：0 = 仅旧版逻辑 KeyCode；1 = 支持 USB HID 物理扫描码、Text 回退与 ReleaseAll 防卡键。
 pub const INPUT_PROTOCOL_V2_SCANCODE: u8 = 1;

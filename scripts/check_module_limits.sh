@@ -56,7 +56,7 @@ check_forbidden_imports() {
   done < <(find "$abs_dir" -type f -name '*.rs' -print0)
 }
 
-for layer in app state session render ui console_state console_tasks remote_client runtime_config; do
+for layer in app state session render ui autostart console_state console_tasks remote_client runtime_config; do
   check_dir_line_limits "$layer"
 done
 

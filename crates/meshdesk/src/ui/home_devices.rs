@@ -55,7 +55,7 @@ pub fn render_home_devices(
             let input = ui.add_sized(
                 [(ui.available_width() - 255.0).max(160.0), 32.0],
                 egui::TextEdit::singleline(quick_target)
-                    .hint_text("输入远端节点 ID 或连接凭证，按 Enter 立即连接..."),
+                    .hint_text("输入设备别名、短码 (MD-XXXX-XXXX)、节点 ID 或凭证，按 Enter 连接..."),
             );
             let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let target = quick_target.trim().to_string();

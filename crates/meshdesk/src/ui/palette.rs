@@ -69,8 +69,33 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
         });
 }
 
+const READABLE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// 将 64 位十六进制 Ed25519 EndpointId 渲染为与 `meshdesk_transport::identity::short_node_code`
+/// 完全一致的纯端侧确定性短指纹（`MD-XXXX-XXXX`），不引入任何网络层依赖。
 pub fn short_peer_label(id: &str) -> String {
     let t = id.trim();
+    if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut sample = [0u8; 5];
+        for (i, slot) in sample.iter_mut().enumerate() {
+            if let Ok(byte) = u8::from_str_radix(&t[i * 2..i * 2 + 2], 16) {
+                *slot = byte;
+            }
+        }
+        let mut out = String::with_capacity(8);
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for b in sample {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                let idx = ((acc >> bits) & 0x1F) as usize;
+                out.push(READABLE_ALPHABET[idx] as char);
+            }
+        }
+        return format!("MD-{}-{}", &out[0..4], &out[4..8]);
+    }
     if t.len() <= 18 {
         return t.to_string();
     }

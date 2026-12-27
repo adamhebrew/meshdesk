@@ -226,8 +226,77 @@ pub fn save_app_config(path: &Path, cfg: &AppConfig) -> Result<String> {
     }
     std::fs::write(path, &rendered)
         .with_context(|| format!("failed to write config file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        if let Err(err) = std::fs::set_permissions(path, perms) {
+            tracing::warn!(path = %path.display(), %err, "failed to chmod 600 on config file");
+        }
+    }
     tracing::info!(path = %path.display(), "saved meshdesk config file");
     Ok(rendered)
+}
+
+/// 零信任默认加固：若本机被控服务未配置任何访问口令且白名单为空，
+/// 自动生成 80-bit 高熵随机访问口令并持久化至 `0600` 权限的 `meshdesk.toml`。
+/// 返回 `Some(token)` 表示本次新生成了口令。
+pub fn ensure_default_host_access_token(
+    cfg: &mut AppConfig,
+    config_path: &Path,
+) -> Result<Option<String>> {
+    let has_token = cfg
+        .host
+        .access_token
+        .as_deref()
+        .or(cfg.access_token.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_allowlist = cfg.host.allow_peers.iter().any(|p| !p.trim().is_empty());
+    if has_token || has_allowlist {
+        return Ok(None);
+    }
+
+    let token = crate::identity::generate_access_token();
+    cfg.host.access_token = Some(token.clone());
+    save_app_config(config_path, cfg)?;
+    Ok(Some(token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_default_host_access_token_generates_once_and_sets_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "meshdesk-cfg-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("meshdesk.toml");
+
+        let mut cfg = AppConfig::default();
+        let generated = ensure_default_host_access_token(&mut cfg, &cfg_path)
+            .unwrap()
+            .expect("should generate token when both token and allowlist are empty");
+        assert_eq!(generated.len(), 19);
+        assert_eq!(cfg.host.access_token.as_deref(), Some(generated.as_str()));
+
+        let second = ensure_default_host_access_token(&mut cfg, &cfg_path).unwrap();
+        assert!(second.is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "meshdesk.toml must be 0600 on Unix");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 

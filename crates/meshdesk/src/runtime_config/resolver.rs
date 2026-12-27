@@ -9,7 +9,7 @@ use meshdesk_transport::{
         AppConfig, DEFAULT_MAX_SCREENSHOTS_MB, DEFAULT_MAX_TRANSFER_DIR_MB,
         DEFAULT_MAX_UPLOAD_FILE_MB, resolve_data_path,
     },
-    identity::parse_endpoint_id,
+    identity::{parse_endpoint_id, resolve_peer_alias},
     resolve_target_addr,
     storage::StoragePolicy,
 };
@@ -123,9 +123,15 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
     let ticket = non_empty_trimmed(cli.ticket.as_deref());
     let peer_id = if ticket.is_some() {
         None
+    } else if let Some(raw_peer) = non_empty_trimmed(cli.peer_id.as_deref())
+        .or_else(|| non_empty_trimmed(cp.peer_id.as_deref()))
+    {
+        match resolve_peer_alias(&raw_peer, &app.devices)? {
+            Some(dev) => Some(dev.peer_id.clone()),
+            None => Some(raw_peer),
+        }
     } else {
-        non_empty_trimmed(cli.peer_id.as_deref())
-            .or_else(|| non_empty_trimmed(cp.peer_id.as_deref()))
+        None
     };
 
     let session = RemoteSessionSpec {
@@ -255,14 +261,18 @@ pub fn build_session_spec_from_app(
         None => fallback_relay.cloned(),
     };
 
-    let (ticket, peer_id) = if resolve_target_addr(Some(trimmed), None, relay_url.as_ref()).is_ok()
-    {
-        (Some(trimmed.to_string()), None)
-    } else {
-        resolve_target_addr(None, Some(trimmed), relay_url.as_ref())
-            .context("目标地址既不是有效的连接凭证，也不是有效的节点 ID")?;
-        (None, Some(trimmed.to_string()))
+    let effective_target = match resolve_peer_alias(trimmed, &app.devices)? {
+        Some(dev) => dev.peer_id.as_str(),
+        None => trimmed,
     };
+    let (ticket, peer_id) =
+        if resolve_target_addr(Some(effective_target), None, relay_url.as_ref()).is_ok() {
+            (Some(effective_target.to_string()), None)
+        } else {
+            resolve_target_addr(None, Some(effective_target), relay_url.as_ref())
+                .context("目标地址既不是已保存设备别名/短码，也不是有效的连接凭证或完整节点 ID")?;
+            (None, Some(effective_target.to_string()))
+        };
 
     let key_path = if app.key_path.is_some()
         || app.host.key_path.is_some()

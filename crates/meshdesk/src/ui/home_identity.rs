@@ -114,13 +114,21 @@ pub fn render_home_identity(
             };
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(masked).monospace().size(12.5));
-                if !view.access_token.is_empty()
-                    && ui
+                if !view.access_token.is_empty() {
+                    if ui
                         .small_button(if view.reveal_token { "隐藏" } else { "显示" })
                         .clicked()
                     {
                         actions.push(UiAction::ToggleRevealToken);
                     }
+                    if ui.small_button("复制").clicked() {
+                        ui.ctx().copy_text(view.access_token.to_string());
+                        actions.push(UiAction::SetNotice {
+                            message: "已复制本机访问口令".to_string(),
+                            is_error: false,
+                        });
+                    }
+                }
             });
             ui.label(
                 egui::RichText::new(format!("白名单信任设备：{} 台", view.allowlist_count))

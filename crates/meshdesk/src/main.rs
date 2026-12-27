@@ -30,10 +30,12 @@ use anyhow::Result;
 use clap::Parser;
 use iroh::RelayUrl;
 use meshdesk_media::capture::ScreenCapturer;
-use meshdesk_proto::{ALPN, ALPN_AUDIO, ALPN_FILE};
+use meshdesk_proto::host_alpns;
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
-    config::{default_data_dir, load_app_config, resolve_config_path},
+    config::{
+        default_data_dir, ensure_default_host_access_token, load_app_config, resolve_config_path,
+    },
     storage::{HygieneMode, StorageGovernance},
 };
 use tracing::{info, warn};
@@ -271,7 +273,26 @@ fn main() -> Result<()> {
     // 启动期崩溃自愈：若上次被控进程异常退出残留了 display_restore.json，立即还原原始系统分辨率
     meshdesk_media::display_mode::recover_stale_display_mode(&data_dir);
     let config_path = resolve_config_path(args.config.as_deref());
-    let file_cfg = load_app_config(args.config.as_deref())?;
+    let mut file_cfg = load_app_config(args.config.as_deref())?;
+    let is_one_shot_cli = args.list_remote_files
+        || args.send_file.is_some()
+        || args.pull_file.is_some()
+        || args.ping_only
+        || args.interactive;
+    let host_will_run = !args.no_host && !is_one_shot_cli && file_cfg.host.enabled.unwrap_or(true);
+    let cli_has_auth = args.access_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || args.allow_peers.iter().any(|p| !p.trim().is_empty());
+    if host_will_run && !cli_has_auth {
+        match ensure_default_host_access_token(&mut file_cfg, &config_path) {
+            Ok(Some(_)) => {
+                info!(path = %config_path.display(), "generated default high-entropy host access token");
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(%err, "failed to persist auto-generated default host access token");
+            }
+        }
+    }
     let cli_overrides = CliOverrides {
         relay_url: args.relay_url,
         key_path: args.key_path,
@@ -329,7 +350,7 @@ fn main() -> Result<()> {
                 key_path: Some(key_path),
                 relay_url: relay_url.clone(),
                 enable_n0_discovery: enable_n0,
-                alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()],
+                alpns: host_alpns(),
             };
             let endpoint = bind_endpoint(&transport_cfg).await?;
             endpoint.online().await;
@@ -359,11 +380,7 @@ fn main() -> Result<()> {
         .map(|target| (target, resolved.session.view_only));
 
     let (endpoint, router, shared_host_cfg) = rt.block_on(async {
-        let alpns = if host_enabled {
-            vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()]
-        } else {
-            vec![]
-        };
+        let alpns = if host_enabled { host_alpns() } else { vec![] };
         let transport_cfg = TransportConfig {
             key_path: Some(key_path.clone()),
             relay_url: relay_url.clone(),

@@ -20,14 +20,16 @@ use meshdesk_media::{
     input::InputInjector,
 };
 use meshdesk_proto::{
-    ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
-    AudioStartResponse, ControlMessage, Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE,
-    FileRequest, FileResponse, INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES,
-    MAX_FILE_PATH_DEPTH, PlatformOs, RemoteDisplayModeInfo, RemoteFileEntry, read_frame,
-    sanitize_relative_path, write_audio_frame, write_frame,
+    ALPN, ALPN_AUDIO, ALPN_AUDIO_LEGACY, ALPN_FILE, ALPN_FILE_LEGACY, ALPN_LEGACY,
+    AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest, AudioStartResponse, ControlMessage,
+    Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE, FileRequest, FileResponse,
+    INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES, MAX_FILE_PATH_DEPTH, PlatformOs,
+    RemoteDisplayModeInfo, RemoteFileEntry, read_frame, sanitize_relative_path, write_audio_frame,
+    write_frame,
 };
 use meshdesk_transport::{
     format_ticket,
+    identity::short_node_code,
     path::{ActivePathKind, inspect_active_path},
     storage::{StorageGovernance, StoragePolicy},
 };
@@ -62,9 +64,12 @@ pub fn spawn_host_router(endpoint: Endpoint, cfg: Arc<RwLock<HostRuntimeConfig>>
     let audio_handler = AudioHandler { gate };
 
     Router::builder(endpoint)
-        .accept(ALPN, session_handler)
-        .accept(ALPN_FILE, file_handler)
-        .accept(ALPN_AUDIO, audio_handler)
+        .accept(ALPN, session_handler.clone())
+        .accept(ALPN_LEGACY, session_handler)
+        .accept(ALPN_FILE, file_handler.clone())
+        .accept(ALPN_FILE_LEGACY, file_handler)
+        .accept(ALPN_AUDIO, audio_handler.clone())
+        .accept(ALPN_AUDIO_LEGACY, audio_handler)
         .spawn()
 }
 
@@ -84,6 +89,7 @@ pub fn print_host_banner(
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+    println!("Node Code   : {}", short_node_code(&endpoint_id.to_string()));
     println!("Endpoint ID : {endpoint_id}");
     if let Some(relay) = relay_url {
         println!("Custom Relay: {relay}");
@@ -207,6 +213,10 @@ struct SessionHandler {
 impl ProtocolHandler for SessionHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let peer_id = connection.remote_id();
+        if let Err(denial) = self.gate.check_peer(peer_id) {
+            warn!(%peer_id, reason = denial.message(), "rejected unauthorized peer at session accept");
+            return Err(permission_denied(&denial));
+        }
         let initial_path = inspect_active_path(&connection);
         info!(%peer_id, path = %initial_path, "remote peer connected to local host service");
 

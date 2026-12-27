@@ -4,9 +4,9 @@
 
 `v0.1.8` · `Rust Edition 2024` · `MIT OR Apache-2.0` · `Windows x86_64 / ARM64` · `macOS arm64` · `Linux Relay`
 
-采用**端侧纯原生 C/S + 中继 B/S 管理**架构：
-- **原生桌面端（C/S，无浏览器 / 无本地 Web 服务）**：同一原生应用集成本机被控服务与主控控制台，提供 macOS（Apple Silicon）`.dmg` 镜像与 Windows（`x86_64` / `ARM64`）`.exe` 向导式安装程序。
-- **Linux 中继服务器（B/S 管理台）**：单文件 `docker-compose.yml` 一键部署 `iroh-relay` 与内置中文 Web 管理台（默认 `:8080`），支持状态监控、配置片段一键复制、白名单与限流热重载及实时日志查看。
+采用**端侧纯原生 C/S + 纯净隐蔽 443 中继**架构：
+- **原生桌面端（C/S，无浏览器 / 无本地 Web 服务）**：同一原生应用集成本机被控服务与主控控制台，提供 macOS（Apple Silicon）`.dmg` 镜像与 Windows（`x86_64` / `ARM64`）`.exe` 向导式安装程序；支持纯端侧短指纹（`MD-XXXX-XXXX`）与设备簿别名直连。
+- **Linux 纯中继服务器（443 隐蔽反代）**：单文件 `docker-compose.yml` 一键部署纯 `iroh-relay` + Caddy 443 反代，彻底移除 Web 管理台、Python 运行时与 `8080`/`3340`/`7842-udp` 暴露面；对外仅开放 TCP 80/443，根路径返回中性静态页抵御企业 DPI 与主动探测。
 
 ## 目录
 
@@ -44,20 +44,20 @@
 flowchart LR
     A["设备 A (Windows / macOS arm64)<br/>原生 C/S 桌面应用 MeshDesk (Host + Client)"]
     B["设备 B (Windows / macOS arm64)<br/>原生 C/S 桌面应用 MeshDesk (Host + Client)"]
-    R["Linux 中继容器 (meshdesk-relay)<br/>TCP 443 TLS + UDP 7842<br/>内置 B/S 管理台 (:8080)"]
-    W["运维浏览器 (B/S)<br/>白名单 / 限流 / 实时日志"]
+    P["Caddy 443 隐蔽反代 (meshdesk-proxy)<br/>纯 TCP 443 TLS 1.3 · 静态页伪装"]
+    R["纯中继容器 (meshdesk-relay)<br/>仅内网 :3340 · 无管理台 · 无 UDP"]
 
-    W <-->|"管理口令登录 :8080"| R
-    A <-->|"1. 握手协调 / 极端网络兜底 (RELAY)"| R
-    B <-->|"1. 握手协调 / 极端网络兜底 (RELAY)"| R
-    A <==>|"2. 打洞成功后 P2P 直连 (DIRECT)<br/>视频 / 音频 / 键鼠 / 文件"| B
+    A <-->|"1. TCP 443 WebSocket /relay (RELAY)"| P
+    B <-->|"1. TCP 443 WebSocket /relay (RELAY)"| P
+    P <-->|"容器内网透传"| R
+    A <==>|"2. 局域网/直连 P2P (DIRECT)<br/>视频 / 音频 / 键鼠 / 文件"| B
 ```
 
-| 通道 ALPN | 作用 | 特性 |
+| 通道 ALPN（中性标识，服务端双栈兼容旧版） | 作用 | 特性 |
 | :--- | :--- | :--- |
-| `/meshdesk/v1` | 控制信令、键鼠输入、剪贴板、H.264 视频帧 | 控制走双向流，每帧视频走独立单向流，无队头阻塞 |
-| `/meshdesk/audio/v1` | 实时桌面音频回传 | 独立连接与单向流，每 20ms 一包 IMA ADPCM，与画面彻底隔离 |
-| `/meshdesk/file/v1` | 共享目录文件/目录上传、下载与递归列表 | 独立连接，64 KiB 流式分块 + `.meshdesk.part` 断点续传 + 视频 RTT 感知节流 + 端到端 CRC32 校验 |
+| `/sync-media/v1`（兼容 `/meshdesk/v1`） | 控制信令、键鼠输入、剪贴板、H.264 视频帧 | 控制走双向流，每帧视频走独立单向流，无队头阻塞 |
+| `/sync-stream/v1`（兼容 `/meshdesk/audio/v1`） | 实时桌面音频回传 | 独立连接与单向流，每 20ms 一包 IMA ADPCM，与画面彻底隔离 |
+| `/sync-blob/v1`（兼容 `/meshdesk/file/v1`） | 共享目录文件/目录上传、下载与递归列表 | 独立连接，64 KiB 流式分块 + `.meshdesk.part` 断点续传 + 视频 RTT 感知节流 + 端到端 CRC32 校验 |
 
 > 核心领域术语、架构决策与文档同步规范见 [`GLOSSARY.md`](GLOSSARY.md)、[`docs/adr/0001-remote-client-seam.md`](docs/adr/0001-remote-client-seam.md)、[`docs/adr/0002-desktop-console-deep-modules.md`](docs/adr/0002-desktop-console-deep-modules.md) 与 [`docs/DOCS_POLICY.md`](docs/DOCS_POLICY.md)。
 
@@ -93,14 +93,15 @@ flowchart LR
 
 ## 部署与安装
 
-### Linux 中继服务器（B/S）
+### Linux 纯中继服务器（443 隐蔽反代）
 
-#### 防火墙端口
-- **TLS 生产模式（推荐）**：域名解析至 VPS 公网 IP，放行 **TCP 80**（Let's Encrypt 签发）、**TCP 443**（HTTPS 中继）、**UDP 7842**（QUIC 地址发现）、**TCP 8080**（B/S 管理台，可通过 `RELAY_ADMIN_PORT` 修改或仅限内网/白名单访问）。
-- **无域名联调模式**：放行 **TCP 3340** 与 **TCP 8080**。
+#### 防火墙端口与抗企业 DPI 特性
+- 仅需放行 **TCP 80**（Let's Encrypt ACME 校验）与 **TCP 443**（TLS 1.3）。
+- 已彻底移除 Web 管理台、Python 运行时、`8080`/`3340` 裸端口与 `7842/udp`；前置 Caddy 反代仅对合法 `Upgrade: websocket` 的 `/relay` 与 `/ping`/`/generate_204` 透传至内网纯中继，根路径 `/` 与非 WebSocket 探测请求均返回中性静态页并剥离 `Server` 响应头。
+- 建议使用中性业务域名前缀（如 `sync.example.com`、`static.example.com`），避免 `relay.` 或 `meshdesk.`。
 
 #### 单文件拉取并启动（推荐）
-`docker-compose.yml` 已通过 `dockerfile_inline` 内嵌完整多阶段构建与 B/S 中文管理台（要求 Docker Compose v2.17+）：
+`docker-compose.yml` 已通过 `dockerfile_inline` 内嵌纯 `iroh-relay` 与 Caddy 隐蔽反代配置（要求 Docker Compose v2.17+）：
 
 ```bash
 mkdir -p meshdesk-relay && cd meshdesk-relay
@@ -110,35 +111,20 @@ curl -fLO https://github.com/adamhebrew/meshdesk/releases/latest/download/docker
 在同目录创建 `.env`：
 
 ```bash
-# 场景 1：TLS 生产模式（推荐，自动签发 443 证书）
 cat > .env << 'ENVEOF'
-RELAY_MODE=tls
-RELAY_DOMAIN=relay.example.com
-RELAY_EMAIL=admin@example.com
-RELAY_ADMIN_ENABLE=true
-RELAY_ADMIN_PORT=8080
-RELAY_ADMIN_TOKEN=
+RELAY_DOMAIN=sync.example.com
+RELAY_EMAIL=ops@example.com
+# 可选：逗号分隔的 Ed25519 Endpoint ID 白名单
+RELAY_ALLOWLIST=
 ENVEOF
-
-# 场景 2：无域名快速联调（用公网 IP:3340）
-# RELAY_MODE=dev
-# RELAY_PUBLIC_IP=<VPS公网IP>
 ```
 
 构建并后台启动：
 
 ```bash
 docker compose up -d --build
-docker compose logs -f meshdesk-relay
+docker compose logs -f meshdesk-proxy meshdesk-relay
 ```
-
-> 如需自行定制中继脚本，可下载 `meshdesk-relay-deploy.tar.gz` 解压修改后再构建。
-
-#### B/S 浏览器管理台能力
-访问 `<域名或IP>:8080` 并使用 `RELAY_ADMIN_TOKEN` 登录后支持：
-- **概览与发布信息**：查看 `iroh-relay` 状态、PID 与运行时长，一键复制 `relay_url` 与 `meshdesk.toml` 配置片段。
-- **白名单与限流热重载**：可视化增删 `Endpoint ID` 白名单、调整单节点限速与突发带宽、开关 UDP 7842，保存后自动重写 `/app/relay.toml` 并平滑重载中继进程。
-- **实时日志与配置预览**：浏览最近 300 行 `iroh-relay` 日志（支持关键字筛选）与当前 `relay.toml`。
 
 ### Windows / macOS 原生客户端（C/S）
 
@@ -218,7 +204,7 @@ docker compose logs -f meshdesk-relay
 | `--access-token <口令>` | 通用 | 会话访问口令（环境变量 `MESHDESK_ACCESS_TOKEN`） |
 | `--enable-n0-discovery` | 通用 | 指定自建中继时仍同时启用 n0 公共发现服务 |
 | `--install-autostart` / `--uninstall-autostart` / `--autostart-status` | 通用 | 安装、卸载或查询开机后台自启状态 |
-| `--uninstall-all` | 通用 | 一键彻底卸载并清理本机服务、配置、私钥、共享文件与日志 |
+| `--uninstall-all` | 通用 | 一键彻底卸载并清理本机进程、开机自启、配置、私钥、缓存、偏好（macOS `cfprefsd` + TCC 隐私重置）、日志、临时文件与应用程序本体 |
 | `--list-monitors` | 通用 | 列出本机显示器编号与分辨率后退出 |
 | `--allow-peer <ID>` | 被控 | 允许连入的远端 `Endpoint ID` 白名单（可重复传入） |
 | `--transfer-dir <目录>` | 被控 | 文件传输共享目录（默认 `meshdesk-shared`） |
@@ -234,10 +220,9 @@ docker compose logs -f meshdesk-relay
 
 ### 三层安全加固
 
-首次在各端获取固定 `Endpoint ID` 后，建议完成三层锁定：
-1. **中继层白名单（B/S 管理台）**：将各端 `Endpoint ID` 加入中继白名单并热重载，防止第三方蹭用带宽。
-2. **节点层白名单（C/S 被控端）**：在「本机被控服务」页配置允许连入的远端 `Endpoint ID`。
-3. **会话访问口令与进程隔离**：在各端配置相同的 `access_token`，由被控端 `AccessGate` 统一执行常量时间校验、功能开关与 RAII 并发许可控制；桌面端拉起独立远控窗口时通过 `stdin` JSON 管道传递会话规格，避免在进程命令行（`argv`）中暴露访问口令。
+1. **首次启动零裸奔与高熵口令**：若被控端未配置访问口令且白名单为空，首次启动会自动生成 80-bit 高熵随机口令（`XXXX-XXXX-XXXX-XXXX`）并以 `0600` 权限持久化写入 `meshdesk.toml`，界面支持一键显示与复制。
+2. **有界防爆破锁定与入口前置拦截**：`AccessGate` 在连接 `accept()` 入口即校验节点白名单；单节点 60 秒内连续 5 次口令错误触发 5 分钟临时锁定，追踪表硬上限 4096 条以防伪造随机 `EndpointId` 引发内存 DoS。
+3. **中继白名单与简化节点寻址分离**：中继通过 `.env` 的 `RELAY_ALLOWLIST` 静态收敛合法 Ed25519 节点；客户端使用确定性短指纹（`MD-XXXX-XXXX`）与设备簿别名便捷直连，首次配对仍严格校验完整 256-bit `EndpointId` / `Ticket`。
 
 ### 资源占用硬限制
 
