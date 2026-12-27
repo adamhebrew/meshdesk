@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: '选择要运行的平台/检查组（默认 all 全量验收）'
+        description: '选择要运行的平台/检查组（默认 all 全量验收，macos-bench 对比三类 macOS Runner 排队耗时）'
         required: false
         default: 'all'
         type: choice
@@ -24,6 +24,16 @@ on:
           - linux
           - windows
           - relay
+          - macos-bench
+      macos_runner:
+        description: '手动触发时覆盖 macOS Runner 标签（默认 macos-15-intel）'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
 
 permissions:
   contents: read
@@ -34,11 +44,85 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
+  detect-changes:
+    name: Detect Changed Scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      macos: ${{ steps.scope.outputs.macos }}
+      relay: ${{ steps.scope.outputs.relay }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths and release commits
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            echo "relay=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            CHANGED=$(git diff --name-only "${PR_BASE}...${PR_HEAD}")
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            CHANGED=$(git diff --name-only "${PUSH_BEFORE}...${PUSH_SHA}")
+          else
+            CHANGED=$(git diff-tree --no-commit-id --name-only -r HEAD)
+          fi
+
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          RUST_CHANGED="false"
+          MACOS_CHANGED="false"
+          RELAY_CHANGED="false"
+
+          if echo "$CHANGED" | grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
+            RUST_CHANGED="true"
+            MACOS_CHANGED="true"
+          fi
+          if echo "$CHANGED" | grep -Eq '^packaging/macos/'; then
+            MACOS_CHANGED="true"
+          fi
+          if echo "$CHANGED" | grep -Eq '^(deploy/relay/|\.github/workflows/ci\.yml$)'; then
+            RELAY_CHANGED="true"
+          fi
+
+          # 发版升版提交（chore(release):）推送 main + v* 标签时，Build & Release 已独立构建并校验 macOS，
+          # 跳过 CI Gate 的 macOS 作业，彻底消除同 commit 并发抢占两台 macOS Runner 的问题。
+          if [ "$EVENT_NAME" = "push" ]; then
+            HEAD_SUBJECT=$(git log -1 --pretty=%s)
+            if [[ "$HEAD_SUBJECT" == chore\(release\):* ]]; then
+              echo "Release bump push detected ($HEAD_SUBJECT); skipping redundant macOS CI job."
+              MACOS_CHANGED="false"
+            fi
+          fi
+
+          echo "rust=$RUST_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "macos=$MACOS_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "relay=$RELAY_CHANGED" >> "$GITHUB_OUTPUT"
+
   rust-check:
     name: Rust Test & Clippy (Linux)
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'linux'
+    needs: [detect-changes]
+    if: (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'linux')) || (github.event_name != 'workflow_dispatch' && needs.detect-changes.outputs.rust == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -70,11 +154,12 @@ jobs:
 
   rust-macos:
     name: Rust Test & Clippy (macOS arm64)
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
-    # GitHub 免费公仓 macOS arm64 (macos-15/macos-26) 存在平台级容量排队瓶颈（actions/runner-images#15291）；
-    # 切换至独立硬件池 macos-15-intel 运行原生 macOS 单测/Clippy，并交叉校验 aarch64-apple-darwin 目标。
-    runs-on: macos-15-intel
-    timeout-minutes: 20
+    needs: [detect-changes]
+    if: (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'macos')) || (github.event_name != 'workflow_dispatch' && needs.detect-changes.outputs.macos == 'true')
+    # 使用独立硬件池 macos-15-intel 避开 macOS arm64 托管机长期排队；
+    # 代码库零 target_arch 条件编译分支，单架构原生 test + clippy 即可覆盖全部 macOS 代码路径，避免双架构重复全量编译。
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'macos-15-intel' }}
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -83,12 +168,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-          targets: aarch64-apple-darwin
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-macos-intel
+          key: ci-macos-v2-${{ runner.arch }}
 
       - name: Run workspace unit tests
         run: cargo test --workspace
@@ -96,12 +180,35 @@ jobs:
       - name: Run Clippy & Check across all targets
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Cross-check Apple Silicon target (aarch64-apple-darwin)
-        run: cargo check --workspace --target aarch64-apple-darwin
+  macos-runner-bench:
+    name: Benchmark macOS Runner Pool (${{ matrix.runner }})
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'macos-bench'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - macos-15-intel
+          - macos-15
+          - macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Record runner specs and probe proto build speed
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
+          time cargo check -p meshdesk-proto
 
   rust-windows:
     name: Rust Test & Clippy (Windows x86_64)
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
+    needs: [detect-changes]
+    if: (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'windows')) || (github.event_name != 'workflow_dispatch' && needs.detect-changes.outputs.rust == 'true')
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -126,7 +233,8 @@ jobs:
 
   relay-check:
     name: Relay Unit Tests & Compose Sync
-    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'relay'
+    needs: [detect-changes]
+    if: (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'relay')) || (github.event_name != 'workflow_dispatch' && needs.detect-changes.outputs.relay == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
