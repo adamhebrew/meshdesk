@@ -20,9 +20,10 @@ use meshdesk_media::{
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
-    AudioStartResponse, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse,
-    INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES, MAX_FILE_PATH_DEPTH, PlatformOs,
-    RemoteFileEntry, read_frame, sanitize_relative_path, write_audio_frame, write_frame,
+    AudioStartResponse, ControlMessage, Crc32, DISPLAY_PROTOCOL_V1_VIEWPORT, FILE_CHUNK_SIZE,
+    FileRequest, FileResponse, INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES,
+    MAX_FILE_PATH_DEPTH, PlatformOs, RemoteFileEntry, read_frame, sanitize_relative_path,
+    write_audio_frame, write_frame,
 };
 use meshdesk_transport::{
     format_ticket,
@@ -389,6 +390,7 @@ impl ProtocolHandler for SessionHandler {
                             monitor_count: layout.monitor_count,
                             host_os: PlatformOs::current(),
                             input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
+                            display_protocol_version: DISPLAY_PROTOCOL_V1_VIEWPORT,
                         })
                         .await;
 
@@ -446,6 +448,14 @@ impl ProtocolHandler for SessionHandler {
                 ControlMessage::SwitchMonitor { monitor_index } => {
                     if let Some(active) = &pipeline {
                         active.switch_monitor(monitor_index);
+                    }
+                }
+                ControlMessage::SetViewport {
+                    encode_max_width,
+                    ..
+                } => {
+                    if let Some(active) = &pipeline && encode_max_width > 0 {
+                        active.set_encode_max_width(encode_max_width);
                     }
                 }
                 ControlMessage::RequestKeyframe => {

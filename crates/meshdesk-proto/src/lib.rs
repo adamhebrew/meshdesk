@@ -15,6 +15,9 @@ pub const ALPN_AUDIO: &[u8] = b"/meshdesk/audio/v1";
 /// 输入事件协议版本：0 = 仅旧版逻辑 KeyCode；1 = 支持 USB HID 物理扫描码、Text 回退与 ReleaseAll 防卡键。
 pub const INPUT_PROTOCOL_V2_SCANCODE: u8 = 1;
 
+/// 显示与视口协商协议版本：0 = 静态 StartStream；1 = 支持运行时动态视口与编码分辨率同步（SetViewport）。
+pub const DISPLAY_PROTOCOL_V1_VIEWPORT: u8 = 1;
+
 /// 文件传输流分块大小（64 KiB）。
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -202,6 +205,10 @@ fn default_bitrate_kbps() -> u32 {
     4000
 }
 
+fn default_scale_factor_x100() -> u16 {
+    100
+}
+
 /// 被控端桌面当前可用状态（用于区分正常桌面、锁屏/UAC 安全桌面与采图异常）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -265,6 +272,9 @@ pub enum ControlMessage {
         /// 被控端支持的输入协议版本（0 = 旧版逻辑键；1 = 物理 HID 扫描码 + Text + ReleaseAll）
         #[serde(default)]
         input_protocol_version: u8,
+        /// 被控端支持的显示/视口协商协议版本（0 = 静态 StartStream；1 = 支持 SetViewport 动态编码分辨率）
+        #[serde(default)]
+        display_protocol_version: u8,
     },
     /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
     StreamFeedback {
@@ -289,6 +299,16 @@ pub enum ControlMessage {
     ClipboardText { text: String },
     /// 客户端发送键鼠输入事件
     Input(InputEvent),
+    /// 客户端通知被控端主控视口尺寸与动态编码宽度上限（向后兼容：仅对支持 DISPLAY_PROTOCOL_V1_VIEWPORT 的节点发送）
+    SetViewport {
+        logical_width: u16,
+        logical_height: u16,
+        #[serde(default = "default_scale_factor_x100")]
+        scale_factor_x100: u16,
+        encode_max_width: u16,
+        #[serde(default)]
+        request_host_mode_match: bool,
+    },
 }
 
 /// 文件传输允许的最大相对目录嵌套深度。
@@ -653,17 +673,19 @@ mod tests {
             ControlMessage::StreamInfo {
                 host_os,
                 input_protocol_version,
+                display_protocol_version,
                 ..
             } => {
                 assert_eq!(host_os, PlatformOs::Unknown);
                 assert_eq!(input_protocol_version, 0);
+                assert_eq!(display_protocol_version, 0);
             }
             other => panic!("unexpected message: {other:?}"),
         }
     }
 
     #[test]
-    fn stream_info_roundtrips_host_os_and_input_protocol_version() {
+    fn stream_info_roundtrips_host_os_and_protocol_versions() {
         let orig = ControlMessage::StreamInfo {
             width: 1920,
             height: 1080,
@@ -675,6 +697,7 @@ mod tests {
             monitor_count: 1,
             host_os: PlatformOs::Macos,
             input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
+            display_protocol_version: DISPLAY_PROTOCOL_V1_VIEWPORT,
         };
         let json = serde_json::to_vec(&orig).expect("serialize");
         let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");
@@ -682,12 +705,60 @@ mod tests {
             ControlMessage::StreamInfo {
                 host_os,
                 input_protocol_version,
+                display_protocol_version,
                 ..
             } => {
                 assert_eq!(host_os, PlatformOs::Macos);
                 assert_eq!(input_protocol_version, INPUT_PROTOCOL_V2_SCANCODE);
+                assert_eq!(display_protocol_version, DISPLAY_PROTOCOL_V1_VIEWPORT);
             }
             other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_viewport_roundtrips_and_defaults_optional_fields() {
+        let minimal = br#"{"type":"set_viewport","logical_width":1440,"logical_height":900,"encode_max_width":1920}"#;
+        match serde_json::from_slice::<ControlMessage>(minimal).expect("parse minimal set_viewport") {
+            ControlMessage::SetViewport {
+                logical_width,
+                logical_height,
+                scale_factor_x100,
+                encode_max_width,
+                request_host_mode_match,
+            } => {
+                assert_eq!(logical_width, 1440);
+                assert_eq!(logical_height, 900);
+                assert_eq!(scale_factor_x100, 100);
+                assert_eq!(encode_max_width, 1920);
+                assert!(!request_host_mode_match);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let full = ControlMessage::SetViewport {
+            logical_width: 1512,
+            logical_height: 982,
+            scale_factor_x100: 200,
+            encode_max_width: 2560,
+            request_host_mode_match: true,
+        };
+        let encoded = serde_json::to_vec(&full).expect("serialize full set_viewport");
+        match serde_json::from_slice::<ControlMessage>(&encoded).expect("parse full set_viewport") {
+            ControlMessage::SetViewport {
+                logical_width,
+                logical_height,
+                scale_factor_x100,
+                encode_max_width,
+                request_host_mode_match,
+            } => {
+                assert_eq!(logical_width, 1512);
+                assert_eq!(logical_height, 982);
+                assert_eq!(scale_factor_x100, 200);
+                assert_eq!(encode_max_width, 2560);
+                assert!(request_host_mode_match);
+            }
+            other => panic!("unexpected: {other:?}"),
         }
     }
 

@@ -15,8 +15,8 @@ use meshdesk_media::{
     power::{DisplayAwakeGuard, is_input_desktop_accessible, wake_display_now},
 };
 use meshdesk_proto::{
-    CODEC_H264, ControlMessage, FLAG_KEYFRAME, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE,
-    InputEvent, PlatformOs, VideoFrameHeader, write_video_frame,
+    CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V1_VIEWPORT, FLAG_KEYFRAME, HostDesktopState,
+    INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs, VideoFrameHeader, write_video_frame,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
@@ -62,8 +62,10 @@ struct DynamicStreamSettings {
     bitrate_kbps: u32,
     fps: u8,
     monitor_index: usize,
+    max_width: usize,
     reconfigure_encoder: bool,
     switch_monitor: bool,
+    update_max_width: bool,
 }
 
 impl DynamicStreamSettings {
@@ -76,6 +78,14 @@ impl DynamicStreamSettings {
     fn request_monitor_switch(&mut self, monitor_index: usize) {
         self.monitor_index = monitor_index;
         self.switch_monitor = true;
+    }
+
+    fn apply_max_width(&mut self, max_width: usize) {
+        let clamped = max_width.clamp(640, 3840);
+        if self.max_width != clamped {
+            self.max_width = clamped;
+            self.update_max_width = true;
+        }
     }
 }
 
@@ -184,6 +194,7 @@ fn emit_stream_info(
         monitor_count: capturer.monitor_count(),
         host_os: PlatformOs::current(),
         input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
+        display_protocol_version: DISPLAY_PROTOCOL_V1_VIEWPORT,
     });
 }
 
@@ -261,8 +272,10 @@ impl VideoPipeline {
             bitrate_kbps: layout.bitrate_kbps,
             fps: layout.fps,
             monitor_index: layout.monitor_index,
+            max_width: layout.max_width as usize,
             reconfigure_encoder: false,
             switch_monitor: false,
+            update_max_width: false,
         }));
         let abr = AdaptiveController::new(layout.bitrate_kbps, layout.fps);
         let slot = FreshnessSlot::<OutgoingVideoFrame>::shared();
@@ -345,18 +358,22 @@ impl VideoPipeline {
                         cap_idr.store(true, Ordering::Relaxed);
                     }
 
-                    let (do_reconf, do_switch, target_br, target_fps, target_mon) = {
+                    let (do_reconf, do_switch, do_max_w, target_br, target_fps, target_mon, target_max_w) = {
                         let mut guard = cap_settings.lock().unwrap_or_else(|e| e.into_inner());
                         let reconf = guard.reconfigure_encoder;
                         let sw = guard.switch_monitor;
+                        let umw = guard.update_max_width;
                         guard.reconfigure_encoder = false;
                         guard.switch_monitor = false;
+                        guard.update_max_width = false;
                         (
                             reconf,
                             sw,
+                            umw,
                             guard.bitrate_kbps,
                             guard.fps,
                             guard.monitor_index,
+                            guard.max_width,
                         )
                     };
 
@@ -379,6 +396,14 @@ impl VideoPipeline {
                                 encoder.force_keyframe();
                             }
                             Err(err) => warn!(%err, "failed to switch monitor"),
+                        }
+                    }
+
+                    if do_max_w {
+                        cap_max_w.store(target_max_w, Ordering::Relaxed);
+                        if encoder.set_max_width(target_max_w) {
+                            info!(max_width = target_max_w, "dynamic viewport updated encode max_width");
+                            emit_stream_info(&cap_ctrl_tx, &cap_input_tx, &capturer, target_max_w, cur_fps);
                         }
                     }
 
@@ -691,6 +716,17 @@ impl VideoPipeline {
         guard.request_monitor_switch(monitor_index);
     }
 
+    pub fn set_encode_max_width(&self, max_width: u16) {
+        if max_width == 0 {
+            return;
+        }
+        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        guard.apply_max_width(max_width as usize);
+        if guard.update_max_width {
+            self.force_idr.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub fn request_keyframe(&self) {
         self.force_idr.store(true, Ordering::Relaxed);
     }
@@ -786,8 +822,10 @@ mod tests {
             bitrate_kbps: 4000,
             fps: 30,
             monitor_index: 0,
+            max_width: 1920,
             reconfigure_encoder: false,
             switch_monitor: false,
+            update_max_width: false,
         };
         settings.apply_abr_decision(2000, 20);
         assert!(settings.reconfigure_encoder);
@@ -797,5 +835,13 @@ mod tests {
         settings.request_monitor_switch(2);
         assert!(settings.switch_monitor);
         assert_eq!(settings.monitor_index, 2);
+
+        settings.apply_max_width(1280);
+        assert!(settings.update_max_width);
+        assert_eq!(settings.max_width, 1280);
+
+        settings.update_max_width = false;
+        settings.apply_max_width(1280);
+        assert!(!settings.update_max_width);
     }
 }
