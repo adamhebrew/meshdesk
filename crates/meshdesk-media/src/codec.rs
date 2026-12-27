@@ -395,6 +395,18 @@ impl H264Encoder {
         Ok(())
     }
 
+    /// 运行时动态更新最大编码宽度（主控视口缩放触发），返回 `true` 表示目标宽度发生变化。
+    /// 实际 OpenH264 重建与 IDR 输出在下一帧 `encode_rgba_if_changed` 中按 `dims_changed` 无缝完成。
+    pub fn set_max_width(&mut self, max_width: usize) -> bool {
+        if self.max_width == max_width {
+            return false;
+        }
+        self.max_width = max_width;
+        self.last_fingerprint = None;
+        self.pending_force_idr = true;
+        true
+    }
+
     /// 强制下一帧编码为 IDR 关键帧（同时清除静止帧缓存）。
     pub fn force_keyframe(&mut self) {
         self.last_fingerprint = None;
@@ -698,6 +710,54 @@ mod tests {
         assert!(p2.keyframe, "resolution change must emit IDR");
         let d2 = dec.decode_to_display(2, 2000, &p2.data).expect("dec 2").expect("disp 2");
         assert_eq!((d2.width, d2.height), (480, 270));
+    }
+
+    #[test]
+    fn h264_encoder_dynamic_set_max_width_emits_idr_and_decodes_cleanly() {
+        let mut enc = H264Encoder::with_settings(640, 1800, 30).expect("init encoder");
+        let mut dec = H264Decoder::new().expect("init decoder");
+
+        let frame = make_frame_rgba(640, 360, 7);
+        let p1 = enc
+            .encode_rgba_if_changed(&frame, 640, 360, true)
+            .expect("enc 640")
+            .expect("pkt 640");
+        let d1 = dec
+            .decode_to_display(1, 1000, &p1.data)
+            .expect("dec 640")
+            .expect("disp 640");
+        assert_eq!((d1.width, d1.height), (640, 360));
+
+        // 幂等设置相同 max_width 不触发重建
+        assert!(!enc.set_max_width(640));
+
+        // 动态缩小至 320px：即使画面静止，也应立即刷新并输出新尺寸 IDR
+        assert!(enc.set_max_width(320));
+        let p2 = enc
+            .encode_rgba_if_changed(&frame, 640, 360, false)
+            .expect("enc 320")
+            .expect("pkt 320");
+        assert!(p2.keyframe, "set_max_width must emit IDR");
+        assert_eq!((p2.width, p2.height), (320, 180));
+        let d2 = dec
+            .decode_to_display(2, 2000, &p2.data)
+            .expect("dec 320")
+            .expect("disp 320");
+        assert_eq!((d2.width, d2.height), (320, 180));
+
+        // 动态放大回 480px
+        assert!(enc.set_max_width(480));
+        let p3 = enc
+            .encode_rgba_if_changed(&frame, 640, 360, false)
+            .expect("enc 480")
+            .expect("pkt 480");
+        assert!(p3.keyframe);
+        assert_eq!((p3.width, p3.height), (480, 270));
+        let d3 = dec
+            .decode_to_display(3, 3000, &p3.data)
+            .expect("dec 480")
+            .expect("disp 480");
+        assert_eq!((d3.width, d3.height), (480, 270));
     }
 
     #[test]

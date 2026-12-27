@@ -60,7 +60,10 @@ The GUI-free desktop console domain module that owns configuration drafts, TOML 
 The GUI-free desktop console async module layered over the **Remote Client** seam that schedules **Probes**, **File Transfers**, monitor discovery, and autostart actions while enforcing transfer busy-guards and bounded history via main-thread `drain()` polling.
 
 **View Scale Mode**:
-The client-side viewport presentation policy (`Adaptive` aspect-fit or `Original1x` 1:1 centered without upscaling) shared identically between `softbuffer` pixel blitting and physical cursor-to-normalized coordinate mapping so displayed pixels and pointer hits never diverge.
+The client-side viewport presentation policy (`Adaptive` aspect-fit or `Original1x` 1:1 centered without upscaling) paired with `ScaleFilter` (`Auto`, `Nearest`, `Bilinear`, including a `2×` integer fast path and SWAR 8-bit fixed-point bilinear interpolation) and shared identically between `softbuffer` pixel blitting and physical cursor-to-normalized coordinate mapping so displayed pixels and pointer hits never diverge.
+
+**Dynamic Viewport Adaptation**:
+The V1 display adaptation protocol (`DISPLAY_PROTOCOL_V1_VIEWPORT = 1`, negotiated via `StreamInfo.display_protocol_version`) where the **Client** snaps its logical window aspect ratio to the remote desktop (eliminating letterbox bars with anti-oscillation guards) and sends debounced `ControlMessage::SetViewport` hints so the **Host** **Video Pipeline** dynamically updates its H.264 encode `max_width` and emits an IDR keyframe without modifying OS display modes.
 
 **Physical Key Input**:
 The V2 keyboard input protocol (`INPUT_PROTOCOL_V2_SCANCODE = 1`, negotiated via `StreamInfo.input_protocol_version`) that transmits platform-neutral USB HID Usage Page 0x07 physical keycodes (`InputEvent::PhysicalKey`) with `InputEvent::Text` fallback and explicit `InputEvent::ReleaseAll` stuck-key recovery, automatically falling back to legacy logical `KeyCode` when connected to older **Hosts**.

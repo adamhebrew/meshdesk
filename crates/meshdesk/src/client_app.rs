@@ -19,15 +19,17 @@ use meshdesk_media::{
     },
     freshness::FreshnessSlot,
     input::{
-        CrossPlatformKeyMapper, KeymapMode, MouseCoalescer, ScrollNormalizer, ViewScaleMode,
-        blit_xrgb_to_surface, hid, map_viewport_cursor_to_normalized_with_mode,
+        CrossPlatformKeyMapper, KeymapMode, MouseCoalescer, ScaleFilter, ScrollNormalizer,
+        ViewScaleMode, blit_xrgb_to_surface_with_filter, compute_dynamic_encode_width,
+        compute_initial_fitted_logical_size, compute_snapped_logical_size, hid,
+        map_viewport_cursor_to_normalized_with_mode,
     },
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioStartRequest, AudioStartResponse,
-    ControlMessage, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE, InputEvent, KeyCode,
-    MouseButtonKind, PlatformOs, VideoFrameHeader, read_audio_frame, read_frame,
-    read_video_frame, write_frame,
+    ControlMessage, DISPLAY_PROTOCOL_V1_VIEWPORT, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE,
+    InputEvent, KeyCode, MouseButtonKind, PlatformOs, VideoFrameHeader, read_audio_frame,
+    read_frame, read_video_frame, write_frame,
 };
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
@@ -293,6 +295,8 @@ pub fn run_remote_desktop_gui(
     let status_text = Arc::new(Mutex::new("正在连接...".to_string()));
     let remote_host_os = Arc::new(Mutex::new(PlatformOs::Unknown));
     let remote_input_proto_ver = Arc::new(AtomicU8::new(0));
+    let remote_display_proto_ver = Arc::new(AtomicU8::new(0));
+    let remote_screen_size = Arc::new(Mutex::new((0u16, 0u16)));
     let shared_notice: Arc<Mutex<Option<(String, Instant)>>> = Arc::new(Mutex::new(None));
     let live_fps = Arc::new(AtomicU32::new(0));
     let video_rtt_ms = Arc::new(AtomicU32::new(0));
@@ -412,6 +416,8 @@ pub fn run_remote_desktop_gui(
     let net_status = Arc::clone(&status_text);
     let net_host_os = Arc::clone(&remote_host_os);
     let net_input_proto_ver = Arc::clone(&remote_input_proto_ver);
+    let net_display_proto_ver = Arc::clone(&remote_display_proto_ver);
+    let net_screen_size = Arc::clone(&remote_screen_size);
     let net_notice = Arc::clone(&shared_notice);
     let net_fps = Arc::clone(&live_fps);
     let net_video_rtt_ms = Arc::clone(&video_rtt_ms);
@@ -735,6 +741,7 @@ pub fn run_remote_desktop_gui(
                     net_host_locked.store(false, Ordering::Relaxed);
                     net_manual_reconnect.store(false, Ordering::Relaxed);
                     net_input_proto_ver.store(0, Ordering::Relaxed);
+                    net_display_proto_ver.store(0, Ordering::Relaxed);
                     net_auto_muted.store(false, Ordering::Relaxed);
                     net_effective_muted.store(
                         net_manual_muted.load(Ordering::Relaxed),
@@ -752,6 +759,8 @@ pub fn run_remote_desktop_gui(
                     let recv_status = Arc::clone(&net_status);
                     let recv_host_os = Arc::clone(&net_host_os);
                     let recv_input_proto_ver = Arc::clone(&net_input_proto_ver);
+                    let recv_display_proto_ver = Arc::clone(&net_display_proto_ver);
+                    let recv_screen_size = Arc::clone(&net_screen_size);
                     let recv_host_locked = Arc::clone(&net_host_locked);
                     let recv_notice = Arc::clone(&net_notice);
                     let recv_clip = Arc::clone(&net_clip);
@@ -779,11 +788,13 @@ pub fn run_remote_desktop_gui(
                                     height,
                                     fps,
                                     codec,
+                                    screen_width,
+                                    screen_height,
                                     monitor_index,
                                     monitor_count,
                                     host_os,
                                     input_protocol_version,
-                                    ..
+                                    display_protocol_version,
                                 } => {
                                     if let Ok(mut t) = recv_timings.lock()
                                         && t.auth_stream_info_ms.is_none()
@@ -797,15 +808,25 @@ pub fn run_remote_desktop_gui(
                                     }
                                     recv_input_proto_ver
                                         .store(input_protocol_version, Ordering::Relaxed);
+                                    recv_display_proto_ver
+                                        .store(display_protocol_version, Ordering::Relaxed);
+                                    if screen_width > 0 && screen_height > 0
+                                        && let Ok(mut scr) = recv_screen_size.lock()
+                                    {
+                                        *scr = (screen_width, screen_height);
+                                    }
                                     info!(
                                         width,
                                         height,
+                                        screen_width,
+                                        screen_height,
                                         fps,
                                         %codec,
                                         monitor_index,
                                         monitor_count,
                                         ?host_os,
                                         input_protocol_version,
+                                        display_protocol_version,
                                         "stream info updated"
                                     );
                                     if let Ok(mut m) = recv_mon.lock() {
@@ -1216,6 +1237,8 @@ pub fn run_remote_desktop_gui(
         status_text,
         remote_host_os,
         remote_input_proto_ver,
+        remote_display_proto_ver,
+        remote_screen_size,
         shared_notice,
         live_fps,
         app_epoch,
@@ -1226,10 +1249,18 @@ pub fn run_remote_desktop_gui(
         dual_mode,
         enable_audio: cfg.enable_audio,
         max_screenshots_mb: cfg.max_screenshots_mb,
+        initial_max_width: cfg.max_width,
         client_os: PlatformOs::current(),
         last_host_os: PlatformOs::Unknown,
         keymap_mode: KeymapMode::Smart,
         view_scale_mode: ViewScaleMode::Adaptive,
+        scale_filter: ScaleFilter::Auto,
+        auto_aspect_snap: true,
+        initial_fit_applied: false,
+        last_resize_at: None,
+        last_snapped_logical: None,
+        pending_viewport_sync_at: None,
+        last_sent_encode_width: cfg.max_width,
         view_only: cfg.view_only,
         is_focused: true,
         hotkey_mod_down: false,
@@ -1553,6 +1584,8 @@ struct ViewerApp {
     status_text: Arc<Mutex<String>>,
     remote_host_os: Arc<Mutex<PlatformOs>>,
     remote_input_proto_ver: Arc<AtomicU8>,
+    remote_display_proto_ver: Arc<AtomicU8>,
+    remote_screen_size: Arc<Mutex<(u16, u16)>>,
     shared_notice: Arc<Mutex<Option<(String, Instant)>>>,
     live_fps: Arc<AtomicU32>,
     app_epoch: Instant,
@@ -1563,10 +1596,18 @@ struct ViewerApp {
     dual_mode: bool,
     enable_audio: bool,
     max_screenshots_mb: u64,
+    initial_max_width: u16,
     client_os: PlatformOs,
     last_host_os: PlatformOs,
     keymap_mode: KeymapMode,
     view_scale_mode: ViewScaleMode,
+    scale_filter: ScaleFilter,
+    auto_aspect_snap: bool,
+    initial_fit_applied: bool,
+    last_resize_at: Option<Instant>,
+    last_snapped_logical: Option<(u32, u32)>,
+    pending_viewport_sync_at: Option<Instant>,
+    last_sent_encode_width: u16,
     view_only: bool,
     is_focused: bool,
     hotkey_mod_down: bool,
@@ -1582,6 +1623,122 @@ struct ViewerApp {
 impl ViewerApp {
     fn supports_scancode_v2(&self) -> bool {
         self.remote_input_proto_ver.load(Ordering::Relaxed) >= INPUT_PROTOCOL_V2_SCANCODE
+    }
+
+    fn supports_display_v1(&self) -> bool {
+        self.remote_display_proto_ver.load(Ordering::Relaxed) >= DISPLAY_PROTOCOL_V1_VIEWPORT
+    }
+
+    fn current_monitor_logical_size(&self) -> Option<(u32, u32)> {
+        let vp = self.viewport.as_ref()?;
+        let mon = vp.window.current_monitor()?;
+        let scale = mon.scale_factor().max(0.5);
+        let logical = mon.size().to_logical::<f64>(scale);
+        let w = logical.width.round() as u32;
+        let h = logical.height.round() as u32;
+        if w > 0 && h > 0 {
+            Some((w, h))
+        } else {
+            None
+        }
+    }
+
+    fn request_aspect_snap(&mut self, initial_fit: bool) {
+        if !self.auto_aspect_snap || self.view_scale_mode != ViewScaleMode::Adaptive {
+            return;
+        }
+        let Some(vp) = &self.viewport else {
+            return;
+        };
+        if vp.window.is_maximized() || vp.window.fullscreen().is_some() {
+            return;
+        }
+        let scale = vp.window.scale_factor().max(0.5);
+        let cur_phys = vp.window.inner_size();
+        if cur_phys.width == 0 || cur_phys.height == 0 {
+            return;
+        }
+        let cur_log = cur_phys.to_logical::<f64>(scale);
+        let cur_pair = (cur_log.width.round() as u32, cur_log.height.round() as u32);
+        let mon_log = self.current_monitor_logical_size();
+        let target = if initial_fit {
+            compute_initial_fitted_logical_size(
+                (self.frame_width, self.frame_height),
+                mon_log,
+                self.initial_max_width as u32,
+            )
+        } else {
+            let work_area = mon_log.map(|(mw, mh)| {
+                (
+                    ((mw as f64) * 0.94).round() as u32,
+                    ((mh as f64) * 0.88).round() as u32,
+                )
+            });
+            compute_snapped_logical_size(
+                cur_pair,
+                (self.frame_width, self.frame_height),
+                work_area,
+                (320, 200),
+                0.015,
+            )
+        };
+        if let Some((tw, th)) = target
+            && (tw.abs_diff(cur_pair.0) > 2 || th.abs_diff(cur_pair.1) > 2)
+        {
+            self.last_snapped_logical = Some((tw, th));
+            let _ = vp.window.request_inner_size(LogicalSize::new(tw, th));
+            self.pending_viewport_sync_at = Some(Instant::now());
+        }
+    }
+
+    fn maybe_sync_dynamic_viewport(&mut self) {
+        if !self.supports_display_v1() {
+            return;
+        }
+        let Some(vp) = &self.viewport else {
+            return;
+        };
+        let phys = vp.window.inner_size();
+        if phys.width == 0 || phys.height == 0 {
+            return;
+        }
+        let scale = vp.window.scale_factor().max(0.5);
+        let logical = phys.to_logical::<f64>(scale);
+        let (sw, sh) = self
+            .remote_screen_size
+            .lock()
+            .map(|s| *s)
+            .unwrap_or((0, 0));
+        let remote_screen = if sw > 0 && sh > 0 {
+            (sw as usize, sh as usize)
+        } else {
+            (self.frame_width, self.frame_height)
+        };
+        let target_w = compute_dynamic_encode_width(
+            (phys.width as usize, phys.height as usize),
+            remote_screen,
+            self.initial_max_width as usize,
+        );
+        if target_w >= 640 && target_w.abs_diff(self.last_sent_encode_width) >= 64 {
+            let scale_x100 = (scale * 100.0).round().clamp(50.0, 500.0) as u16;
+            let msg = ControlMessage::SetViewport {
+                logical_width: logical.width.round().clamp(1.0, u16::MAX as f64) as u16,
+                logical_height: logical.height.round().clamp(1.0, u16::MAX as f64) as u16,
+                scale_factor_x100: scale_x100,
+                encode_max_width: target_w,
+                request_host_mode_match: false,
+            };
+            if self.prio_tx.try_send(msg).is_ok() {
+                self.last_sent_encode_width = target_w;
+                info!(
+                    target_encode_width = target_w,
+                    phys_w = phys.width,
+                    phys_h = phys.height,
+                    scale,
+                    "requested dynamic encode width"
+                );
+            }
+        }
     }
 
     fn release_all_inputs(&mut self) {
@@ -1670,12 +1827,13 @@ impl ViewerApp {
                 return;
             }
         };
-        let _ = blit_xrgb_to_surface(
+        let _ = blit_xrgb_to_surface_with_filter(
             &self.framebuffer,
             (self.frame_width, self.frame_height),
             &mut buf,
             (inner.width as usize, inner.height as usize),
             self.view_scale_mode,
+            self.scale_filter,
         );
         if let Err(err) = buf.present() {
             debug!(%err, "failed to present softbuffer frame");
@@ -1706,6 +1864,12 @@ impl ViewerApp {
         }
         if self.view_scale_mode != ViewScaleMode::Adaptive {
             badges.push_str(&format!(" [{}]", self.view_scale_mode.label_zh()));
+        }
+        if !self.auto_aspect_snap {
+            badges.push_str(" [自由比例]");
+        }
+        if self.scale_filter != ScaleFilter::Auto {
+            badges.push_str(&format!(" [滤镜:{}]", self.scale_filter.label_zh()));
         }
         if self.dual_mode {
             badges.push_str(" [双端互控]");
@@ -1741,7 +1905,7 @@ impl ViewerApp {
         let hk = hotkey_modifier_label();
         if let Some(vp) = &self.viewport {
             vp.window.set_title(&format!(
-                "MeshDesk · {}×{} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 Z缩放 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出",
+                "MeshDesk · {}×{} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 Z缩放 A贴合 F滤镜 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出",
                 self.frame_width, self.frame_height
             ));
         }
@@ -1793,6 +1957,31 @@ impl ViewerApp {
                 info!(mode = ?self.view_scale_mode, "toggled viewport scale mode");
                 self.flash_notice = Some((
                     format!("缩放: {}", self.view_scale_mode.label_zh()),
+                    Instant::now(),
+                ));
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyA => {
+                self.auto_aspect_snap = !self.auto_aspect_snap;
+                if self.auto_aspect_snap {
+                    self.request_aspect_snap(false);
+                }
+                self.flash_notice = Some((
+                    if self.auto_aspect_snap {
+                        "窗口贴合: 自动"
+                    } else {
+                        "窗口贴合: 自由比例"
+                    }
+                    .to_string(),
+                    Instant::now(),
+                ));
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyF => {
+                self.scale_filter = self.scale_filter.toggle();
+                self.needs_redraw = true;
+                self.flash_notice = Some((
+                    format!("滤镜: {}", self.scale_filter.label_zh()),
                     Instant::now(),
                 ));
                 self.last_hotkey_time = Instant::now();
@@ -2168,6 +2357,20 @@ impl ApplicationHandler for ViewerApp {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.input_state.mouse.reset();
                 self.needs_redraw = true;
+                let is_self_snap = self.viewport.as_ref().is_some_and(|vp| {
+                    let scale = vp.window.scale_factor().max(0.5);
+                    let log = vp.window.inner_size().to_logical::<f64>(scale);
+                    let lw = log.width.round() as u32;
+                    let lh = log.height.round() as u32;
+                    self.last_snapped_logical
+                        .is_some_and(|(sw, sh)| lw.abs_diff(sw) <= 2 && lh.abs_diff(sh) <= 2)
+                });
+                if is_self_snap {
+                    self.last_snapped_logical = None;
+                } else {
+                    self.last_resize_at = Some(Instant::now());
+                }
+                self.pending_viewport_sync_at = Some(Instant::now());
             }
             WindowEvent::Focused(focused) => {
                 self.is_focused = focused;
@@ -2235,7 +2438,13 @@ impl ApplicationHandler for ViewerApp {
         let _ = self.current_host_os();
 
         if let Some(frame) = self.display_slot.try_take() {
-            if frame.width != self.frame_width || frame.height != self.frame_height {
+            let dims_changed = frame.width != self.frame_width || frame.height != self.frame_height;
+            let prev_aspect = if self.frame_height > 0 {
+                self.frame_width as f64 / self.frame_height as f64
+            } else {
+                0.0
+            };
+            if dims_changed {
                 self.input_state.mouse.reset();
             }
             let old_buf = std::mem::replace(&mut self.framebuffer, frame.xrgb);
@@ -2244,6 +2453,33 @@ impl ApplicationHandler for ViewerApp {
             self.frame_height = frame.height;
             self.fps_frames += 1;
             self.needs_redraw = true;
+
+            if !self.initial_fit_applied {
+                self.initial_fit_applied = true;
+                self.request_aspect_snap(true);
+                self.pending_viewport_sync_at = Some(Instant::now());
+            } else if dims_changed && self.frame_height > 0 {
+                let new_aspect = self.frame_width as f64 / self.frame_height as f64;
+                if prev_aspect > 0.0 && ((new_aspect - prev_aspect) / prev_aspect).abs() > 0.02 {
+                    self.last_resize_at = Some(Instant::now());
+                }
+            }
+        }
+
+        if self
+            .last_resize_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(200))
+        {
+            self.last_resize_at = None;
+            self.request_aspect_snap(false);
+        }
+
+        if self
+            .pending_viewport_sync_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(300))
+        {
+            self.pending_viewport_sync_at = None;
+            self.maybe_sync_dynamic_viewport();
         }
 
         if self.fps_timer.elapsed() >= Duration::from_secs(1) {

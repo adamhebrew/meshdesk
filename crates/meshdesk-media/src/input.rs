@@ -410,6 +410,37 @@ impl ViewScaleMode {
     }
 }
 
+/// 视口软件缩放采样滤波器（1:1 拷贝与 2× 整数放大自动走无损快路径，不经过滤波器）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScaleFilter {
+    /// 自动混合：降采样或目标画幅 ≤ 2.5M 像素时使用 SWAR 8-bit 定点双线性平滑锯齿，
+    /// 超大画幅分数放大回退最近邻以守住高帧率 CPU 预算。
+    #[default]
+    Auto,
+    /// 纯最近邻采样（最低 CPU 开销，零模糊）。
+    Nearest,
+    /// SWAR 8-bit 凸组合定点双线性插值。
+    Bilinear,
+}
+
+impl ScaleFilter {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Auto => Self::Nearest,
+            Self::Nearest => Self::Bilinear,
+            Self::Bilinear => Self::Auto,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动滤镜",
+            Self::Nearest => "锐利最近邻",
+            Self::Bilinear => "双线性平滑",
+        }
+    }
+}
+
 /// 视口内居中渲染后的有效画面矩形（与渲染缓冲及鼠标事件共享同一物理像素坐标系）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportRect {
@@ -508,14 +539,41 @@ pub fn map_viewport_cursor_to_normalized(
 /// 视口黑边（letterbox / pillarbox）填充背景色（`0x00RRGGBB`）。
 pub const VIEWPORT_LETTERBOX_BG: u32 = 0x000E_1015;
 
-/// 将解码后的 `0x00RRGGBB` 帧缓冲按 `compute_viewport_rect` 精确 blit 到 `softbuffer` 目标像素缓冲，
-/// 与 `map_viewport_cursor_to_normalized_with_mode` 共享唯一几何不变量，保证像素显示与光标命中零漂移。
+/// SWAR 8-bit 凸组合线性插值（`w` ∈ `0..=256`）：将 R/B 打包在同一 32-bit 通道内同步计算，
+/// 避免 Rust debug 下无符号减法下溢且四舍五入零通道漂移（最大误差 0 LSB）。
+#[inline(always)]
+fn lerp_xrgb_8bit(a: u32, b: u32, w: u32) -> u32 {
+    let inv_w = 256 - w;
+    let rb = (((a & 0x00FF_00FF) * inv_w + (b & 0x00FF_00FF) * w + 0x0080_0080) >> 8)
+        & 0x00FF_00FF;
+    let g = (((a & 0x0000_FF00) * inv_w + (b & 0x0000_FF00) * w + 0x0000_8000) >> 8)
+        & 0x0000_FF00;
+    rb | g
+}
+
+/// 将解码后的 `0x00RRGGBB` 帧缓冲按 `compute_viewport_rect` 精确 blit 到 `softbuffer` 目标像素缓冲
+///（默认 `ScaleFilter::Auto`），与 `map_viewport_cursor_to_normalized_with_mode` 共享唯一几何不变量。
 pub fn blit_xrgb_to_surface(
     src: &[u32],
     src_size: (usize, usize),
     dst: &mut [u32],
     dst_size: (usize, usize),
     mode: ViewScaleMode,
+) -> Option<ViewportRect> {
+    blit_xrgb_to_surface_with_filter(src, src_size, dst, dst_size, mode, ScaleFilter::Auto)
+}
+
+/// 按指定 `ScaleFilter` 将 `0x00RRGGBB` 帧缓冲 blit 到 `softbuffer` 目标像素缓冲：
+/// - `1:1` 走逐行 `memcpy`；
+/// - `2×` 整数放大走专用 2× 快路径（Retina 2.0× / 1080p→4K 锐利且比最近邻更快）；
+/// - 分数缩放按 `ScaleFilter` 调度最近邻或 SWAR 8-bit 定点双线性。
+pub fn blit_xrgb_to_surface_with_filter(
+    src: &[u32],
+    src_size: (usize, usize),
+    dst: &mut [u32],
+    dst_size: (usize, usize),
+    mode: ViewScaleMode,
+    filter: ScaleFilter,
 ) -> Option<ViewportRect> {
     let (src_w, src_h) = src_size;
     let (dst_w, dst_h) = dst_size;
@@ -560,22 +618,175 @@ pub fn blit_xrgb_to_surface(
             let dst_off = (oy + y) * dst_w + ox;
             dst[dst_off..dst_off + dw].copy_from_slice(src_row);
         }
-    } else {
-        let x_map: Vec<usize> = (0..dw)
-            .map(|dx| (((dx as u64 * src_w as u64) / dw as u64) as usize).min(src_w - 1))
-            .collect();
-        for dy in 0..dh {
-            let sy = (((dy as u64 * src_h as u64) / dh as u64) as usize).min(src_h - 1);
+    } else if dw == src_w.saturating_mul(2) && dh == src_h.saturating_mul(2) {
+        // 2× 整数放大快速路径：水平复制 2 次 + 整行 memcpy，文字 100% 锐利且极低 CPU 开销
+        for sy in 0..src_h {
             let src_row = &src[sy * src_w..(sy + 1) * src_w];
-            let dst_off = (oy + dy) * dst_w + ox;
-            let dst_row = &mut dst[dst_off..dst_off + dw];
-            for (dst_px, &sx) in dst_row.iter_mut().zip(&x_map) {
-                *dst_px = src_row[sx];
+            let row0_off = (oy + sy * 2) * dst_w + ox;
+            let row1_off = (oy + sy * 2 + 1) * dst_w + ox;
+            {
+                let drow0 = &mut dst[row0_off..row0_off + dw];
+                for (sx, &px) in src_row.iter().enumerate() {
+                    drow0[sx * 2] = px;
+                    drow0[sx * 2 + 1] = px;
+                }
+            }
+            dst.copy_within(row0_off..row0_off + dw, row1_off);
+        }
+    } else {
+        let use_bilinear = match filter {
+            ScaleFilter::Bilinear => true,
+            ScaleFilter::Nearest => false,
+            ScaleFilter::Auto => dw < src_w || dh < src_h || dw.saturating_mul(dh) <= 2_500_000,
+        };
+        if use_bilinear {
+            let scale_x = src_w as f64 / dw as f64;
+            let max_fx = (src_w.saturating_sub(1)) as f64;
+            let x_taps: Vec<(usize, usize, u32)> = (0..dw)
+                .map(|dx| {
+                    let fx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_fx);
+                    let x0 = (fx.floor() as usize).min(src_w - 1);
+                    let x1 = (x0 + 1).min(src_w - 1);
+                    let wx = (((fx - x0 as f64) * 256.0).round() as u32).min(256);
+                    (x0, x1, wx)
+                })
+                .collect();
+
+            let scale_y = src_h as f64 / dh as f64;
+            let max_fy = (src_h.saturating_sub(1)) as f64;
+            for dy in 0..dh {
+                let fy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_fy);
+                let y0 = (fy.floor() as usize).min(src_h - 1);
+                let y1 = (y0 + 1).min(src_h - 1);
+                let wy = (((fy - y0 as f64) * 256.0).round() as u32).min(256);
+                let srow0 = &src[y0 * src_w..(y0 + 1) * src_w];
+                let srow1 = &src[y1 * src_w..(y1 + 1) * src_w];
+                let dst_off = (oy + dy) * dst_w + ox;
+                let dst_row = &mut dst[dst_off..dst_off + dw];
+                for (dst_px, &(x0, x1, wx)) in dst_row.iter_mut().zip(&x_taps) {
+                    let top = lerp_xrgb_8bit(srow0[x0], srow0[x1], wx);
+                    let bot = lerp_xrgb_8bit(srow1[x0], srow1[x1], wx);
+                    *dst_px = lerp_xrgb_8bit(top, bot, wy);
+                }
+            }
+        } else {
+            let x_map: Vec<usize> = (0..dw)
+                .map(|dx| (((dx as u64 * src_w as u64) / dw as u64) as usize).min(src_w - 1))
+                .collect();
+            for dy in 0..dh {
+                let sy = (((dy as u64 * src_h as u64) / dh as u64) as usize).min(src_h - 1);
+                let src_row = &src[sy * src_w..(sy + 1) * src_w];
+                let dst_off = (oy + dy) * dst_w + ox;
+                let dst_row = &mut dst[dst_off..dst_off + dw];
+                for (dst_px, &sx) in dst_row.iter_mut().zip(&x_map) {
+                    *dst_px = src_row[sx];
+                }
             }
         }
     }
 
     Some(vp)
+}
+
+/// 根据远端画面比例计算当前主控窗口应贴合的逻辑尺寸（消除上下/左右黑边）。
+/// - 当当前窗口宽高比误差已在 `tolerance`（推荐 `0.015` = 1.5%）内时返回 `None`，避免微抖动与振荡；
+/// - 若提供 `max_work_area`（当前屏幕可用工作区逻辑尺寸），自动等比钳制防止窗口超出屏幕。
+pub fn compute_snapped_logical_size(
+    cur_logical: (u32, u32),
+    remote_size: (usize, usize),
+    max_work_area: Option<(u32, u32)>,
+    min_size: (u32, u32),
+    tolerance: f64,
+) -> Option<(u32, u32)> {
+    let (cw, ch) = cur_logical;
+    let (rw, rh) = remote_size;
+    if cw == 0 || ch == 0 || rw == 0 || rh == 0 {
+        return None;
+    }
+    let remote_ratio = rw as f64 / rh as f64;
+    let cur_ratio = cw as f64 / ch as f64;
+    if ((cur_ratio - remote_ratio).abs() / remote_ratio) <= tolerance {
+        return None;
+    }
+
+    let min_w = min_size.0.max(160) as f64;
+    let min_h = min_size.1.max(120) as f64;
+    let mut w = (cw as f64).max(min_w);
+    let mut h = (w / remote_ratio).round();
+    if h < min_h {
+        h = min_h;
+        w = (h * remote_ratio).round();
+    }
+    if let Some((mw, mh)) = max_work_area {
+        let mw = (mw as f64).max(min_w);
+        let mh = (mh as f64).max(min_h);
+        if w > mw {
+            w = mw;
+            h = (w / remote_ratio).round();
+        }
+        if h > mh {
+            h = mh;
+            w = (h * remote_ratio).round();
+        }
+    }
+    let out_w = (w.round() as u32).max(160);
+    let out_h = (h.round() as u32).max(120);
+    if out_w == cw && out_h == ch {
+        None
+    } else {
+        Some((out_w, out_h))
+    }
+}
+
+/// 首次收到远端 `StreamInfo` 或切换显示器导致比例变化时，按远端宽高比计算最佳初始逻辑窗口尺寸
+///（钳制在当前显示器可用工作区的 85% 以内，取代硬编码 16:9）。
+pub fn compute_initial_fitted_logical_size(
+    remote_size: (usize, usize),
+    monitor_logical: Option<(u32, u32)>,
+    fallback_max_width: u32,
+) -> Option<(u32, u32)> {
+    let (rw, rh) = remote_size;
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    let remote_ratio = rw as f64 / rh as f64;
+    let (max_w, max_h) = match monitor_logical {
+        Some((mw, mh)) if mw >= 640 && mh >= 360 => (
+            ((mw as f64) * 0.85).round().max(640.0),
+            ((mh as f64) * 0.85).round().max(360.0),
+        ),
+        _ => {
+            let w = (fallback_max_width.clamp(640, 1920)) as f64;
+            (w, (w / remote_ratio).round().max(360.0))
+        }
+    };
+    let target_w = (rw as f64).min(max_w);
+    let mut w = target_w;
+    let mut h = (w / remote_ratio).round();
+    if h > max_h {
+        h = max_h;
+        w = (h * remote_ratio).round();
+    }
+    Some(((w.round() as u32).max(320), (h.round() as u32).max(200)))
+}
+
+/// 根据主控视口物理尺寸与被控屏原始尺寸计算动态编码最大宽度（64px 量化、下限 640、上限 2560 或用户显式上限）。
+pub fn compute_dynamic_encode_width(
+    view_phys: (usize, usize),
+    remote_screen: (usize, usize),
+    user_cap_width: usize,
+) -> u16 {
+    let (vw, vh) = view_phys;
+    let (sw, sh) = remote_screen;
+    if vw == 0 || vh == 0 || sw == 0 || sh == 0 {
+        return (user_cap_width.clamp(640, 2560)) as u16;
+    }
+    let fit_scale = (vw as f64 / sw as f64).min(vh as f64 / sh as f64);
+    let draw_w = (sw as f64 * fit_scale).round() as usize;
+    // 64px 阶梯量化，防止窗口微小变动频繁触发编码器重建
+    let quantized = ((draw_w + 31) / 64).saturating_mul(64).max(640);
+    let upper = sw.min(2560.max(user_cap_width));
+    quantized.min(upper).max(640.min(sw)) as u16
 }
 
 /// 将主控端 framebuffer 内的像素坐标精确归一化到 `[0.0, 1.0]`（覆盖 `[0, width-1]` 全范围并防御 NaN/Inf）。
@@ -1855,5 +2066,65 @@ mod tests {
         assert!(hid::is_modifier(drained[1]));
         assert!(hid::is_modifier(drained[2]));
         assert!(tracker.drain_held_hids().is_empty());
+    }
+
+    #[test]
+    fn lerp_xrgb_8bit_is_exact_and_underflow_free() {
+        assert_eq!(lerp_xrgb_8bit(0x0000_00FF, 0x00FF_0000, 0), 0x0000_00FF);
+        assert_eq!(lerp_xrgb_8bit(0x0000_00FF, 0x00FF_0000, 256), 0x00FF_0000);
+        assert_eq!(lerp_xrgb_8bit(0x0000_00FF, 0x00FF_0000, 128), 0x0080_0080);
+        assert_eq!(lerp_xrgb_8bit(0x00FF_FF00, 0x0000_00FF, 128), 0x0080_8080);
+    }
+
+    #[test]
+    fn blit_bilinear_smooths_fractional_scaling_and_preserves_letterbox() {
+        let src = vec![
+            0x00FF_0000, 0x0000_00FF,
+            0x0000_FF00, 0x00FF_FFFF,
+        ];
+        let mut dst = vec![0u32; 6 * 5];
+        let vp = blit_xrgb_to_surface_with_filter(
+            &src,
+            (2, 2),
+            &mut dst,
+            (6, 5),
+            ViewScaleMode::Adaptive,
+            ScaleFilter::Bilinear,
+        )
+        .unwrap();
+        assert!((vp.draw_w - 5.0).abs() < 1e-3);
+        assert!((vp.draw_h - 5.0).abs() < 1e-3);
+        let center = dst[2 * 6 + 3];
+        assert_ne!(center, VIEWPORT_LETTERBOX_BG);
+        assert_ne!(center, 0x00FF_0000);
+        assert_ne!(center, 0x0000_00FF);
+    }
+
+    #[test]
+    fn window_aspect_snap_and_initial_fit_prevent_oscillation_and_clamp() {
+        assert_eq!(
+            compute_snapped_logical_size((1280, 722), (1920, 1080), Some((1920, 1080)), (320, 200), 0.015),
+            None
+        );
+        assert_eq!(
+            compute_snapped_logical_size((1280, 800), (1920, 1080), Some((1920, 1080)), (320, 200), 0.015),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            compute_snapped_logical_size((1280, 720), (1920, 1080), Some((1920, 1080)), (320, 200), 0.015),
+            None
+        );
+        let fitted = compute_initial_fitted_logical_size((2560, 1440), Some((1512, 982)), 1280).unwrap();
+        assert!(fitted.0 <= 1286 && fitted.1 <= 835);
+        let ratio = fitted.0 as f64 / fitted.1 as f64;
+        assert!((ratio - 16.0 / 9.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn dynamic_encode_width_quantizes_and_clamps_across_dpi_and_aspects() {
+        assert_eq!(compute_dynamic_encode_width((3024, 1964), (2560, 1440), 1280), 2560);
+        assert_eq!(compute_dynamic_encode_width((960, 540), (2560, 1440), 1280), 960);
+        assert_eq!(compute_dynamic_encode_width((2560, 1080), (1920, 1080), 1280), 1920);
+        assert_eq!(compute_dynamic_encode_width((400, 300), (1920, 1080), 1280), 640);
     }
 }
