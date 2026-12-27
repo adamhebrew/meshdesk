@@ -137,16 +137,17 @@ docker compose logs -f meshdesk-proxy meshdesk-relay
 | **直接远控窗口（双端一体）** | 传入 `--peer-id` / `--ticket`，或配置 `[client].peer_id` | 直接打开远控窗口，默认同时开启本机被控服务（加 `--no-host` 仅作主控） |
 
 #### 标准应用数据目录
-为兼容只读安装目录（`/Applications/MeshDesk.app` 与 `C:\Program Files\MeshDesk`），配置文件、私钥、共享文件与截图默认存放在系统标准用户数据目录：
+为兼容只读安装目录（`/Applications/MeshDesk.app` 与 `C:\Program Files\MeshDesk`），配置文件、私钥、共享文件与截图默认存放在系统标准数据目录：
 - **macOS**：`~/Library/Application Support/MeshDesk/`（`meshdesk.toml`、`meshdesk.key`、`meshdesk-shared/`、`screenshots/`）
-- **Windows**：`%APPDATA%\MeshDesk\`（`meshdesk.toml`、`meshdesk.key`、`meshdesk-shared\`、`screenshots\`）
+- **Windows（普通用户态）**：`%APPDATA%\MeshDesk\`；**安装 Windows 系统服务后**自动迁移至 `%ProgramData%\MeshDesk\`（严格 ACL 仅授权 `SYSTEM` 与 `Administrators`），确保开机未登录、锁屏与切换用户时保持唯一节点 ID 与访问口令一致。
 
 > 若当前工作目录存在 `./meshdesk.toml`，仍会自动优先加载以便便携调试。
 
-### 内置后台开机自启
+### 内置后台开机自启（Windows 系统服务 / macOS LaunchAgent）
 
-内置跨平台图形会话级自启管理（支持屏幕采集与键鼠注入，以 `--host-only` 静默运行并在异常退出时自动拉起）：
-- **图形界面**：在客户端「开机自启与配置」页一键安装或卸载。
+- **Windows（`LocalSystem` 系统服务 `MeshDeskService`）**：安装时自动将配置/私钥迁移至 `%ProgramData%\MeshDesk\`、启用 `SoftwareSASGeneration` 并通过 Session 0 Broker 在活动控制台会话拉起特权代理；完整支持**开机未登录连接、锁屏界面显示与密码键入、UAC 安全桌面操控以及远控工具栏一键发送 `Ctrl+Alt+Del` (SAS)**。
+- **macOS（用户级 `LaunchAgent`）**：登录用户会话内静默运行，支持 `CGSessionCopyCurrentDictionary` + `IsSecureEventInputEnabled` 精准锁屏/密码框状态探测与解锁自动恢复。
+- **图形界面**：在客户端「开机自启与配置」页一键安装或卸载（Windows 安装程序亦提供勾选自动注册服务）。
 - **命令行**：
   - **Windows**（管理员 PowerShell）：`& "C:\Program Files\MeshDesk\meshdesk.exe" --install-autostart` / `--autostart-status` / `--uninstall-autostart`
   - **macOS**（用户级 LaunchAgent）：`/Applications/MeshDesk.app/Contents/MacOS/meshdesk --install-autostart` / `--autostart-status` / `--uninstall-autostart`（日志位于 `~/Library/Logs/meshdesk/`）
@@ -240,8 +241,8 @@ docker compose logs -f meshdesk-proxy meshdesk-relay
 | macOS 首次打开提示「无法验证开发者 / 已损坏」 | 终端执行 `xattr -dr com.apple.quarantine /Applications/MeshDesk.app` 后重新打开 |
 | macOS 被控端黑屏或无法操控键鼠 | 在 **系统设置 → 隐私与安全性** 为 **MeshDesk** 开启 **屏幕录制** 与 **辅助功能** 权限 |
 | macOS 被控端无系统声音回传 | Windows 默认通过 WASAPI Loopback 采集系统音；macOS 采集默认输入设备，可安装 BlackHole 等虚拟音频设备并设为默认输入 |
-| Windows 被控端无法点击管理员弹窗（UAC） | 以管理员身份运行 **MeshDesk**，或以管理员权限启用内置开机自启（已配置最高权限） |
-| Windows 被控端锁屏后显示 `[已锁屏/安全桌面]` | 用户态进程受 Windows UIPI / Winlogon 安全桌面隔离限制，无法直接操控锁屏界面输入密码；活跃远控期间会自动阻止系统息屏/休眠，若被控端已手动锁屏，本地解锁后远控窗口会在 3 秒内自动恢复画面与键鼠（也可按 `<前缀> + W` 立即唤醒/重连） |
+| Windows 被控端无法点击管理员弹窗（UAC）或锁屏界面 | 以管理员权限运行 `--install-autostart` 注册 `MeshDeskService` 系统服务（`LocalSystem`），即可完整支持开机未登录、锁屏输入密码、UAC 操控与远控工具栏一键发送 `Ctrl+Alt+Del` (SAS) |
+| macOS 被控端锁屏后提示「被控端已锁屏或处于安全桌面」 | macOS 在锁屏与系统密码框期间启用 `Secure Event Input` 拦截非特权输入，本地解锁后远控画面与键鼠将自动恢复（也可按 `<前缀> + W` 唤醒屏幕） |
 
 ## 开发与构建
 

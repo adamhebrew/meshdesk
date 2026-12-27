@@ -120,6 +120,12 @@ impl WorkspaceState {
                     effects.push(StateEffect::SendWakeHost(id));
                 }
             }
+            UiAction::SendSessionSas(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.status_banner = "已发送 Ctrl+Alt+Del (SAS) 安全注意序列...".to_string();
+                    effects.push(StateEffect::SendSas(id));
+                }
+            }
             UiAction::SetSessionHostLocked(id, locked, msg) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.host_locked = locked;

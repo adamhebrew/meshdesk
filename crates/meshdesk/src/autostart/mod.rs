@@ -1,13 +1,18 @@
 mod app_bundle;
 mod cleanup;
+mod win_service;
+mod win_service_ctl;
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
+#[cfg(not(target_os = "windows"))]
+use anyhow::bail;
 use meshdesk_transport::config::default_data_dir;
 use serde::Serialize;
 
 pub use self::cleanup::{describe_uninstall_targets, uninstall_and_clean_all};
+pub use self::win_service::{WINDOWS_SERVICE_NAME, run_windows_service_broker};
 
 #[cfg(target_os = "windows")]
 pub(crate) const WINDOWS_TASK_NAME: &str = "MeshDeskHostAutoStart";
@@ -41,7 +46,8 @@ pub fn install_autostart(config_path: Option<&PathBuf>) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        install_windows(&exe, &work_dir, abs_config.as_deref())
+        let _ = work_dir;
+        win_service_ctl::install_windows_service(&exe, abs_config.as_deref())
     }
     #[cfg(target_os = "macos")]
     {
@@ -58,7 +64,7 @@ pub fn install_autostart(config_path: Option<&PathBuf>) -> Result<()> {
 pub fn uninstall_autostart() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        uninstall_windows()
+        win_service_ctl::uninstall_windows_service()
     }
     #[cfg(target_os = "macos")]
     {
@@ -74,7 +80,7 @@ pub fn uninstall_autostart() -> Result<()> {
 pub fn query_autostart_status() -> Result<AutostartStatusInfo> {
     #[cfg(target_os = "windows")]
     {
-        query_status_windows()
+        win_service_ctl::query_windows_service_status()
     }
     #[cfg(target_os = "macos")]
     {
@@ -102,115 +108,7 @@ pub fn autostart_status() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn ps_escape(s: &str) -> String {
-    s.replace('\'', "''")
-}
 
-#[cfg(target_os = "windows")]
-fn run_powershell(script: &str) -> Result<std::process::Output> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .context("failed to execute powershell.exe")
-}
-
-#[cfg(target_os = "windows")]
-fn install_windows(
-    exe: &std::path::Path,
-    work_dir: &std::path::Path,
-    config_path: Option<&std::path::Path>,
-) -> Result<()> {
-    let log_dir = work_dir.join("logs");
-    std::fs::create_dir_all(&log_dir)
-        .with_context(|| format!("failed to create log dir {}", log_dir.display()))?;
-
-    let mut args = String::from("--host-only");
-    if let Some(cfg) = config_path {
-        args.push_str(&format!(" --config \"{}\"", cfg.display()));
-    }
-
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; \
-         $Action = New-ScheduledTaskAction -Execute '{}' -Argument '{}' -WorkingDirectory '{}'; \
-         $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME; \
-         $Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest; \
-         $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew; \
-         Register-ScheduledTask -TaskName '{}' -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Description 'MeshDesk remote desktop host autostart' -Force | Out-Null; \
-         Start-ScheduledTask -TaskName '{}'",
-        ps_escape(&exe.display().to_string()),
-        ps_escape(&args),
-        ps_escape(&work_dir.display().to_string()),
-        WINDOWS_TASK_NAME,
-        WINDOWS_TASK_NAME
-    );
-
-    let out = run_powershell(&script)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "注册 Windows 后台自启任务失败（请确认以【管理员身份】运行 MeshDesk）：\n{}",
-            stderr.trim()
-        );
-    }
-
-    println!("Windows 后台自启已安装并启动：{WINDOWS_TASK_NAME}");
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn uninstall_windows() -> Result<()> {
-    let script = format!(
-        "$ErrorActionPreference = 'SilentlyContinue'; \
-         Stop-ScheduledTask -TaskName '{0}'; \
-         Unregister-ScheduledTask -TaskName '{0}' -Confirm:$false",
-        WINDOWS_TASK_NAME
-    );
-
-    let out = run_powershell(&script)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("卸载 Windows 后台自启失败：\n{}", stderr.trim());
-    }
-
-    println!("已停止并移除 Windows 后台自启任务：{WINDOWS_TASK_NAME}");
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn query_status_windows() -> Result<AutostartStatusInfo> {
-    let script = format!(
-        "$t = Get-ScheduledTask -TaskName '{}' -ErrorAction SilentlyContinue; \
-         if ($null -eq $t) {{ Write-Output 'NOT_INSTALLED' }} else {{ Write-Output ('INSTALLED|' + $t.State) }}",
-        WINDOWS_TASK_NAME
-    );
-
-    let out = run_powershell(&script)?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text == "NOT_INSTALLED" || text.is_empty() {
-        Ok(AutostartStatusInfo {
-            supported: true,
-            installed: false,
-            running: false,
-            state: "未安装".to_string(),
-            detail: format!("计划任务 {WINDOWS_TASK_NAME} 尚未注册"),
-        })
-    } else {
-        let raw_state = text.strip_prefix("INSTALLED|").unwrap_or(&text);
-        let running = raw_state.eq_ignore_ascii_case("Running");
-        Ok(AutostartStatusInfo {
-            supported: true,
-            installed: true,
-            running,
-            state: format!("已安装 ({raw_state})"),
-            detail: format!("Windows 计划任务：{WINDOWS_TASK_NAME}"),
-        })
-    }
-}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn macos_uid() -> Result<String> {

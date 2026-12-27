@@ -33,9 +33,14 @@ pub fn render_session_viewport(
                             .color(theme.text_muted),
                     );
                     ui.add_space(10.0);
-                    if ui.button("发送 WakeHost 唤醒并恢复画面").clicked() {
-                        actions.push(UiAction::WakeSessionHost(sid));
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("发送 WakeHost 唤醒并恢复画面").clicked() {
+                            actions.push(UiAction::WakeSessionHost(sid));
+                        }
+                        if ui.button("发送 Ctrl+Alt+Del (SAS)").clicked() {
+                            actions.push(UiAction::SendSessionSas(sid));
+                        }
+                    });
                 });
             });
         });

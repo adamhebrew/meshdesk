@@ -443,6 +443,7 @@ impl ProtocolHandler for SessionHandler {
                                 while let Ok(cmd) = rx.recv() {
                                     match cmd {
                                         InputCommand::Event(ev) => {
+                                            let _ = meshdesk_media::power::attach_thread_to_active_input_desktop();
                                             if let Err(err) = injector.apply(ev) {
                                                 debug!(%err, "input event apply error");
                                             }
@@ -511,6 +512,14 @@ impl ProtocolHandler for SessionHandler {
                     meshdesk_media::power::wake_display_now();
                     if let Some(active) = &pipeline {
                         active.request_wake();
+                    }
+                }
+                ControlMessage::SendSas => {
+                    if pipeline.is_some() && input_tx.is_some() {
+                        info!(%peer_id, "SendSAS (Ctrl+Alt+Del) requested by client");
+                        if let Err(err) = meshdesk_media::power::send_secure_attention_sequence() {
+                            warn!(%peer_id, %err, "SendSAS failed");
+                        }
                     }
                 }
                 ControlMessage::ClipboardText { text } => {

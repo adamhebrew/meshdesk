@@ -121,6 +121,10 @@ fn view_only_lock_toolbar_autohide_and_fullscreen_behavior() {
     assert_eq!(eff_wake, vec![StateEffect::SendWakeHost(id)]);
     assert!(ws.remotes[&id].can_forward_input());
 
+    // SendSessionSas emits SendSas
+    let eff_sas = ws.apply(UiAction::SendSessionSas(id));
+    assert_eq!(eff_sas, vec![StateEffect::SendSas(id)]);
+
     // Toolbar pin / unpin auto-hide & popover mutual exclusion
     ws.apply(UiAction::ToggleToolbarPin(id));
     assert!(!ws.remotes[&id].toolbar_pinned);

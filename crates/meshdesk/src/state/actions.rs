@@ -59,6 +59,7 @@ pub enum UiAction {
     SwitchSessionMonitor(SessionId, usize),
     RequestSessionKeyframe(SessionId),
     WakeSessionHost(SessionId),
+    SendSessionSas(SessionId),
     SetSessionHostLocked(SessionId, bool, String),
     UpdateSessionTelemetry(SessionId, SessionTelemetry),
     ToggleSessionChat(SessionId),
@@ -100,6 +101,7 @@ pub enum StateEffect {
     },
     SendKeyframeRequest(SessionId),
     SendWakeHost(SessionId),
+    SendSas(SessionId),
     SendChatText {
         session_id: SessionId,
         text: String,

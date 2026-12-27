@@ -297,6 +297,13 @@ fn render_popover(
                     if ui.button("发送 WakeHost 唤醒被控端").clicked() {
                         actions.push(UiAction::WakeSessionHost(sid));
                     }
+                    if ui
+                        .button("发送 Ctrl+Alt+Del (SAS)")
+                        .on_hover_text("唤起 Windows 锁屏/登录安全注意界面（需 Windows 被控端以系统服务运行）")
+                        .clicked()
+                    {
+                        actions.push(UiAction::SendSessionSas(sid));
+                    }
                 }
             }
         });

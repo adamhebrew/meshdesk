@@ -3,6 +3,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::Result;
+#[cfg(target_os = "windows")]
+use meshdesk_transport::config::{system_data_dir, user_data_dir};
 use meshdesk_transport::config::{AppConfig, default_data_dir, resolve_config_path};
 
 #[cfg(target_os = "macos")]
@@ -13,7 +15,7 @@ use super::uninstall_autostart;
 #[cfg(target_os = "macos")]
 use super::{MACOS_BUNDLE_ID, MACOS_LABEL};
 #[cfg(target_os = "windows")]
-use super::WINDOWS_TASK_NAME;
+use super::{WINDOWS_SERVICE_NAME, WINDOWS_TASK_NAME};
 
 /// 允许安全删除的 MeshDesk 专属目录或文件名白名单（严格拦截误删用户主目录或系统目录）。
 const SAFE_BASENAMES: &[&str] = &[
@@ -165,7 +167,13 @@ pub fn describe_uninstall_targets(config_path: Option<&Path>) -> Vec<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        items.push(format!("开机后台自启计划任务：{WINDOWS_TASK_NAME}"));
+        items.push(format!(
+            "Windows 系统服务：{WINDOWS_SERVICE_NAME}（及旧版计划任务 {WINDOWS_TASK_NAME}）"
+        ));
+        items.push(format!(
+            "系统级配置与私钥目录：{}",
+            system_data_dir().display()
+        ));
     }
 
     let data_dir = default_data_dir();
@@ -249,11 +257,22 @@ pub fn uninstall_and_clean_all(config_path: Option<&Path>) -> Result<String> {
 
     #[cfg(target_os = "windows")]
     {
+        let sys_dir = system_data_dir();
+        if sys_dir != data_dir && remove_safe_path(&sys_dir, home_dir.as_deref()) {
+            cleaned.push(format!("已清理系统目录 {}", sys_dir.display()));
+        }
+        let usr_dir = user_data_dir();
+        if usr_dir != data_dir && usr_dir != sys_dir && remove_safe_path(&usr_dir, home_dir.as_deref()) {
+            cleaned.push(format!("已清理用户目录 {}", usr_dir.display()));
+        }
         if let Ok(local) = std::env::var("LOCALAPPDATA")
             && !local.is_empty()
         {
             let local_dir = PathBuf::from(local).join("MeshDesk");
-            if local_dir != data_dir && remove_safe_path(&local_dir, home_dir.as_deref()) {
+            if local_dir != data_dir
+                && local_dir != usr_dir
+                && remove_safe_path(&local_dir, home_dir.as_deref())
+            {
                 cleaned.push(format!("已清理本地缓存 {}", local_dir.display()));
             }
         }

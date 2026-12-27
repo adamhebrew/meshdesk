@@ -13,7 +13,10 @@ use meshdesk_media::{
     display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
     freshness::FreshnessSlot,
     input::MonitorBounds,
-    power::{DisplayAwakeGuard, is_input_desktop_accessible, wake_display_now},
+    power::{
+        DisplayAwakeGuard, attach_thread_to_active_input_desktop, is_input_desktop_accessible,
+        wake_display_now,
+    },
 };
 use meshdesk_proto::{
     CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_COLOR_BT709_FULL,
@@ -368,6 +371,7 @@ impl VideoPipeline {
                 // 活跃远控期间持有系统防息屏/防休眠断言与物理分辨率回滚守卫，并在启动时主动唤醒显示器
                 let _awake_guard = DisplayAwakeGuard::acquire();
                 let mut display_guard = DisplayModeGuard::new(default_data_dir());
+                let _ = attach_thread_to_active_input_desktop();
                 wake_display_now();
 
                 let mut capturer = match ScreenCapturer::by_index(layout.monitor_index) {
@@ -654,6 +658,8 @@ impl VideoPipeline {
                         }
                     }
 
+                    // Windows LocalSystem 服务模式下实时跟随活动输入桌面（Default / Winlogon / UAC）
+                    let _ = attach_thread_to_active_input_desktop();
                     let captured = match capturer.capture() {
                         Ok(f) => {
                             capture_error_streak = 0;
@@ -740,6 +746,7 @@ impl VideoPipeline {
                                 });
                             }
                             if should_recreate_capturer(capture_error_streak) {
+                                let _ = attach_thread_to_active_input_desktop();
                                 warn!(monitor = cur_mon, "recreating screen capturer after consecutive errors");
                                 match ScreenCapturer::by_index(cur_mon) {
                                     Ok(new_cap) => {

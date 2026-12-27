@@ -213,6 +213,11 @@ impl SessionManager {
                     let _ = h.prio_tx.try_send(ControlMessage::WakeHost);
                 }
             }
+            StateEffect::SendSas(id) => {
+                if let Some(h) = self.actives.get(id) {
+                    let _ = h.prio_tx.try_send(ControlMessage::SendSas);
+                }
+            }
             _ => {}
         }
     }

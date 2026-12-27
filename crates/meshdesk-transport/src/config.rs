@@ -123,11 +123,32 @@ pub struct ClientProfile {
     pub preferred_remote_resolution: Option<String>,
 }
 
-/// 返回操作系统标准的 MeshDesk 用户可写数据目录（适用于安装到 `/Applications/MeshDesk.app` 或 `Program Files\MeshDesk` 后的运行场景）：
-/// - macOS: `~/Library/Application Support/MeshDesk`
-/// - Windows: `%APPDATA%\MeshDesk`（回退 `%LOCALAPPDATA%\MeshDesk`）
-/// - 其他 Unix: `$XDG_CONFIG_HOME/meshdesk` 或 `~/.config/meshdesk`
-pub fn default_data_dir() -> PathBuf {
+/// 返回操作系统级的 MeshDesk 共享数据目录（用于 Windows LocalSystem 服务及跨登录会话共享私钥/配置）：
+/// - Windows: `%PROGRAMDATA%\MeshDesk`（回退 `C:\ProgramData\MeshDesk`）
+/// - macOS: `/Library/Application Support/MeshDesk`
+/// - 其他 Unix: `/var/lib/meshdesk`
+pub fn system_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(pd) = std::env::var("PROGRAMDATA")
+            && !pd.is_empty()
+        {
+            return PathBuf::from(pd).join("MeshDesk");
+        }
+        PathBuf::from(r"C:\ProgramData\MeshDesk")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/Library/Application Support/MeshDesk")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        PathBuf::from("/var/lib/meshdesk")
+    }
+}
+
+/// 返回当前用户专属的 MeshDesk 数据目录（不考虑系统服务重定向）。
+pub fn user_data_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME")
@@ -166,6 +187,70 @@ pub fn default_data_dir() -> PathBuf {
         }
     }
     PathBuf::from(".")
+}
+
+/// 判断当前进程是否运行在系统级服务模式（如 Windows LocalSystem 服务 / 控制台会话代理）。
+pub fn is_system_service_mode() -> bool {
+    if std::env::var("MESHDESK_SYSTEM_MODE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::var("USERNAME")
+            .is_ok_and(|u| u.eq_ignore_ascii_case("SYSTEM") || u.ends_with('$'))
+        {
+            return true;
+        }
+        if std::env::var("APPDATA")
+            .is_ok_and(|p| p.to_ascii_lowercase().contains(r"\systemprofile\"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 返回操作系统标准的 MeshDesk 可写数据目录：
+/// - Windows 下若运行于系统服务模式或 `%ProgramData%\MeshDesk\meshdesk.toml` 已存在，统一使用 `%ProgramData%\MeshDesk`；
+/// - 其余场景使用当前用户标准数据目录。
+pub fn default_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let sys_dir = system_data_dir();
+        if is_system_service_mode() || sys_dir.join("meshdesk.toml").exists() {
+            return sys_dir;
+        }
+    }
+    user_data_dir()
+}
+
+/// 幂等迁移旧用户目录中的核心身份与配置（`meshdesk.toml`、`meshdesk.key`）到系统目录。
+/// 已存在的目标文件不会被覆盖，防止重置既有节点 ID 与访问口令。
+pub fn migrate_user_data_to_system_dir(user_dir: &Path, system_dir: &Path) -> Result<Vec<String>> {
+    std::fs::create_dir_all(system_dir)
+        .with_context(|| format!("failed to create system data dir {}", system_dir.display()))?;
+    let mut migrated = Vec::new();
+    if user_dir == system_dir || !user_dir.exists() {
+        return Ok(migrated);
+    }
+    for name in ["meshdesk.toml", "meshdesk.key"] {
+        let src = user_dir.join(name);
+        let dst = system_dir.join(name);
+        if src.is_file() && !dst.exists() {
+            std::fs::copy(&src, &dst).with_context(|| {
+                format!("failed to migrate {} to {}", src.display(), dst.display())
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+            }
+            migrated.push(name.to_string());
+        }
+    }
+    Ok(migrated)
 }
 
 /// 将相对路径解析到应用数据目录（绝对路径原样保留）。
@@ -296,6 +381,43 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_user_data_to_system_dir_is_idempotent_and_preserves_existing() {
+        let base = std::env::temp_dir().join(format!(
+            "meshdesk-migrate-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let user_dir = base.join("user");
+        let sys_dir = base.join("system");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("meshdesk.toml"), "access_token = \"old\"\n").unwrap();
+        std::fs::write(user_dir.join("meshdesk.key"), b"secret-key-bytes").unwrap();
+
+        let first = migrate_user_data_to_system_dir(&user_dir, &sys_dir).unwrap();
+        assert_eq!(first, vec!["meshdesk.toml", "meshdesk.key"]);
+        assert_eq!(
+            std::fs::read_to_string(sys_dir.join("meshdesk.toml")).unwrap(),
+            "access_token = \"old\"\n"
+        );
+        assert_eq!(
+            std::fs::read(sys_dir.join("meshdesk.key")).unwrap(),
+            b"secret-key-bytes"
+        );
+
+        std::fs::write(sys_dir.join("meshdesk.toml"), "access_token = \"new\"\n").unwrap();
+        let second = migrate_user_data_to_system_dir(&user_dir, &sys_dir).unwrap();
+        assert!(second.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(sys_dir.join("meshdesk.toml")).unwrap(),
+            "access_token = \"new\"\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

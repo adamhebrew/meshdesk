@@ -333,6 +333,8 @@ pub enum ControlMessage {
     RequestKeyframe,
     /// 客户端请求唤醒被控端显示器并重建采图管线/补发关键帧
     WakeHost,
+    /// 客户端请求向 Windows 被控端注入安全注意序列 SAS（Ctrl+Alt+Del，需 LocalSystem 服务）
+    SendSas,
     /// 被控端上报当前桌面可用性状态（锁屏/安全桌面/恢复正常）
     HostStatus {
         state: HostDesktopState,
@@ -919,6 +921,12 @@ mod tests {
         assert!(matches!(
             serde_json::from_slice::<ControlMessage>(&wake).expect("parse wake"),
             ControlMessage::WakeHost
+        ));
+
+        let sas = serde_json::to_vec(&ControlMessage::SendSas).expect("serialize send_sas");
+        assert!(matches!(
+            serde_json::from_slice::<ControlMessage>(&sas).expect("parse send_sas"),
+            ControlMessage::SendSas
         ));
 
         let status = ControlMessage::HostStatus {

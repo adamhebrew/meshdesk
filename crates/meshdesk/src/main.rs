@@ -82,6 +82,14 @@ struct Args {
     #[arg(long, default_value_t = false)]
     uninstall_all: bool,
 
+    /// 内部参数：以 Windows SCM LocalSystem 服务模式运行（Session 0 Broker）
+    #[arg(long, default_value_t = false, hide = true)]
+    windows_service: bool,
+
+    /// 内部参数：由 Session 0 Broker 拉起的活动控制台会话代理模式
+    #[arg(long, default_value_t = false, hide = true)]
+    session_agent: bool,
+
     /// 列出本机所有显示器编号与分辨率后退出
     #[arg(long, default_value_t = false)]
     list_monitors: bool,
@@ -239,6 +247,9 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
 
+    if args.windows_service {
+        return autostart::run_windows_service_broker(args.config.as_deref());
+    }
     if args.install_autostart {
         return autostart::install_autostart(args.config.as_ref());
     }
@@ -338,8 +349,8 @@ fn main() -> Result<()> {
         return rt.block_on(run_diagnostic_mode(job));
     }
 
-    // 3) 静默无界面后台被控守护模式（--host-only，用于系统开机后台自启）
-    if args.host_only {
+    // 3) 静默无界面后台被控守护模式（--host-only / --session-agent，用于系统开机后台自启与控制台会话代理）
+    if args.host_only || args.session_agent {
         let rt = build_bounded_runtime(2)?;
         let key_path = resolved.key_path;
         let relay_url = resolved.relay_url;
