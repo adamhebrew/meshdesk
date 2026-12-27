@@ -56,11 +56,14 @@ fn macos_sandbox_cleanup_removes_all_meshdesk_artifacts_and_preserves_unrelated_
     std::fs::write(&unrelated_plist, b"keep").unwrap();
 
     for p in macos_user_cleanup_paths(&root) {
-        assert!(
-            remove_safe_path(&p, Some(&root)),
-            "failed to remove {}",
-            p.display()
-        );
+        // 兼容 Windows/macOS 大小写不敏感文件系统（如 Caches/MeshDesk 与 Caches/meshdesk 指向同一目录）
+        if p.exists() {
+            assert!(
+                remove_safe_path(&p, Some(&root)),
+                "failed to remove {}",
+                p.display()
+            );
+        }
         assert!(!p.exists());
     }
     assert_eq!(remove_prefixed_entries(&diag_dir, "meshdesk"), 1);

@@ -11,8 +11,11 @@ use anyhow::bail;
 use meshdesk_transport::config::default_data_dir;
 use serde::Serialize;
 
+#[allow(unused_imports)]
 pub use self::cleanup::{describe_uninstall_targets, uninstall_and_clean_all};
-pub use self::win_service::{WINDOWS_SERVICE_NAME, run_windows_service_broker};
+#[cfg(target_os = "windows")]
+pub use self::win_service::WINDOWS_SERVICE_NAME;
+pub use self::win_service::run_windows_service_broker;
 
 #[cfg(target_os = "windows")]
 pub(crate) const WINDOWS_TASK_NAME: &str = "MeshDeskHostAutoStart";
