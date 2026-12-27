@@ -377,3 +377,98 @@ fn main() -> Result<()> {
         resolved.host_enabled.then_some(resolved.host),
     )
 }
+
+#[cfg(test)]
+mod doc_contract_tests {
+    use std::path::Path;
+
+    use clap::CommandFactory;
+
+    use super::Args;
+
+    #[test]
+    fn readme_documents_all_public_cli_flags() {
+        let readme = include_str!("../../../README.md");
+        let cmd = Args::command();
+        let mut missing = Vec::new();
+
+        for arg in cmd.get_arguments() {
+            if arg.is_hide_set() {
+                continue;
+            }
+            if let Some(long) = arg.get_long() {
+                if matches!(long, "help" | "version") {
+                    continue;
+                }
+                let flag = format!("--{long}");
+                if !readme.contains(&flag) {
+                    missing.push(flag);
+                }
+            }
+        }
+
+        assert!(
+            missing.is_empty(),
+            "公开 CLI 参数未同步写入 README.md: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn example_toml_parses_and_documents_devices() {
+        let raw = include_str!("../../../meshdesk.toml.example");
+        let parsed: Result<meshdesk_transport::config::AppConfig, _> = toml::from_str(raw);
+        assert!(
+            parsed.is_ok(),
+            "meshdesk.toml.example 无法按当前 AppConfig 反序列化: {parsed:?}"
+        );
+        assert!(
+            raw.contains("[[devices]]"),
+            "meshdesk.toml.example 缺少 [[devices]] 设备簿配置示例"
+        );
+    }
+
+    #[test]
+    fn readme_indexes_all_adrs_and_docs_policy() {
+        let readme = include_str!("../../../README.md");
+        let adr_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/adr");
+        let mut missing = Vec::new();
+
+        for entry in std::fs::read_dir(&adr_dir).expect("read docs/adr") {
+            let entry = entry.expect("read adr dir entry");
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".md") && !readme.contains(&name) {
+                missing.push(name);
+            }
+        }
+
+        assert!(
+            missing.is_empty(),
+            "docs/adr 下存在未在 README.md 中索引的 ADR: {missing:?}"
+        );
+        assert!(
+            readme.contains("docs/DOCS_POLICY.md"),
+            "README.md 缺少 docs/DOCS_POLICY.md 规范入口链接"
+        );
+    }
+
+    #[test]
+    fn readme_documents_cross_platform_hotkeys_and_latest_links() {
+        let readme = include_str!("../../../README.md");
+        assert!(
+            readme.contains("右 Option") || readme.contains("右Option"),
+            "README.md 缺少 macOS 热键修饰符（右 Option）说明"
+        );
+        assert!(
+            readme.contains("右 Ctrl") || readme.contains("右Ctrl"),
+            "README.md 缺少 Windows/Linux 热键修饰符（右 Ctrl）说明"
+        );
+        assert!(
+            readme.contains("+ K"),
+            "README.md 缺少 K 键位切换（智能键位/直通键位）快捷键说明"
+        );
+        assert!(
+            !readme.contains("releases/download/v0.1.0/"),
+            "README.md 仍残留过期 v0.1.0 下载直链，请使用 releases/latest/download/"
+        );
+    }
+}

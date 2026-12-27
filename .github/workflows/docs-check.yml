@@ -1,0 +1,84 @@
+name: Docs Sync Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: docs-sync-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  doc-sync:
+    name: Check Code-to-Doc Sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Verify Tier-2 doc updates or Docs-Exempt reason
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - << 'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          pr_title = os.environ.get("PR_TITLE", "")
+          pr_body = os.environ.get("PR_BODY", "")
+
+          commit_msgs = subprocess.check_output(
+              ["git", "log", "--format=%B", f"{base_sha}..{head_sha}"],
+              text=True,
+          )
+          exempt_pattern = re.compile(r"(?im)^Docs-Exempt:\s*(\S.+)$")
+          exempt_match = exempt_pattern.search(pr_body) or exempt_pattern.search(commit_msgs)
+          if exempt_match:
+              reason = exempt_match.group(1).strip()
+              print(f"PASS: Explicit Docs-Exempt recorded -> {reason}")
+              sys.exit(0)
+
+          changed_files = set(
+              subprocess.check_output(
+                  ["git", "diff", "--name-only", f"{base_sha}...{head_sha}"],
+                  text=True,
+              ).splitlines()
+          )
+
+          rules = [
+              ("协议变更", re.compile(r"^crates/meshdesk-proto/src/"), {"GLOSSARY.md", "README.md"}),
+              ("部署与打包变更", re.compile(r"^(deploy/relay/|packaging/)"), {"README.md"}),
+          ]
+          if re.match(r"^feat(\([^)]+\))?!?:", pr_title):
+              rules.append(("新特性行为变更", re.compile(r"^crates/meshdesk/src/"), {"README.md"}))
+
+          violations = []
+          for label, pattern, required_docs in rules:
+              if any(pattern.search(path) for path in changed_files) and not (changed_files & required_docs):
+                  violations.append(f"- [{label}] 修改了受控源码但未更新 {sorted(required_docs)}")
+
+          if violations:
+              print("Docs Sync Gate 拦截：检测到受控路径变更但未同步更新文档：")
+              print("\n".join(violations))
+              print("\n处理方式（二选一）：")
+              print("1. 在本 PR 中同步更新对应文档；")
+              print("2. 若确属纯内部改动，请在 PR 正文或提交说明中添加：Docs-Exempt: <具体原因>")
+              print("详见 docs/DOCS_POLICY.md")
+              sys.exit(1)
+
+          print("PASS: Code-to-doc sync check passed.")
+          PY
