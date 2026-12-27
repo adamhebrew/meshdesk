@@ -102,6 +102,10 @@ pub struct ConfigDraft {
     pub client_audio: bool,
     pub client_auto_reconnect: bool,
     pub client_max_screenshots_mb: u64,
+    pub client_auto_aspect_snap: bool,
+    pub client_scale_filter: String,
+    pub client_match_host_display_mode: bool,
+    pub client_preferred_remote_resolution: String,
 }
 
 impl Default for ConfigDraft {
@@ -133,6 +137,10 @@ impl Default for ConfigDraft {
             client_audio: true,
             client_auto_reconnect: true,
             client_max_screenshots_mb: DEFAULT_MAX_SCREENSHOTS_MB,
+            client_auto_aspect_snap: true,
+            client_scale_filter: "auto".to_string(),
+            client_match_host_display_mode: false,
+            client_preferred_remote_resolution: String::new(),
         }
     }
 }
@@ -272,6 +280,16 @@ impl ConsoleState {
         self.draft.client_auto_reconnect = c.auto_reconnect.unwrap_or(true);
         self.draft.client_max_screenshots_mb =
             clamp_screenshots_mb(c.max_screenshots_mb.unwrap_or(DEFAULT_MAX_SCREENSHOTS_MB));
+        self.draft.client_auto_aspect_snap = c.auto_aspect_snap.unwrap_or(true);
+        self.draft.client_scale_filter = c
+            .scale_filter
+            .clone()
+            .unwrap_or_else(|| "auto".to_string());
+        self.draft.client_match_host_display_mode = c.match_host_display_mode.unwrap_or(false);
+        self.draft.client_preferred_remote_resolution = c
+            .preferred_remote_resolution
+            .clone()
+            .unwrap_or_default();
 
         self.devices = cfg.devices.iter().take(MAX_SAVED_DEVICES).cloned().collect();
         self.dirty = false;
@@ -334,6 +352,10 @@ impl ConsoleState {
         cfg.client.auto_reconnect = Some(self.draft.client_auto_reconnect);
         cfg.client.max_screenshots_mb =
             Some(clamp_screenshots_mb(self.draft.client_max_screenshots_mb));
+        cfg.client.auto_aspect_snap = Some(self.draft.client_auto_aspect_snap);
+        cfg.client.scale_filter = Some(self.draft.client_scale_filter.clone());
+        cfg.client.match_host_display_mode = Some(self.draft.client_match_host_display_mode);
+        cfg.client.preferred_remote_resolution = opt(&self.draft.client_preferred_remote_resolution);
 
         cfg.devices = self
             .devices

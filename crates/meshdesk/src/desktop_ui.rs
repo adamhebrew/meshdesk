@@ -2701,6 +2701,96 @@ impl MeshDeskApp {
             {
                 self.state.mark_dirty();
             }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("窗口自适应与分辨率设置").strong());
+            if ui
+                .checkbox(
+                    &mut self.state.draft.client_auto_aspect_snap,
+                    "窗口自动贴合远端画面比例（消除黑边）",
+                )
+                .changed()
+            {
+                self.state.mark_dirty();
+            }
+            ui.horizontal(|ui| {
+                ui.label("视口缩放滤镜：");
+                let cur_label = match self.state.draft.client_scale_filter.as_str() {
+                    "nearest" => "锐利最近邻",
+                    "bilinear" => "双线性平滑",
+                    _ => "自动（SWAR 双线性 + 2× 快路径）",
+                };
+                egui::ComboBox::from_id_salt("client_scale_filter_combo")
+                    .selected_text(cur_label)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            ("auto", "自动（SWAR 双线性 + 2× 快路径）"),
+                            ("nearest", "锐利最近邻"),
+                            ("bilinear", "双线性平滑"),
+                        ] {
+                            if ui
+                                .selectable_value(
+                                    &mut self.state.draft.client_scale_filter,
+                                    val.to_string(),
+                                    label,
+                                )
+                                .changed()
+                            {
+                                self.state.mark_dirty();
+                            }
+                        }
+                    });
+            });
+            if ui
+                .checkbox(
+                    &mut self.state.draft.client_match_host_display_mode,
+                    "连接后自动匹配被控端物理分辨率（默认关闭，断连自动还原）",
+                )
+                .changed()
+            {
+                self.state.mark_dirty();
+            }
+            ui.horizontal(|ui| {
+                ui.label("手动指定远端分辨率：");
+                let cur_res = if self
+                    .state
+                    .draft
+                    .client_preferred_remote_resolution
+                    .trim()
+                    .is_empty()
+                {
+                    "自动（跟随窗口）"
+                } else {
+                    self.state.draft.client_preferred_remote_resolution.as_str()
+                };
+                egui::ComboBox::from_id_salt("client_preferred_remote_res_combo")
+                    .selected_text(cur_res)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in [
+                            ("", "自动（跟随窗口）"),
+                            ("1280x720", "1280×720 (16:9)"),
+                            ("1440x900", "1440×900 (16:10)"),
+                            ("1600x900", "1600×900 (16:9)"),
+                            ("1920x1080", "1920×1080 (16:9)"),
+                            ("1920x1200", "1920×1200 (16:10)"),
+                            ("2560x1440", "2560×1440 (16:9)"),
+                            ("2560x1600", "2560×1600 (16:10)"),
+                            ("3840x2160", "3840×2160 (4K)"),
+                        ] {
+                            if ui
+                                .selectable_value(
+                                    &mut self.state.draft.client_preferred_remote_resolution,
+                                    val.to_string(),
+                                    label,
+                                )
+                                .changed()
+                            {
+                                self.state.mark_dirty();
+                            }
+                        }
+                    });
+            });
         });
     }
 

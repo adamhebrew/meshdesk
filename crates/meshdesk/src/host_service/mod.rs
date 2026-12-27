@@ -16,14 +16,15 @@ use iroh::{
 use meshdesk_media::{
     audio::{EncodedAudioPacket, spawn_audio_capture_thread},
     clipboard::ClipboardState,
+    display_mode::list_usable_display_modes,
     input::InputInjector,
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
     AudioStartResponse, ControlMessage, Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE,
     FileRequest, FileResponse, INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES,
-    MAX_FILE_PATH_DEPTH, PlatformOs, RemoteFileEntry, read_frame, sanitize_relative_path,
-    write_audio_frame, write_frame,
+    MAX_FILE_PATH_DEPTH, PlatformOs, RemoteDisplayModeInfo, RemoteFileEntry, read_frame,
+    sanitize_relative_path, write_audio_frame, write_frame,
 };
 use meshdesk_transport::{
     format_ticket,
@@ -378,6 +379,15 @@ impl ProtocolHandler for SessionHandler {
                         "starting adaptive screen stream"
                     );
 
+                    let available_modes = list_usable_display_modes(layout.monitor_bounds)
+                        .into_iter()
+                        .map(|m| RemoteDisplayModeInfo {
+                            width: m.logical_width.min(u16::MAX as u32) as u16,
+                            height: m.logical_height.min(u16::MAX as u32) as u16,
+                            refresh_hz: (m.refresh_hz_x100 / 100).min(u16::MAX as u32) as u16,
+                            hidpi: m.is_hidpi,
+                        })
+                        .collect();
                     let _ = ctrl_tx
                         .send(ControlMessage::StreamInfo {
                             width: layout.enc_width,
@@ -391,6 +401,7 @@ impl ProtocolHandler for SessionHandler {
                             host_os: PlatformOs::current(),
                             input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
                             display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
+                            available_modes,
                         })
                         .await;
 

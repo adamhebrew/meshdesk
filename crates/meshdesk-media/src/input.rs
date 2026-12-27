@@ -439,6 +439,22 @@ impl ScaleFilter {
             Self::Bilinear => "双线性平滑",
         }
     }
+
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "nearest" => Self::Nearest,
+            "bilinear" => Self::Bilinear,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Nearest => "nearest",
+            Self::Bilinear => "bilinear",
+        }
+    }
 }
 
 /// 视口内居中渲染后的有效画面矩形（与渲染缓冲及鼠标事件共享同一物理像素坐标系）。

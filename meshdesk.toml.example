@@ -44,6 +44,15 @@ audio = true
 auto_reconnect = true
 # 截图目录磁盘配额上限（MiB），范围 10..=4096（默认 100，超限时自动清理最旧截图）
 max_screenshots_mb = 100
+# 窗口自适应与分辨率设置（均可在桌面控制台可视化调整）
+# 窗口拖动后自动贴合远端画面比例消除黑边（默认 true）
+auto_aspect_snap = true
+# 视口软件缩放滤镜："auto"（降采样/中画幅 SWAR 双线性 + 2x 整数快路径）| "nearest" | "bilinear"
+scale_filter = "auto"
+# 是否在连接后自动匹配被控端原生系统物理分辨率（默认 false；开启后切屏/断连/崩溃重启均自动还原）
+match_host_display_mode = false
+# 可选：手动指定远端目标分辨率（如 "1920x1080"、"2560x1440"；留空或 "auto" 表示跟随窗口）
+# preferred_remote_resolution = "1920x1080"
 
 # ================= 端侧设备簿（可选，最多 128 台，由桌面控制台自动维护） =================
 # [[devices]]

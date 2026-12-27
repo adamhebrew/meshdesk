@@ -113,6 +113,14 @@ pub struct ClientProfile {
     pub auto_reconnect: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_screenshots_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_aspect_snap: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_host_display_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_remote_resolution: Option<String>,
 }
 
 /// 返回操作系统标准的 MeshDesk 用户可写数据目录（适用于安装到 `/Applications/MeshDesk.app` 或 `Program Files\MeshDesk` 后的运行场景）：
