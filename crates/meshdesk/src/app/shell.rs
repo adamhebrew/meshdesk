@@ -69,7 +69,7 @@ impl MeshDeskShell {
     }
 
     pub fn open_initial_session(&mut self, peer_id: String, view_only: bool) {
-        let effects = self.workspace.apply(UiAction::OpenRemoteSession {
+        let effects = self.workspace.apply(UiAction::OpenRemote {
             display_name: peer_id.clone(),
             peer_id,
             view_only,
