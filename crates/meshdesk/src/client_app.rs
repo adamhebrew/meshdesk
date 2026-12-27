@@ -24,8 +24,8 @@ use meshdesk_media::{
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioStartRequest, AudioStartResponse,
-    ControlMessage, InputEvent, KeyCode, MouseButtonKind, PlatformOs, VideoFrameHeader,
-    read_audio_frame, read_frame, read_video_frame, write_frame,
+    ControlMessage, HostDesktopState, InputEvent, KeyCode, MouseButtonKind, PlatformOs,
+    VideoFrameHeader, read_audio_frame, read_frame, read_video_frame, write_frame,
 };
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
@@ -229,6 +229,8 @@ pub fn run_remote_desktop_gui(
     let decoder_awaiting_idr = Arc::new(AtomicBool::new(true));
     let app_epoch = Instant::now();
     let last_user_input_ms = Arc::new(AtomicU64::new(0));
+    let host_desktop_locked = Arc::new(AtomicBool::new(false));
+    let manual_reconnect_flag = Arc::new(AtomicBool::new(false));
     let status_text = Arc::new(Mutex::new("正在连接...".to_string()));
     let remote_host_os = Arc::new(Mutex::new(PlatformOs::Unknown));
     let shared_notice: Arc<Mutex<Option<(String, Instant)>>> = Arc::new(Mutex::new(None));
@@ -357,6 +359,8 @@ pub fn run_remote_desktop_gui(
     let net_dec_reset = Arc::clone(&decoder_reset_flag);
     let net_awaiting_idr = Arc::clone(&decoder_awaiting_idr);
     let net_last_input_ms = Arc::clone(&last_user_input_ms);
+    let net_host_locked = Arc::clone(&host_desktop_locked);
+    let net_manual_reconnect = Arc::clone(&manual_reconnect_flag);
     let net_cfg = cfg.clone();
 
     std::thread::Builder::new()
@@ -575,6 +579,8 @@ pub fn run_remote_desktop_gui(
                     }));
 
                     net_dec_reset.store(true, Ordering::Relaxed);
+                    net_host_locked.store(false, Ordering::Relaxed);
+                    net_manual_reconnect.store(false, Ordering::Relaxed);
                     net_auto_muted.store(false, Ordering::Relaxed);
                     net_effective_muted.store(
                         net_manual_muted.load(Ordering::Relaxed),
@@ -591,6 +597,8 @@ pub fn run_remote_desktop_gui(
                     let recv_timings = Arc::clone(&stage_timings);
                     let recv_status = Arc::clone(&net_status);
                     let recv_host_os = Arc::clone(&net_host_os);
+                    let recv_host_locked = Arc::clone(&net_host_locked);
+                    let recv_notice = Arc::clone(&net_notice);
                     let recv_clip = Arc::clone(&net_clip);
                     let recv_mon = Arc::clone(&monitor_label);
                     let clip_enabled = net_cfg.enable_clipboard;
@@ -650,6 +658,16 @@ pub fn run_remote_desktop_gui(
                                         && let Err(err) = recv_clip.apply_remote_text(text)
                                     {
                                         debug!(%err, "failed to apply host clipboard");
+                                    }
+                                }
+                                ControlMessage::HostStatus { state, message } => {
+                                    let locked = state != HostDesktopState::Active;
+                                    recv_host_locked.store(locked, Ordering::Relaxed);
+                                    info!(?state, %message, "remote host desktop state changed");
+                                    if !message.is_empty()
+                                        && let Ok(mut n) = recv_notice.lock()
+                                    {
+                                        *n = Some((message, Instant::now()));
                                     }
                                 }
                                 _ => {}
@@ -823,6 +841,13 @@ pub fn run_remote_desktop_gui(
                                 }
                             }
                             _ = watchdog_tick.tick() => {
+                                if net_manual_reconnect.swap(false, Ordering::Relaxed) {
+                                    warn!("manual wake/reconnect requested by user");
+                                    if let Ok(mut s) = net_status.lock() {
+                                        *s = "正在手动重连唤醒...".to_string();
+                                    }
+                                    break;
+                                }
                                 let now = Instant::now();
                                 let cur_rx = last_rx_frame_ms.load(Ordering::Relaxed);
                                 if cur_rx != seen_rx_frame_ms {
@@ -834,7 +859,11 @@ pub fn run_remote_desktop_gui(
                                     seen_input_ms = cur_in;
                                     watchdog.on_user_input(now);
                                 }
-                                match watchdog.tick(now, net_awaiting_idr.load(Ordering::Relaxed)) {
+                                match watchdog.tick(
+                                    now,
+                                    net_awaiting_idr.load(Ordering::Relaxed),
+                                    net_host_locked.load(Ordering::Relaxed),
+                                ) {
                                     WatchdogAction::Healthy => {}
                                     WatchdogAction::RequestKeyframe { attempt } => {
                                         debug!(attempt, "video watchdog requesting IDR keyframe");
@@ -1022,6 +1051,7 @@ pub fn run_remote_desktop_gui(
     let mut input_state = ClientInputState::default();
     let mut was_active = true;
     let mut last_hotkey_time = Instant::now() - Duration::from_secs(1);
+    let mut last_wake_hotkey: Option<Instant> = None;
     let mut flash_notice: Option<(String, Instant)> = None;
 
     let mut fps_frames = 0u32;
@@ -1063,6 +1093,18 @@ pub fn run_remote_desktop_gui(
                 } else if window.is_key_down(Key::R) {
                     let _ = prio_tx.try_send(ControlMessage::RequestKeyframe);
                     flash_notice = Some(("已刷新关键帧".to_string(), Instant::now()));
+                    last_hotkey_time = Instant::now();
+                } else if window.is_key_down(Key::W) {
+                    let double_tap = last_wake_hotkey
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+                    if double_tap || prio_tx.try_send(ControlMessage::WakeHost).is_err() {
+                        manual_reconnect_flag.store(true, Ordering::Relaxed);
+                        last_wake_hotkey = None;
+                        flash_notice = Some(("正在窗口内强制重连唤醒...".to_string(), Instant::now()));
+                    } else {
+                        last_wake_hotkey = Some(Instant::now());
+                        flash_notice = Some(("已发送唤醒指令（4秒内再按强制重连）".to_string(), Instant::now()));
+                    }
                     last_hotkey_time = Instant::now();
                 } else if window.is_key_down(Key::K) {
                     input_state.release_all(&prio_tx);
@@ -1114,6 +1156,9 @@ pub fn run_remote_desktop_gui(
         }
 
         if let Some(frame) = display_slot.try_take() {
+            if frame.width != width || frame.height != height {
+                input_state.mouse.reset();
+            }
             let old_buf = std::mem::replace(&mut framebuffer, frame.xrgb);
             recycle_slot.push(old_buf);
             width = frame.width;
@@ -1146,6 +1191,9 @@ pub fn run_remote_desktop_gui(
             if view_only {
                 badges.push_str(" [仅观看]");
             }
+            if host_desktop_locked.load(Ordering::Relaxed) {
+                badges.push_str(" [已锁屏/安全桌面]");
+            }
             if manual_muted_flag.load(Ordering::Relaxed) || !cfg.enable_audio {
                 badges.push_str(" [静音]");
             } else if auto_muted_flag.load(Ordering::Relaxed) {
@@ -1170,7 +1218,7 @@ pub fn run_remote_desktop_gui(
             };
             let hk = hotkey_modifier_label();
             window.set_title(&format!(
-                "MeshDesk · {width}×{height} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 S截图 V仅观看 M静音 R关键帧 K键位 Esc退出"
+                "MeshDesk · {width}×{height} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出"
             ));
         }
 

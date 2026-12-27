@@ -406,6 +406,13 @@ impl ProtocolHandler for SessionHandler {
                         active.request_keyframe();
                     }
                 }
+                ControlMessage::WakeHost => {
+                    info!(%peer_id, "wake & capture refresh requested by client");
+                    meshdesk_media::power::wake_display_now();
+                    if let Some(active) = &pipeline {
+                        active.request_wake();
+                    }
+                }
                 ControlMessage::ClipboardText { text } => {
                     if pipeline.is_some()
                         && clipboard_enabled
@@ -419,12 +426,14 @@ impl ProtocolHandler for SessionHandler {
                     if pipeline.is_some()
                         && let Some(tx) = &input_tx
                     {
+                        meshdesk_media::power::wake_display_throttled(5000);
                         let _ = tx.try_send(InputCommand::Event(ev));
                     }
                 }
                 ControlMessage::Pong { .. }
                 | ControlMessage::StreamInfo { .. }
-                | ControlMessage::AuthFailed { .. } => {
+                | ControlMessage::AuthFailed { .. }
+                | ControlMessage::HostStatus { .. } => {
                     debug!(%peer_id, "ignoring client-bound message on host");
                 }
             }
