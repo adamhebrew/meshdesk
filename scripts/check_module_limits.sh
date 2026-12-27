@@ -56,7 +56,7 @@ check_forbidden_imports() {
   done < <(find "$abs_dir" -type f -name '*.rs' -print0)
 }
 
-for layer in app state session render ui; do
+for layer in app state session render ui console_state console_tasks remote_client runtime_config; do
   check_dir_line_limits "$layer"
 done
 
@@ -69,8 +69,8 @@ if [[ -f "$SRC_ROOT/cli_modes.rs" ]]; then
   fi
 fi
 
-# 禁止已拆除的历史单体上帝文件回流
-for legacy in desktop_ui.rs client_app.rs; do
+# 禁止已拆除的历史单体上帝文件及废弃过渡文件回流
+for legacy in desktop_ui.rs client_app.rs connect_diag.rs; do
   if [[ -f "$SRC_ROOT/$legacy" ]]; then
     echo "[FAIL][LEGACY-MONOLITH] crates/meshdesk/src/${legacy} must remain deleted"
     violations=$((violations + 1))

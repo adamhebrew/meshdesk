@@ -5,8 +5,6 @@ mod app;
 mod autostart;
 mod cli_modes;
 #[allow(dead_code)]
-mod connect_diag;
-#[allow(dead_code)]
 mod console_state;
 #[allow(dead_code)]
 mod console_tasks;
