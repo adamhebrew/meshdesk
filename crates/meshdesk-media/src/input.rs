@@ -149,6 +149,31 @@ pub fn map_viewport_cursor_to_normalized(
     Some((nx, ny))
 }
 
+/// 将 macOS Cocoa `NSView` 本地坐标转换为左上角原点的视口逻辑坐标（与 `contentView.bounds.size` 同源），
+/// 彻底规避 `minifb` 内部缓存窗口高度滞后导致 `get_unscaled_mouse_pos()` Y 轴整体上移的上游缺陷。
+pub fn cocoa_view_point_to_top_left(
+    view_x: f64,
+    view_y: f64,
+    origin_x: f64,
+    origin_y: f64,
+    height: f64,
+    is_flipped: bool,
+) -> Option<(f32, f32)> {
+    if !view_x.is_finite()
+        || !view_y.is_finite()
+        || !origin_x.is_finite()
+        || !origin_y.is_finite()
+        || !height.is_finite()
+        || height < 1.0
+    {
+        return None;
+    }
+    let rel_x = view_x - origin_x;
+    let rel_y = view_y - origin_y;
+    let top_y = if is_flipped { rel_y } else { height - rel_y };
+    Some((rel_x as f32, top_y as f32))
+}
+
 /// 将主控端 framebuffer 内的像素坐标精确归一化到 `[0.0, 1.0]`（覆盖 `[0, width-1]` 全范围并防御 NaN/Inf）。
 pub fn normalize_window_cursor(mx: f32, my: f32, buf_w: usize, buf_h: usize) -> (f32, f32) {
     let denom_x = buf_w.saturating_sub(1).max(1) as f32;
@@ -385,6 +410,7 @@ pub fn map_abs_to_windows_virtual_desktop(
 mod win_mouse {
     use super::{VirtualDesktopRect, map_abs_to_windows_virtual_desktop};
     use anyhow::{Result, anyhow};
+    use tracing::{Level, debug, enabled};
 
     const INPUT_MOUSE: u32 = 0;
     const MOUSEEVENTF_MOVE: u32 = 0x0001;
@@ -395,6 +421,13 @@ mod win_mouse {
     const SM_YVIRTUALSCREEN: i32 = 77;
     const SM_CXVIRTUALSCREEN: i32 = 78;
     const SM_CYVIRTUALSCREEN: i32 = 79;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -417,10 +450,11 @@ mod win_mouse {
     unsafe extern "system" {
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
     }
 
     pub fn move_mouse_abs_virtual_desktop(abs_x: i32, abs_y: i32) -> Result<()> {
-        // SAFETY: Win32 只读系统指标查询与标准 SendInput 绝对坐标注入。
+        // SAFETY: Win32 只读系统指标查询、标准 SendInput 绝对坐标注入与调试期 GetCursorPos 回读。
         unsafe {
             let vd = VirtualDesktopRect {
                 origin_x: GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -448,6 +482,24 @@ mod win_mouse {
                 return Err(anyhow!(
                     "SendInput virtual-desktop mouse move blocked (UIPI/secure desktop?)"
                 ));
+            }
+            if enabled!(Level::DEBUG) {
+                let mut got = Point { x: 0, y: 0 };
+                let read_ok = GetCursorPos(&raw mut got) != 0;
+                debug!(
+                    abs_x,
+                    abs_y,
+                    vd_x = vd.origin_x,
+                    vd_y = vd.origin_y,
+                    vd_w = vd.width,
+                    vd_h = vd.height,
+                    dx,
+                    dy,
+                    read_ok,
+                    got_x = got.x,
+                    got_y = got.y,
+                    "windows SendInput virtual-desktop mouse move"
+                );
             }
             Ok(())
         }
@@ -1037,5 +1089,51 @@ mod tests {
         let (ax, ay) = left_win.map_normalized_to_abs(nx0, ny0);
         assert_eq!((ax, ay), (-1920, 0));
         assert_eq!(map_abs_to_windows_virtual_desktop(ax, ay, vd), (0, 0));
+    }
+
+    #[test]
+    fn cocoa_view_point_conversion_eliminates_fullscreen_stale_height_y_shift() {
+        // 复现 macOS 全屏实测场景：contentView.bounds = 1920×1108，远端流 2560×1440
+        // （offset_y = 14.0, draw_h = 1080.0）。
+        // 光标停在画面正中心时 Cocoa 非翻转坐标为 (960, 554)，转换后应精确回到顶部向下 554.0，
+        // 映射到 2560×1440 正中心误差 <= 1px（消除 minifb 旧高度导致的整体上移）。
+        let (mx, my) = cocoa_view_point_to_top_left(960.0, 554.0, 0.0, 0.0, 1108.0, false).unwrap();
+        assert_eq!((mx, my), (960.0, 554.0));
+        let (nx, ny) =
+            map_viewport_cursor_to_normalized(mx, my, (1920, 1108), (2560, 1440), false).unwrap();
+        let win = MonitorBounds {
+            origin_x: 0,
+            origin_y: 0,
+            width: 2560,
+            height: 1440,
+            scale_factor: 1.5,
+        };
+        let (ax, ay) = win.map_normalized_to_abs(nx, ny);
+        assert!((ax - 1280).abs() <= 1 && (ay - 720).abs() <= 1);
+
+        // 画面顶边 (Cocoa y = 1108 - 14 = 1094) 与底边 (Cocoa y = 14) 均可精确直达 0 与 1439
+        let (tx, ty) = cocoa_view_point_to_top_left(0.0, 1094.0, 0.0, 0.0, 1108.0, false).unwrap();
+        let (tnx, tny) =
+            map_viewport_cursor_to_normalized(tx, ty, (1920, 1108), (2560, 1440), false).unwrap();
+        assert_eq!(win.map_normalized_to_abs(tnx, tny), (0, 0));
+
+        let (bx, by) = cocoa_view_point_to_top_left(1919.0, 15.0, 0.0, 0.0, 1108.0, false).unwrap();
+        let (bnx, bny) =
+            map_viewport_cursor_to_normalized(bx, by, (1920, 1108), (2560, 1440), false).unwrap();
+        assert_eq!(win.map_normalized_to_abs(bnx, bny), (2559, 1439));
+
+        // 支持 flipped NSView、非零 origin 与非法值防御
+        assert_eq!(
+            cocoa_view_point_to_top_left(120.0, 45.0, 20.0, 5.0, 900.0, true),
+            Some((100.0, 40.0))
+        );
+        assert_eq!(
+            cocoa_view_point_to_top_left(f64::NAN, 10.0, 0.0, 0.0, 900.0, false),
+            None
+        );
+        assert_eq!(
+            cocoa_view_point_to_top_left(10.0, 10.0, 0.0, 0.0, 0.0, false),
+            None
+        );
     }
 }

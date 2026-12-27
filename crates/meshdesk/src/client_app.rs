@@ -176,28 +176,38 @@ fn is_window_focused(window: &Window) -> bool {
     }
 }
 
-/// 读取当前主控窗口内容区的实时逻辑尺寸（与 `get_unscaled_mouse_pos` 严格同坐标系）。
-/// 规避 minifb 0.29 在 macOS 上点击绿色缩放/全屏/系统自适应缩放后 `Window::get_size()` 滞后的上游缺陷：
-/// 直接通过 `NSWindow.contentView.bounds` 查询实时尺寸，失败时安全回退 `window.get_size()`。
-fn live_view_size(window: &Window) -> (usize, usize) {
+/// 读取当前主控窗口内容区的实时逻辑尺寸与同源光标坐标（左上角原点）。
+/// 在 macOS 上直接从同一个 `NSWindow.contentView` 同步查询 `bounds`、`isFlipped` 与
+/// `mouseLocationOutsideOfEventStream` + `convertPoint:fromView:nil`，彻底消除 `minifb 0.29`
+/// 全屏/缩放后内部缓存高度陈旧导致 `get_unscaled_mouse_pos()` Y 轴整体上移的问题；
+/// 其他平台或查询失败时安全回退 `window.get_size()` 与 `window.get_unscaled_mouse_pos(MouseMode::Pass)`。
+struct LiveViewportCursor {
+    view_size: (usize, usize),
+    cursor: Option<(f32, f32)>,
+}
+
+fn live_viewport_and_cursor(window: &Window) -> LiveViewportCursor {
     #[cfg(target_os = "macos")]
     {
-        if let Some(size) = macos_live_content_view_size(window) {
-            return size;
+        if let Some(res) = macos_live_viewport_and_cursor(window) {
+            return res;
         }
     }
-    window.get_size()
+    LiveViewportCursor {
+        view_size: window.get_size(),
+        cursor: window.get_unscaled_mouse_pos(MouseMode::Pass),
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn macos_live_content_view_size(window: &Window) -> Option<(usize, usize)> {
+fn macos_live_viewport_and_cursor(window: &Window) -> Option<LiveViewportCursor> {
     use std::ffi::{c_char, c_void};
 
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct NSPoint {
-        _x: f64,
-        _y: f64,
+        x: f64,
+        y: f64,
     }
 
     #[repr(C)]
@@ -210,7 +220,7 @@ fn macos_live_content_view_size(window: &Window) -> Option<(usize, usize)> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct NSRect {
-        _origin: NSPoint,
+        origin: NSPoint,
         size: NSSize,
     }
 
@@ -228,16 +238,21 @@ fn macos_live_content_view_size(window: &Window) -> Option<(usize, usize)> {
     }
 
     // SAFETY: `get_window_handle()` 在 macOS 上返回有效的 `NSWindow*`；此处在主线程（窗口事件循环）
-    // 仅调用只读 Objective-C getter `contentView` 与 `bounds`，并对空指针做显式防御。
+    // 仅调用只读 AppKit 查询（`contentView` / `bounds` / `isFlipped` / `mouseLocationOutsideOfEventStream` /
+    // `convertPoint:fromView:`），`NSPoint` 为 16 字节双精度结构，在 aarch64 与 x86_64 上均走 `objc_msgSend`。
     unsafe {
         let sel_content_view = sel_registerName(c"contentView".as_ptr());
         let sel_bounds = sel_registerName(c"bounds".as_ptr());
-        let send_ptr_fn: unsafe extern "C" fn() = objc_msgSend;
+        let sel_is_flipped = sel_registerName(c"isFlipped".as_ptr());
+        let sel_mouse_loc = sel_registerName(c"mouseLocationOutsideOfEventStream".as_ptr());
+        let sel_convert_pt = sel_registerName(c"convertPoint:fromView:".as_ptr());
+
+        let send_fn: unsafe extern "C" fn() = objc_msgSend;
         let msg_send_ptr: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
             std::mem::transmute::<
                 unsafe extern "C" fn(),
                 unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
-            >(send_ptr_fn);
+            >(send_fn);
         let content_view = msg_send_ptr(ns_window, sel_content_view);
         if content_view.is_null() {
             return None;
@@ -254,18 +269,54 @@ fn macos_live_content_view_size(window: &Window) -> Option<(usize, usize)> {
                 unsafe extern "C" fn(*mut c_void, *const c_void) -> NSRect,
             >(send_rect_fn);
         let rect = msg_send_rect(content_view, sel_bounds);
-        if rect.size.width.is_finite()
-            && rect.size.height.is_finite()
-            && rect.size.width >= 1.0
-            && rect.size.height >= 1.0
+        if !rect.size.width.is_finite()
+            || !rect.size.height.is_finite()
+            || rect.size.width < 1.0
+            || rect.size.height < 1.0
         {
-            Some((
+            return None;
+        }
+
+        let msg_send_bool: unsafe extern "C" fn(*mut c_void, *const c_void) -> i8 =
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *const c_void) -> i8,
+            >(send_fn);
+        let is_flipped = msg_send_bool(content_view, sel_is_flipped) != 0;
+
+        let msg_send_pt: unsafe extern "C" fn(*mut c_void, *const c_void) -> NSPoint =
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *const c_void) -> NSPoint,
+            >(send_fn);
+        let win_pt = msg_send_pt(ns_window, sel_mouse_loc);
+
+        let msg_send_convert: unsafe extern "C" fn(
+            *mut c_void,
+            *const c_void,
+            NSPoint,
+            *mut c_void,
+        ) -> NSPoint = std::mem::transmute::<
+            unsafe extern "C" fn(),
+            unsafe extern "C" fn(*mut c_void, *const c_void, NSPoint, *mut c_void) -> NSPoint,
+        >(send_fn);
+        let view_pt = msg_send_convert(content_view, sel_convert_pt, win_pt, std::ptr::null_mut());
+
+        let cursor = meshdesk_media::input::cocoa_view_point_to_top_left(
+            view_pt.x,
+            view_pt.y,
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.height,
+            is_flipped,
+        );
+        Some(LiveViewportCursor {
+            view_size: (
                 rect.size.width.round() as usize,
                 rect.size.height.round() as usize,
-            ))
-        } else {
-            None
-        }
+            ),
+            cursor,
+        })
     }
 }
 
@@ -1608,14 +1659,16 @@ fn forward_window_inputs(
 ) -> bool {
     let now = Instant::now();
     let (buf_w, buf_h) = buf_size;
-    let view_size = live_view_size(window);
+    let LiveViewportCursor {
+        view_size,
+        cursor: raw_mouse,
+    } = live_viewport_and_cursor(window);
     let dragging = state.buttons.iter().any(|&pressed| pressed);
     let mut sent = false;
 
-    // 1) 使用原始视口坐标 + 实时视图尺寸 + AspectRatioStretch 逆投影，彻底消除窗口与帧缓冲尺寸不一致
-    // 以及上下/左右黑边（letterbox/pillarbox）导致的鼠标比例偏移；
+    // 1) 使用与视图尺寸同源的实时视口坐标 + AspectRatioStretch 逆投影，彻底消除窗口与帧缓冲尺寸不一致、
+    // macOS 全屏后 minifb 内部高度陈旧以及上下/左右黑边导致的鼠标偏移；
     // 非拖拽时移入黑边/窗口外自动忽略，按住拖拽时钳制到远端最近边界以保证拖选顺滑。
-    let raw_mouse = window.get_unscaled_mouse_pos(MouseMode::Pass);
     let cursor_in_viewport = raw_mouse
         .and_then(|(mx, my)| map_viewport_cursor_to_normalized(mx, my, view_size, buf_size, false))
         .is_some();
@@ -1624,11 +1677,14 @@ fn forward_window_inputs(
             map_viewport_cursor_to_normalized(mx, my, view_size, buf_size, dragging)
         && let Some((sx, sy)) = state.mouse.on_move(nx, ny, now)
     {
+        let (minifb_w, minifb_h) = window.get_size();
         debug!(
             mx,
             my,
             view_w = view_size.0,
             view_h = view_size.1,
+            minifb_w,
+            minifb_h,
             buf_w,
             buf_h,
             nx = sx,
