@@ -25,7 +25,7 @@ The bounded local folder on a **Host** exposed for listing, uploading, and downl
 _Avoid_: Transfer folder, sync folder
 
 **File Transfer**:
-An operation initiated by a **Client** against a **Host** to list the **Shared Directory**, upload a file to it, or download a file from it with end-to-end integrity verification.
+An operation initiated by a **Client** against a **Host** over `ALPN_FILE` to list the **Shared Directory** (including nested subdirectories), upload a file or directory (including drag-and-drop into the remote viewer window), or download a file with automatic `.meshdesk.part` offset resumption, video-RTT-aware chunk pacing, and end-to-end CRC32 verification.
 _Avoid_: File sync
 
 **Probe**:

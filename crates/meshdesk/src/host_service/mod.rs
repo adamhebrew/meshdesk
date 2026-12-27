@@ -2,7 +2,7 @@ mod access_gate;
 mod video_pipeline;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,15 +21,15 @@ use meshdesk_media::{
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
     AudioStartResponse, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse,
-    INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES, PlatformOs, RemoteFileEntry, read_frame,
-    write_audio_frame, write_frame,
+    INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES, MAX_FILE_PATH_DEPTH, PlatformOs,
+    RemoteFileEntry, read_frame, sanitize_relative_path, write_audio_frame, write_frame,
 };
 use meshdesk_transport::{
     format_ticket,
     path::{ActivePathKind, inspect_active_path},
     storage::{StorageGovernance, StoragePolicy},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -136,19 +136,65 @@ fn permission_denied(denial: &AccessDenial) -> AcceptError {
     ))
 }
 
-/// 严格校验文件名，防止路径穿越（仅允许单层文件名，禁止 `/`, `\`, `..`, 空字符）。
-fn sanitize_filename(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        return Err("invalid empty or relative filename".to_string());
+const MAX_LISTED_FILES: usize = 4096;
+
+/// 将已通过 `sanitize_relative_path` 校验的 POSIX 相对路径安全拼接到共享根目录。
+fn join_safe_relative(base: &Path, safe_rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in safe_rel.split('/') {
+        out.push(seg);
     }
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
-        return Err("filename must not contain path separators".to_string());
+    out
+}
+
+fn part_path_for(final_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.meshdesk.part", final_path.display()))
+}
+
+async fn collect_shared_files(
+    root: &Path,
+    recursive: bool,
+) -> std::io::Result<Vec<RemoteFileEntry>> {
+    let mut files = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), String::new(), 0)];
+
+    while let Some((dir_path, prefix, depth)) = stack.pop() {
+        let mut rd = tokio::fs::read_dir(&dir_path).await?;
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let Ok(ft) = entry.file_type().await else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.ends_with(".meshdesk.part") {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata().await {
+                    files.push(RemoteFileEntry {
+                        name: rel,
+                        size: meta.len(),
+                    });
+                    if files.len() >= MAX_LISTED_FILES {
+                        files.sort_by(|a, b| a.name.cmp(&b.name));
+                        return Ok(files);
+                    }
+                }
+            } else if recursive && ft.is_dir() && depth < MAX_FILE_PATH_DEPTH {
+                stack.push((entry.path(), rel, depth + 1));
+            }
+        }
     }
-    if trimmed.len() > 255 {
-        return Err("filename exceeds 255 bytes".to_string());
-    }
-    Ok(trimmed.to_string())
+
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
 }
 
 #[derive(Debug, Clone)]
@@ -480,7 +526,7 @@ impl ProtocolHandler for FileTransferHandler {
 
         let (provided_token, is_push) = match &req {
             FileRequest::Push { access_token, .. } => (access_token.as_deref(), true),
-            FileRequest::Pull { access_token, .. } | FileRequest::List { access_token } => {
+            FileRequest::Pull { access_token, .. } | FileRequest::List { access_token, .. } => {
                 (access_token.as_deref(), false)
             }
         };
@@ -503,7 +549,7 @@ impl ProtocolHandler for FileTransferHandler {
         let snap = permit.config.clone();
 
         match req {
-            FileRequest::List { .. } => {
+            FileRequest::List { recursive, .. } => {
                 if let Err(err) = tokio::fs::create_dir_all(snap.transfer_dir.as_ref()).await {
                     let _ = write_frame(
                         &mut send,
@@ -513,23 +559,8 @@ impl ProtocolHandler for FileTransferHandler {
                     )
                     .await;
                 } else {
-                    let mut files = Vec::new();
-                    match tokio::fs::read_dir(snap.transfer_dir.as_ref()).await {
-                        Ok(mut rd) => {
-                            while let Ok(Some(entry)) = rd.next_entry().await {
-                                if let Ok(meta) = entry.metadata().await
-                                    && meta.is_file()
-                                {
-                                    let name = entry.file_name().to_string_lossy().to_string();
-                                    if !name.ends_with(".meshdesk.part") {
-                                        files.push(RemoteFileEntry {
-                                            name,
-                                            size: meta.len(),
-                                        });
-                                    }
-                                }
-                            }
-                            files.sort_by(|a, b| a.name.cmp(&b.name));
+                    match collect_shared_files(snap.transfer_dir.as_ref(), recursive).await {
+                        Ok(files) => {
                             let _ = write_frame(
                                 &mut send,
                                 &FileResponse::ListResult {
@@ -551,19 +582,13 @@ impl ProtocolHandler for FileTransferHandler {
                     }
                 }
             }
-            FileRequest::Push { filename, size, .. } => {
-                let storage = StorageGovernance::new(StoragePolicy::for_shared_dir(
-                    snap.transfer_dir.as_ref().clone(),
-                    snap.max_upload_file_mb,
-                    snap.max_transfer_dir_mb,
-                ));
-                if let Err(message) = storage.check_upload_quota(size) {
-                    let _ = write_frame(&mut send, &FileResponse::Error { message }).await;
-                    let _ = send.finish();
-                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
-                    return Ok(());
-                }
-                let safe_name = match sanitize_filename(&filename) {
+            FileRequest::Push {
+                filename,
+                size,
+                resume,
+                ..
+            } => {
+                let safe_name = match sanitize_relative_path(&filename) {
                     Ok(n) => n,
                     Err(msg) => {
                         let _ = write_frame(&mut send, &FileResponse::Error { message: msg }).await;
@@ -573,7 +598,51 @@ impl ProtocolHandler for FileTransferHandler {
                         return Ok(());
                     }
                 };
-                if let Err(err) = tokio::fs::create_dir_all(snap.transfer_dir.as_ref()).await {
+
+                let final_path = join_safe_relative(snap.transfer_dir.as_ref(), &safe_name);
+                let part_path = part_path_for(&final_path);
+                let resume_offset = if resume {
+                    match tokio::fs::symlink_metadata(&part_path).await {
+                        Ok(meta) if meta.is_file() && meta.len() > 0 && meta.len() < size => {
+                            meta.len()
+                        }
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+
+                let storage = StorageGovernance::new(StoragePolicy::for_shared_dir(
+                    snap.transfer_dir.as_ref().clone(),
+                    snap.max_upload_file_mb,
+                    snap.max_transfer_dir_mb,
+                ));
+                let max_file_bytes = snap.max_upload_file_mb.max(1) * 1024 * 1024;
+                if size > max_file_bytes {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileResponse::Error {
+                            message: format!(
+                                "file size ({size} bytes) exceeds limit of {} MiB",
+                                snap.max_upload_file_mb.max(1)
+                            ),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                }
+                if let Err(message) = storage.check_upload_quota(size.saturating_sub(resume_offset)) {
+                    let _ = write_frame(&mut send, &FileResponse::Error { message }).await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                }
+
+                if let Some(parent) = final_path.parent()
+                    && let Err(err) = tokio::fs::create_dir_all(parent).await
+                {
                     let _ = write_frame(
                         &mut send,
                         &FileResponse::Error {
@@ -586,16 +655,22 @@ impl ProtocolHandler for FileTransferHandler {
                     return Ok(());
                 }
 
-                let final_path = snap.transfer_dir.join(&safe_name);
-                let part_path = snap.transfer_dir.join(format!("{safe_name}.meshdesk.part"));
-
-                let mut file = match tokio::fs::File::create(&part_path).await {
+                let open_res = if resume_offset > 0 {
+                    tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .append(true)
+                        .open(&part_path)
+                        .await
+                } else {
+                    tokio::fs::File::create(&part_path).await
+                };
+                let mut file = match open_res {
                     Ok(f) => f,
                     Err(err) => {
                         let _ = write_frame(
                             &mut send,
                             &FileResponse::Error {
-                                message: format!("failed to create file: {err}"),
+                                message: format!("failed to open staging file: {err}"),
                             },
                         )
                         .await;
@@ -606,23 +681,40 @@ impl ProtocolHandler for FileTransferHandler {
                     }
                 };
 
-                if write_frame(&mut send, &FileResponse::Ready).await.is_err() {
-                    let _ = tokio::fs::remove_file(&part_path).await;
+                let ready_frame = if resume_offset > 0 {
+                    FileResponse::ResumeReady {
+                        offset: resume_offset,
+                    }
+                } else {
+                    FileResponse::Ready
+                };
+                if write_frame(&mut send, &ready_frame).await.is_err() {
+                    if resume_offset == 0 {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                    }
                     return Ok(());
                 }
 
-                info!(%peer_id, file = %safe_name, size, "receiving file from peer");
+                info!(
+                    %peer_id,
+                    file = %safe_name,
+                    size,
+                    resume_offset,
+                    "receiving file from peer"
+                );
                 let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-                let mut remaining = size;
+                let mut remaining = size.saturating_sub(resume_offset);
                 let mut received = 0u64;
                 let mut hasher = Crc32::new();
                 let mut transfer_err: Option<String> = None;
+                let mut disk_err = false;
 
                 while remaining > 0 {
                     let to_read = (remaining as usize).min(buf.len());
                     match recv.read(&mut buf[..to_read]).await {
                         Ok(Some(n)) if n > 0 => {
                             if let Err(err) = file.write_all(&buf[..n]).await {
+                                disk_err = true;
                                 transfer_err = Some(format!("disk write error: {err}"));
                                 break;
                             }
@@ -632,7 +724,8 @@ impl ProtocolHandler for FileTransferHandler {
                         }
                         Ok(_) => {
                             transfer_err = Some(format!(
-                                "unexpected EOF after {received}/{size} bytes"
+                                "unexpected EOF after {}/{size} bytes",
+                                resume_offset + received
                             ));
                             break;
                         }
@@ -644,9 +737,12 @@ impl ProtocolHandler for FileTransferHandler {
                 }
 
                 if let Some(msg) = transfer_err {
+                    let _ = file.flush().await;
                     drop(file);
-                    let _ = tokio::fs::remove_file(&part_path).await;
-                    warn!(%peer_id, file = %safe_name, %msg, "file upload failed");
+                    if disk_err || !resume || (resume_offset + received) == 0 {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                    }
+                    warn!(%peer_id, file = %safe_name, %msg, "file upload interrupted");
                     let _ = write_frame(&mut send, &FileResponse::Error { message: msg }).await;
                 } else {
                     let _ = file.flush().await;
@@ -666,6 +762,7 @@ impl ProtocolHandler for FileTransferHandler {
                             %peer_id,
                             path = %final_path.display(),
                             bytes = received,
+                            resume_offset,
                             crc32 = format!("{crc:08x}"),
                             "file upload complete"
                         );
@@ -681,8 +778,12 @@ impl ProtocolHandler for FileTransferHandler {
                     }
                 }
             }
-            FileRequest::Pull { filename, .. } => {
-                let safe_name = match sanitize_filename(&filename) {
+            FileRequest::Pull {
+                filename,
+                offset,
+                ..
+            } => {
+                let safe_name = match sanitize_relative_path(&filename) {
                     Ok(n) => n,
                     Err(msg) => {
                         let _ = write_frame(&mut send, &FileResponse::Error { message: msg }).await;
@@ -692,7 +793,7 @@ impl ProtocolHandler for FileTransferHandler {
                         return Ok(());
                     }
                 };
-                let target_path = snap.transfer_dir.join(&safe_name);
+                let target_path = join_safe_relative(snap.transfer_dir.as_ref(), &safe_name);
                 let mut file = match tokio::fs::File::open(&target_path).await {
                     Ok(f) => f,
                     Err(err) => {
@@ -739,12 +840,35 @@ impl ProtocolHandler for FileTransferHandler {
                     }
                 };
 
-                info!(%peer_id, file = %safe_name, size, "sending file to peer");
+                let effective_offset = offset.min(size);
+                if effective_offset > 0
+                    && let Err(err) = file.seek(std::io::SeekFrom::Start(effective_offset)).await
+                {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileResponse::Error {
+                            message: format!("failed to seek '{safe_name}': {err}"),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                }
+
+                info!(
+                    %peer_id,
+                    file = %safe_name,
+                    size,
+                    offset = effective_offset,
+                    "sending file to peer"
+                );
                 if write_frame(
                     &mut send,
                     &FileResponse::FileMeta {
                         filename: safe_name.clone(),
                         size,
+                        offset: effective_offset,
                     },
                 )
                 .await
@@ -788,6 +912,7 @@ impl ProtocolHandler for FileTransferHandler {
                     %peer_id,
                     file = %safe_name,
                     bytes = sent,
+                    offset = effective_offset,
                     crc32 = format!("{crc:08x}"),
                     "file download served"
                 );

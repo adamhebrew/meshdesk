@@ -277,6 +277,11 @@ impl ConsoleTaskCoordinator {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| receipt.filename.clone());
+                    let resume_tag = if receipt.resumed_bytes > 0 {
+                        " · 断点续传"
+                    } else {
+                        ""
+                    };
                     AsyncEvent::TransferDone {
                         record: TransferRecord {
                             is_upload: false,
@@ -284,9 +289,15 @@ impl ConsoleTaskCoordinator {
                             bytes: receipt.bytes,
                             elapsed_secs: elapsed,
                             ok: true,
-                            detail: format!("{mbps:.2} MiB/s · CRC32 {:08x}", receipt.crc32),
+                            detail: format!(
+                                "{mbps:.2} MiB/s · CRC32 {:08x}{resume_tag}",
+                                receipt.crc32
+                            ),
                         },
-                        notice: (format!("下载完成：{}（已保存至 {}）", remote_name, saved), false),
+                        notice: (
+                            format!("下载完成：{}（已保存至 {}{}）", remote_name, saved, resume_tag),
+                            false,
+                        ),
                     }
                 }
                 Err(err) => AsyncEvent::TransferDone {
@@ -351,40 +362,95 @@ impl ConsoleTaskCoordinator {
                 prog_repaint();
             });
 
-            let res = client
-                .push_file(&target, &local_path, None, Some(on_progress))
-                .await;
-
-            let ev = match res {
-                Ok(receipt) => {
-                    let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
-                    let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
-                    AsyncEvent::TransferDone {
+            let is_dir = local_path.is_dir();
+            let ev = if is_dir {
+                match client
+                    .push_path(&target, &local_path, None, Some(on_progress))
+                    .await
+                {
+                    Ok(batch) => {
+                        let elapsed = batch.elapsed.as_secs_f64().max(0.001);
+                        let mbps = (batch.total_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                        AsyncEvent::TransferDone {
+                            record: TransferRecord {
+                                is_upload: true,
+                                filename: format!("{filename}/ ({}个文件)", batch.files_transferred),
+                                bytes: batch.total_bytes,
+                                elapsed_secs: elapsed,
+                                ok: true,
+                                detail: format!("{mbps:.2} MiB/s · 目录递归上传"),
+                            },
+                            notice: (
+                                format!(
+                                    "目录上传完成：{}（{} 个文件，{}）",
+                                    filename,
+                                    batch.files_transferred,
+                                    format_bytes(batch.total_bytes)
+                                ),
+                                false,
+                            ),
+                        }
+                    }
+                    Err(err) => AsyncEvent::TransferDone {
                         record: TransferRecord {
                             is_upload: true,
                             filename: filename.clone(),
-                            bytes: receipt.bytes,
-                            elapsed_secs: elapsed,
-                            ok: true,
-                            detail: format!("{mbps:.2} MiB/s · CRC32 {:08x}", receipt.crc32),
+                            bytes: 0,
+                            elapsed_secs: start.elapsed().as_secs_f64().max(0.001),
+                            ok: false,
+                            detail: err.to_string(),
                         },
-                        notice: (
-                            format!("上传完成：{}（{}）", filename, format_bytes(receipt.bytes)),
-                            false,
-                        ),
-                    }
-                }
-                Err(err) => AsyncEvent::TransferDone {
-                    record: TransferRecord {
-                        is_upload: true,
-                        filename: filename.clone(),
-                        bytes: 0,
-                        elapsed_secs: start.elapsed().as_secs_f64().max(0.001),
-                        ok: false,
-                        detail: err.to_string(),
+                        notice: (format!("上传目录 {filename} 失败：{err}"), true),
                     },
-                    notice: (format!("上传 {filename} 失败：{err}"), true),
-                },
+                }
+            } else {
+                match client
+                    .push_file(&target, &local_path, None, Some(on_progress))
+                    .await
+                {
+                    Ok(receipt) => {
+                        let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
+                        let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                        let resume_tag = if receipt.resumed_bytes > 0 {
+                            " · 断点续传"
+                        } else {
+                            ""
+                        };
+                        AsyncEvent::TransferDone {
+                            record: TransferRecord {
+                                is_upload: true,
+                                filename: filename.clone(),
+                                bytes: receipt.bytes,
+                                elapsed_secs: elapsed,
+                                ok: true,
+                                detail: format!(
+                                    "{mbps:.2} MiB/s · CRC32 {:08x}{resume_tag}",
+                                    receipt.crc32
+                                ),
+                            },
+                            notice: (
+                                format!(
+                                    "上传完成：{}（{}{}）",
+                                    filename,
+                                    format_bytes(receipt.bytes),
+                                    resume_tag
+                                ),
+                                false,
+                            ),
+                        }
+                    }
+                    Err(err) => AsyncEvent::TransferDone {
+                        record: TransferRecord {
+                            is_upload: true,
+                            filename: filename.clone(),
+                            bytes: 0,
+                            elapsed_secs: start.elapsed().as_secs_f64().max(0.001),
+                            ok: false,
+                            detail: err.to_string(),
+                        },
+                        notice: (format!("上传 {filename} 失败：{err}"), true),
+                    },
+                }
             };
             let _ = tx.send(ev);
             repaint();
@@ -614,6 +680,7 @@ mod tests {
                     filename,
                     saved_path: None,
                     bytes: 1024,
+                    resumed_bytes: 0,
                     crc32: 0xDEAD_BEEF,
                     elapsed: Duration::from_millis(100),
                     path: Self::sample_path(),
@@ -651,6 +718,7 @@ mod tests {
                     filename: remote_name,
                     saved_path,
                     bytes: 4096,
+                    resumed_bytes: 0,
                     crc32: 0x1234_5678,
                     elapsed: Duration::from_millis(80),
                     path: Self::sample_path(),
