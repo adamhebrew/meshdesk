@@ -295,10 +295,12 @@ pub fn run_remote_desktop_gui(
     let remote_input_proto_ver = Arc::new(AtomicU8::new(0));
     let shared_notice: Arc<Mutex<Option<(String, Instant)>>> = Arc::new(Mutex::new(None));
     let live_fps = Arc::new(AtomicU32::new(0));
+    let video_rtt_ms = Arc::new(AtomicU32::new(0));
     let clipboard_state = ClipboardState::shared();
     // 高优先级控制信令通道（IDR 请求、切屏、剪贴板）与高频输入事件通道物理隔离，避免鼠标移动洪泛挤丢关键帧请求
     let (prio_tx, mut prio_rx) = mpsc::channel::<ControlMessage>(64);
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(256);
+    let (drop_tx, mut drop_rx) = mpsc::channel::<PathBuf>(16);
     let dual_mode = host_service.is_some();
 
     let audio_ring = if cfg.enable_audio {
@@ -412,6 +414,7 @@ pub fn run_remote_desktop_gui(
     let net_input_proto_ver = Arc::clone(&remote_input_proto_ver);
     let net_notice = Arc::clone(&shared_notice);
     let net_fps = Arc::clone(&live_fps);
+    let net_video_rtt_ms = Arc::clone(&video_rtt_ms);
     let net_clip = Arc::clone(&clipboard_state);
     let net_audio_ring = audio_ring.clone();
     let net_manual_muted = Arc::clone(&manual_muted_flag);
@@ -528,6 +531,95 @@ pub fn run_remote_desktop_gui(
                         return;
                     }
                 };
+
+                let drop_client = IrohRemoteClient::with_video_rtt(
+                    endpoint.clone(),
+                    Arc::clone(&net_video_rtt_ms),
+                );
+                let drop_target = PeerTarget {
+                    addr: target.clone(),
+                    access_token: net_cfg.access_token.clone(),
+                    timeout: None,
+                };
+                let drop_notice = Arc::clone(&net_notice);
+                let drop_stop = Arc::clone(&net_stop);
+                let drop_upload_task = tokio::spawn(async move {
+                    while !drop_stop.load(Ordering::Relaxed) {
+                        let Some(local_path) = drop_rx.recv().await else {
+                            break;
+                        };
+                        let label = local_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|n| !n.is_empty())
+                            .map(String::from)
+                            .unwrap_or_else(|| local_path.display().to_string());
+                        let is_dir = local_path.is_dir();
+                        if let Ok(mut n) = drop_notice.lock() {
+                            *n = Some((format!("开始上传: {label}"), Instant::now()));
+                        }
+                        let prog_notice = Arc::clone(&drop_notice);
+                        let prog_label = label.clone();
+                        let progress_cb = Arc::new(move |p: TransferProgress| {
+                            let pct = if p.total_bytes > 0 {
+                                ((p.transferred_bytes as f64 / p.total_bytes as f64) * 100.0)
+                                    .round() as u32
+                            } else {
+                                100
+                            };
+                            if let Ok(mut n) = prog_notice.lock() {
+                                *n = Some((format!("上传中: {prog_label} ({pct}%)"), Instant::now()));
+                            }
+                        });
+                        match drop_client
+                            .push_path(&drop_target, &local_path, None, Some(progress_cb))
+                            .await
+                        {
+                            Ok(receipt) => {
+                                let msg = if is_dir {
+                                    format!(
+                                        "已上传目录: {} ({}个文件, {})",
+                                        label,
+                                        receipt.files_transferred,
+                                        format_bytes(receipt.total_bytes)
+                                    )
+                                } else if receipt.resumed_bytes > 0 {
+                                    format!(
+                                        "已续传: {} ({})",
+                                        label,
+                                        format_bytes(receipt.total_bytes)
+                                    )
+                                } else {
+                                    format!(
+                                        "已上传: {} ({})",
+                                        label,
+                                        format_bytes(receipt.total_bytes)
+                                    )
+                                };
+                                info!(
+                                    path = %local_path.display(),
+                                    files = receipt.files_transferred,
+                                    bytes = receipt.total_bytes,
+                                    resumed_bytes = receipt.resumed_bytes,
+                                    "viewer drag-and-drop upload complete"
+                                );
+                                if let Ok(mut n) = drop_notice.lock() {
+                                    *n = Some((msg, Instant::now()));
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    path = %local_path.display(),
+                                    %err,
+                                    "viewer drag-and-drop upload failed"
+                                );
+                                if let Ok(mut n) = drop_notice.lock() {
+                                    *n = Some((format!("上传失败({label}): {err}"), Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                });
 
                 let mut backoff_secs = 1u64;
 
@@ -993,6 +1085,10 @@ pub fn run_remote_desktop_gui(
                                     .rtt
                                     .map(|d| (d.as_secs_f64() * 1000.0) as f32)
                                     .unwrap_or(50.0);
+                                net_video_rtt_ms.store(
+                                    rtt_ms.round().clamp(0.0, 60_000.0) as u32,
+                                    Ordering::Relaxed,
+                                );
                                 let mon = monitor_label
                                     .lock()
                                     .map(|m| m.clone())
@@ -1085,6 +1181,7 @@ pub fn run_remote_desktop_gui(
                     }
                 }
 
+                drop_upload_task.abort();
                 if let Some(router) = host_router {
                     let _ = router.shutdown().await;
                 }
@@ -1125,6 +1222,7 @@ pub fn run_remote_desktop_gui(
         last_user_input_ms,
         prio_tx,
         ctrl_tx,
+        drop_tx,
         dual_mode,
         enable_audio: cfg.enable_audio,
         max_screenshots_mb: cfg.max_screenshots_mb,
@@ -1223,26 +1321,48 @@ pub async fn run_file_transfer_mode(job: FileTransferJob) -> Result<()> {
                     let _ = std::io::stderr().flush();
                 });
 
-                let receipt = client
-                    .push_file(
-                        &target,
-                        &local_path,
-                        remote_name.as_deref(),
-                        Some(progress_cb),
-                    )
-                    .await?;
-                let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
-                let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
-                eprintln!();
-                println!("Connected file channel | path={}", receipt.path);
-                println!(
-                    "Upload complete: {} ({}) in {:.2}s ({:.2} MiB/s, crc32={:08x})",
-                    receipt.filename,
-                    format_bytes(receipt.bytes),
-                    elapsed,
-                    mbps,
-                    receipt.crc32
-                );
+                if local_path.is_dir() {
+                    let batch = client
+                        .push_path(&target, &local_path, remote_name.as_deref(), Some(progress_cb))
+                        .await?;
+                    let elapsed = batch.elapsed.as_secs_f64().max(0.001);
+                    let mbps = (batch.total_bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                    eprintln!();
+                    println!(
+                        "Directory upload complete: {} file(s), {} in {:.2}s ({:.2} MiB/s)",
+                        batch.files_transferred,
+                        format_bytes(batch.total_bytes),
+                        elapsed,
+                        mbps
+                    );
+                } else {
+                    let receipt = client
+                        .push_file(
+                            &target,
+                            &local_path,
+                            remote_name.as_deref(),
+                            Some(progress_cb),
+                        )
+                        .await?;
+                    let elapsed = receipt.elapsed.as_secs_f64().max(0.001);
+                    let mbps = (receipt.bytes as f64 / (1024.0 * 1024.0)) / elapsed;
+                    eprintln!();
+                    println!("Connected file channel | path={}", receipt.path);
+                    let resume_note = if receipt.resumed_bytes > 0 {
+                        format!(", resumed={}", format_bytes(receipt.resumed_bytes))
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "Upload complete: {} ({}{}) in {:.2}s ({:.2} MiB/s, crc32={:08x})",
+                        receipt.filename,
+                        format_bytes(receipt.bytes),
+                        resume_note,
+                        elapsed,
+                        mbps,
+                        receipt.crc32
+                    );
+                }
             }
             FileTransferAction::Pull { remote_name, out } => {
                 let dest = match out {
@@ -1439,6 +1559,7 @@ struct ViewerApp {
     last_user_input_ms: Arc<AtomicU64>,
     prio_tx: mpsc::Sender<ControlMessage>,
     ctrl_tx: mpsc::Sender<ControlMessage>,
+    drop_tx: mpsc::Sender<PathBuf>,
     dual_mode: bool,
     enable_audio: bool,
     max_screenshots_mb: u64,
@@ -2078,12 +2199,27 @@ impl ApplicationHandler for ViewerApp {
                 self.handle_keyboard_input(event, event_loop);
             }
             WindowEvent::DroppedFile(path) => {
-                // Slice 3B 预留接缝：后续接入 ALPN_FILE 拖入远控窗口直接上传
-                debug!(
-                    path = %path.display(),
-                    "file dropped onto viewer window (reserved for Slice 3B)"
-                );
-                self.flash_notice = Some(("文件拖入传输将在后续版本启用".to_string(), Instant::now()));
+                if self.view_only {
+                    self.flash_notice =
+                        Some(("仅观看模式已禁止拖入上传".to_string(), Instant::now()));
+                    return;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| path.display().to_string());
+                match self.drop_tx.try_send(path) {
+                    Ok(()) => {
+                        self.flash_notice =
+                            Some((format!("已加入上传队列: {name}"), Instant::now()));
+                    }
+                    Err(_) => {
+                        self.flash_notice =
+                            Some(("上传队列已满，请稍后再拖入".to_string(), Instant::now()));
+                    }
+                }
             }
             _ => {}
         }

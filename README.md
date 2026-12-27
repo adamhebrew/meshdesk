@@ -57,7 +57,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `/meshdesk/v1` | 控制信令、键鼠输入、剪贴板、H.264 视频帧 | 控制走双向流，每帧视频走独立单向流，无队头阻塞 |
 | `/meshdesk/audio/v1` | 实时桌面音频回传 | 独立连接与单向流，每 20ms 一包 IMA ADPCM，与画面彻底隔离 |
-| `/meshdesk/file/v1` | 共享目录文件上传 / 下载 / 列表 | 独立连接，64 KiB 流式分块 + 端到端 CRC32 校验，不阻塞桌面帧 |
+| `/meshdesk/file/v1` | 共享目录文件/目录上传、下载与递归列表 | 独立连接，64 KiB 流式分块 + `.meshdesk.part` 断点续传 + 视频 RTT 感知节流 + 端到端 CRC32 校验 |
 
 > 核心领域术语、架构决策与文档同步规范见 [`GLOSSARY.md`](GLOSSARY.md)、[`docs/adr/0001-remote-client-seam.md`](docs/adr/0001-remote-client-seam.md)、[`docs/adr/0002-desktop-console-deep-modules.md`](docs/adr/0002-desktop-console-deep-modules.md) 与 [`docs/DOCS_POLICY.md`](docs/DOCS_POLICY.md)。
 
@@ -188,16 +188,16 @@ docker compose logs -f meshdesk-relay
 
 ### 独立 QUIC 文件传输
 
-上传与下载均受限于远端 `--transfer-dir`（默认 `meshdesk-shared`），内置文件名清洗、路径穿越拦截、配额校验与临时文件原子落盘。除在桌面控制台直接操作外，也可通过命令行执行：
+上传与下载均受限于远端 `--transfer-dir`（默认 `meshdesk-shared`），内置安全相对路径校验、路径穿越拦截、配额校验、`.meshdesk.part` 断点续传、递归目录上传与临时文件原子落盘。在活跃远控窗口内可直接**拖入文件或文件夹**自动上传至被控端共享目录，传输过程依据当前视频 RTT 自动节流，避免大文件抢占画面与键鼠带宽。除远控窗口拖入与桌面控制台操作外，也可通过命令行执行：
 
 ```bash
-# 查看远端共享目录文件列表
+# 查看远端共享目录文件列表（含子目录）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --list-remote-files
 
-# 上传本地文件到远端共享目录（可选 --remote-name 重命名）
+# 上传本地文件或整个目录到远端共享目录（可选 --remote-name 重命名，中断后重跑自动断点续传）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --send-file ./report.zip
 
-# 从远端共享目录下载文件到本地（可选 --out 指定保存路径）
+# 从远端共享目录下载文件到本地（支持子目录相对路径与断点续传）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --pull-file report.zip --out ./downloaded-report.zip
 ```
 

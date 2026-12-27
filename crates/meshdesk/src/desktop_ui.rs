@@ -979,7 +979,7 @@ impl MeshDeskApp {
                         ),
                         NavTab::Files => (
                             "文件传输中心",
-                            "独立 QUIC 通道双向上传/下载（64 KiB 分块 + 端到端 CRC32 校验）",
+                            "独立 QUIC 通道双向上传/下载（支持断点续传、目录上传与端到端 CRC32 校验）",
                         ),
                         NavTab::Settings => match self.settings_section {
                             SettingsSection::Network => (
@@ -1333,7 +1333,7 @@ impl MeshDeskApp {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(
-                    "远控快捷键：右Ctrl+1..4 切屏  ·  右Ctrl+S 截图  ·  右Ctrl+V 仅观看  ·  右Ctrl+M 静音  ·  右Ctrl+R 关键帧  ·  右Ctrl+Esc 退出",
+                    "远控快捷键（macOS 右Option / Win 右Ctrl）：1..4 切屏 · Z 缩放 · S 截图 · V 仅观看 · M 静音 · R 关键帧 · W 唤醒 · K 键位 · 拖入文件/文件夹直传",
                 )
                 .color(p.text_muted)
                 .size(11.5),
@@ -2048,7 +2048,7 @@ impl MeshDeskApp {
                         [ui.available_width() - 88.0, 26.0],
                         egui::TextEdit::singleline(&mut self.custom_upload_path)
                             .font(egui::TextStyle::Monospace)
-                            .hint_text("或输入任意本地文件路径直接上传..."),
+                            .hint_text("或输入任意本地文件/目录路径直接上传..."),
                     );
                     if ui
                         .add_enabled(!self.tasks.transfer_busy(), egui::Button::new("上传文件"))

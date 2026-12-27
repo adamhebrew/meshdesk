@@ -291,27 +291,70 @@ pub enum ControlMessage {
     Input(InputEvent),
 }
 
+/// 文件传输允许的最大相对目录嵌套深度。
+pub const MAX_FILE_PATH_DEPTH: usize = 16;
+
+/// 校验并规范化文件传输相对路径（支持 POSIX `/` 嵌套子目录，严格禁止路径穿越、反斜杠、驱动器前缀与临时后缀）。
+pub fn sanitize_relative_path(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid empty filename".to_string());
+    }
+    if trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err("path must use POSIX '/' separators and no null bytes".to_string());
+    }
+    if trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return Err("path must be relative without leading or trailing slash".to_string());
+    }
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("path contains empty or traversal segment".to_string());
+        }
+        if seg.contains(':') {
+            return Err("path segment must not contain drive or colon separator".to_string());
+        }
+        if seg.len() > 255 {
+            return Err("path segment exceeds 255 bytes".to_string());
+        }
+        if seg.ends_with(".meshdesk.part") {
+            return Err("path must not target internal .meshdesk.part file".to_string());
+        }
+        segments.push(seg);
+        if segments.len() > MAX_FILE_PATH_DEPTH {
+            return Err(format!("path exceeds maximum nesting depth of {MAX_FILE_PATH_DEPTH}"));
+        }
+    }
+    Ok(segments.join("/"))
+}
+
 /// 独立文件传输协议（`ALPN_FILE`）请求头。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FileRequest {
-    /// 上传本地文件到被控端共享目录
+    /// 上传本地文件到被控端共享目录（`resume = true` 时允许从已有 `.meshdesk.part` 断点续传）
     Push {
         filename: String,
         size: u64,
         #[serde(default)]
         access_token: Option<String>,
+        #[serde(default)]
+        resume: bool,
     },
-    /// 从被控端共享目录下载文件
+    /// 从被控端共享目录下载文件（`offset > 0` 时请求断点续传）
     Pull {
         filename: String,
         #[serde(default)]
         access_token: Option<String>,
+        #[serde(default)]
+        offset: u64,
     },
-    /// 列出被控端共享目录中的文件
+    /// 列出被控端共享目录中的文件（`recursive = true` 时递归列出嵌套子目录）
     List {
         #[serde(default)]
         access_token: Option<String>,
+        #[serde(default)]
+        recursive: bool,
     },
 }
 
@@ -326,16 +369,23 @@ pub struct RemoteFileEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum FileResponse {
-    /// 被控端已准备好接收上传字节流
+    /// 被控端已准备好从偏移 0 接收上传字节流
     Ready,
-    /// 被控端即将发送指定长度的文件字节流
-    FileMeta { filename: String, size: u64 },
+    /// 被控端存在有效未完成分片，请求客户端从 `offset` 字节处继续续传
+    ResumeReady { offset: u64 },
+    /// 被控端即将发送指定长度的文件字节流（`offset` 为本次续传起始偏移）
+    FileMeta {
+        filename: String,
+        size: u64,
+        #[serde(default)]
+        offset: u64,
+    },
     /// 共享目录文件列表
     ListResult {
         dir: String,
         files: Vec<RemoteFileEntry>,
     },
-    /// 传输完成并附带校验值
+    /// 传输完成并附带校验值（续传时为本次传输区间的字节数与 CRC32）
     Done {
         bytes: u64,
         crc32: u32,
@@ -698,6 +748,62 @@ mod tests {
                 assert_eq!(message, "locked");
             }
             other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sanitize_relative_path_allows_nested_and_blocks_traversal() {
+        assert_eq!(sanitize_relative_path("report.pdf").unwrap(), "report.pdf");
+        assert_eq!(
+            sanitize_relative_path("docs/2026/q1/report.pdf").unwrap(),
+            "docs/2026/q1/report.pdf"
+        );
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../etc/passwd",
+            "docs/../secret.txt",
+            "/etc/passwd",
+            "docs/",
+            "docs//a.txt",
+            "docs\\a.txt",
+            "C:/Windows/win.ini",
+            "foo.meshdesk.part",
+            "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q.txt",
+        ] {
+            assert!(
+                sanitize_relative_path(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn file_protocol_v2_fields_backward_compatible_with_v1() {
+        let legacy_push = br#"{"op":"push","filename":"a.bin","size":1024}"#;
+        match serde_json::from_slice::<FileRequest>(legacy_push).expect("legacy push") {
+            FileRequest::Push { resume, .. } => assert!(!resume),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let legacy_pull = br#"{"op":"pull","filename":"a.bin"}"#;
+        match serde_json::from_slice::<FileRequest>(legacy_pull).expect("legacy pull") {
+            FileRequest::Pull { offset, .. } => assert_eq!(offset, 0),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let legacy_meta = br#"{"status":"file_meta","filename":"a.bin","size":1024}"#;
+        match serde_json::from_slice::<FileResponse>(legacy_meta).expect("legacy meta") {
+            FileResponse::FileMeta { offset, .. } => assert_eq!(offset, 0),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let resume_resp = serde_json::to_vec(&FileResponse::ResumeReady { offset: 65536 }).unwrap();
+        match serde_json::from_slice::<FileResponse>(&resume_resp).expect("resume ready") {
+            FileResponse::ResumeReady { offset } => assert_eq!(offset, 65536),
+            other => panic!("unexpected: {other:?}"),
         }
     }
 }
