@@ -2,7 +2,7 @@
 
 基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的**自托管、低延迟跨平台远程桌面工具**。
 
-`v0.1.3` · `Rust Edition 2024` · `MIT OR Apache-2.0` · `Windows x86_64 / ARM64` · `macOS arm64` · `Linux Relay`
+`v0.1.4` · `Rust Edition 2024` · `MIT OR Apache-2.0` · `Windows x86_64 / ARM64` · `macOS arm64` · `Linux Relay`
 
 采用**端侧纯原生 C/S + 中继 B/S 管理**架构：
 - **原生桌面端（C/S，无浏览器 / 无本地 Web 服务）**：同一原生应用集成本机被控服务与主控控制台，提供 macOS（Apple Silicon）`.dmg` 镜像与 Windows（`x86_64` / `ARM64`）`.exe` 向导式安装程序。
@@ -63,7 +63,7 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 下载最新稳定版产物（当前 `v0.1.3`）
+### 1. 下载最新稳定版产物（当前 `v0.1.4`）
 
 - **最新 Release 总览页**：[https://github.com/adamhebrew/meshdesk/releases/latest](https://github.com/adamhebrew/meshdesk/releases/latest)
 - **云端构建进度**：[https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml](https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml)
@@ -299,7 +299,7 @@ cargo clippy --workspace --all-targets
 
 ### 云端编译与发布
 
-推送版本标签（如 `git push origin v0.1.3`）或在 GitHub Actions 页面手动触发 `Build & Release` 工作流，即可自动完成 Windows（`x86_64` / `ARM64`）、macOS（`arm64`）与 Linux 中继产物的构建与发布。
+推送版本标签（如 `git push origin v0.1.4`）或在 GitHub Actions 页面手动触发 `Build & Release` 工作流，即可自动完成 Windows（`x86_64` / `ARM64`）、macOS（`arm64`）与 Linux 中继产物的构建与发布。
 
 ## 开源协议
 
