@@ -4,6 +4,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod codec;
 pub mod convert;
+pub mod display_mode;
 pub mod freshness;
 pub mod input;
 pub mod power;

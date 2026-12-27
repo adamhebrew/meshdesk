@@ -18,6 +18,9 @@ pub const INPUT_PROTOCOL_V2_SCANCODE: u8 = 1;
 /// 显示与视口协商协议版本：0 = 静态 StartStream；1 = 支持运行时动态视口与编码分辨率同步（SetViewport）。
 pub const DISPLAY_PROTOCOL_V1_VIEWPORT: u8 = 1;
 
+/// 显示与视口协商协议 V2：支持可选的被控端原生系统物理分辨率热切换与一键还原（RestoreHostDisplay）。
+pub const DISPLAY_PROTOCOL_V2_HOST_MODE: u8 = 2;
+
 /// 文件传输流分块大小（64 KiB）。
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -309,6 +312,8 @@ pub enum ControlMessage {
         #[serde(default)]
         request_host_mode_match: bool,
     },
+    /// 客户端请求被控端立即还原原始物理显示器分辨率（仅对支持 DISPLAY_PROTOCOL_V2_HOST_MODE 的节点发送）
+    RestoreHostDisplay,
 }
 
 /// 文件传输允许的最大相对目录嵌套深度。
@@ -760,6 +765,14 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+
+        let restore_bytes = serde_json::to_vec(&ControlMessage::RestoreHostDisplay)
+            .expect("serialize restore_host_display");
+        assert!(matches!(
+            serde_json::from_slice::<ControlMessage>(&restore_bytes)
+                .expect("parse restore_host_display"),
+            ControlMessage::RestoreHostDisplay
+        ));
     }
 
     #[test]

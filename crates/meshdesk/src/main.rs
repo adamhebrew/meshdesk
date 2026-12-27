@@ -270,7 +270,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let _ = std::fs::create_dir_all(default_data_dir());
+    let data_dir = default_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    // 启动期崩溃自愈：若上次被控进程异常退出残留了 display_restore.json，立即还原原始系统分辨率
+    meshdesk_media::display_mode::recover_stale_display_mode(&data_dir);
     let config_path = resolve_config_path(args.config.as_deref());
     let file_cfg = load_app_config(args.config.as_deref())?;
     let cli_overrides = CliOverrides {
