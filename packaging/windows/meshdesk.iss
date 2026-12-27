@@ -2,7 +2,7 @@
 ; 通过 /DTargetArch=x86_64|arm64 同时支持 Windows x86_64 与 ARM64 原生安装包
 
 #define MyAppName "MeshDesk"
-#define MyAppVersion "0.1.5"
+#define MyAppVersion "0.1.6"
 #define MyAppPublisher "MeshDesk Remote"
 #define MyAppExeName "meshdesk.exe"
 
