@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
+#[allow(dead_code)]
 mod autostart;
 mod cli_modes;
 #[allow(dead_code)]
