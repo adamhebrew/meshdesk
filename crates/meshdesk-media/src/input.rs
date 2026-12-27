@@ -84,6 +84,304 @@ impl CrossPlatformKeyMapper {
             other => other,
         }
     }
+
+    /// 将主控端 USB HID 物理键码映射为目标被控端物理键码（智能跨 macOS 时互换左右 Ctrl ↔ Super/Cmd）。
+    pub fn map_hid(&self, hid_code: u16) -> u16 {
+        if !self.swaps_ctrl_meta() {
+            return hid_code;
+        }
+        match hid_code {
+            hid::CONTROL_LEFT => hid::SUPER_LEFT,
+            hid::SUPER_LEFT => hid::CONTROL_LEFT,
+            hid::CONTROL_RIGHT => hid::SUPER_RIGHT,
+            hid::SUPER_RIGHT => hid::CONTROL_RIGHT,
+            other => other,
+        }
+    }
+}
+
+/// USB HID Usage Page 0x07（键盘/小键盘）标准物理键码常量与跨平台映射表。
+pub mod hid {
+    use meshdesk_proto::KeyCode;
+
+    pub const CONTROL_LEFT: u16 = 0xE0;
+    pub const SHIFT_LEFT: u16 = 0xE1;
+    pub const ALT_LEFT: u16 = 0xE2;
+    pub const SUPER_LEFT: u16 = 0xE3;
+    pub const CONTROL_RIGHT: u16 = 0xE4;
+    pub const SHIFT_RIGHT: u16 = 0xE5;
+    pub const ALT_RIGHT: u16 = 0xE6;
+    pub const SUPER_RIGHT: u16 = 0xE7;
+
+    /// 判断给定 USB HID 键码是否为修饰键（用于在释放全部按键时后置释放修饰键）。
+    pub fn is_modifier(code: u16) -> bool {
+        (CONTROL_LEFT..=SUPER_RIGHT).contains(&code)
+    }
+
+    /// 将 USB HID Usage Page 0x07 键码映射为 Windows PS/2 Set 1 `(scancode, extended)`。
+    pub fn to_win_scancode(code: u16) -> Option<(u16, bool)> {
+        let pair = match code {
+            0x04 => (0x1E, false), // A
+            0x05 => (0x30, false), // B
+            0x06 => (0x2E, false), // C
+            0x07 => (0x20, false), // D
+            0x08 => (0x12, false), // E
+            0x09 => (0x21, false), // F
+            0x0A => (0x22, false), // G
+            0x0B => (0x23, false), // H
+            0x0C => (0x17, false), // I
+            0x0D => (0x24, false), // J
+            0x0E => (0x25, false), // K
+            0x0F => (0x26, false), // L
+            0x10 => (0x32, false), // M
+            0x11 => (0x31, false), // N
+            0x12 => (0x18, false), // O
+            0x13 => (0x19, false), // P
+            0x14 => (0x10, false), // Q
+            0x15 => (0x13, false), // R
+            0x16 => (0x1F, false), // S
+            0x17 => (0x14, false), // T
+            0x18 => (0x16, false), // U
+            0x19 => (0x2F, false), // V
+            0x1A => (0x11, false), // W
+            0x1B => (0x2D, false), // X
+            0x1C => (0x15, false), // Y
+            0x1D => (0x2C, false), // Z
+            0x1E => (0x02, false), // 1
+            0x1F => (0x03, false), // 2
+            0x20 => (0x04, false), // 3
+            0x21 => (0x05, false), // 4
+            0x22 => (0x06, false), // 5
+            0x23 => (0x07, false), // 6
+            0x24 => (0x08, false), // 7
+            0x25 => (0x09, false), // 8
+            0x26 => (0x0A, false), // 9
+            0x27 => (0x0B, false), // 0
+            0x28 => (0x1C, false), // Enter
+            0x29 => (0x01, false), // Escape
+            0x2A => (0x0E, false), // Backspace
+            0x2B => (0x0F, false), // Tab
+            0x2C => (0x39, false), // Space
+            0x2D => (0x0C, false), // Minus
+            0x2E => (0x0D, false), // Equal
+            0x2F => (0x1A, false), // BracketLeft
+            0x30 => (0x1B, false), // BracketRight
+            0x31 => (0x2B, false), // Backslash
+            0x33 => (0x27, false), // Semicolon
+            0x34 => (0x28, false), // Quote
+            0x35 => (0x29, false), // Backquote
+            0x36 => (0x33, false), // Comma
+            0x37 => (0x34, false), // Period
+            0x38 => (0x35, false), // Slash
+            0x39 => (0x3A, false), // CapsLock
+            0x3A => (0x3B, false), // F1
+            0x3B => (0x3C, false), // F2
+            0x3C => (0x3D, false), // F3
+            0x3D => (0x3E, false), // F4
+            0x3E => (0x3F, false), // F5
+            0x3F => (0x40, false), // F6
+            0x40 => (0x41, false), // F7
+            0x41 => (0x42, false), // F8
+            0x42 => (0x43, false), // F9
+            0x43 => (0x44, false), // F10
+            0x44 => (0x57, false), // F11
+            0x45 => (0x58, false), // F12
+            0x46 => (0x37, true),  // PrintScreen
+            0x47 => (0x46, false), // ScrollLock
+            0x49 => (0x52, true),  // Insert
+            0x4A => (0x47, true),  // Home
+            0x4B => (0x49, true),  // PageUp
+            0x4C => (0x53, true),  // Delete
+            0x4D => (0x4F, true),  // End
+            0x4E => (0x51, true),  // PageDown
+            0x4F => (0x4D, true),  // ArrowRight
+            0x50 => (0x4B, true),  // ArrowLeft
+            0x51 => (0x50, true),  // ArrowDown
+            0x52 => (0x48, true),  // ArrowUp
+            0x53 => (0x45, true),  // NumLock
+            0x54 => (0x35, true),  // NumpadDivide
+            0x55 => (0x37, false), // NumpadMultiply
+            0x56 => (0x4A, false), // NumpadSubtract
+            0x57 => (0x4E, false), // NumpadAdd
+            0x58 => (0x1C, true),  // NumpadEnter
+            0x59 => (0x4F, false), // Numpad1
+            0x5A => (0x50, false), // Numpad2
+            0x5B => (0x51, false), // Numpad3
+            0x5C => (0x4B, false), // Numpad4
+            0x5D => (0x4C, false), // Numpad5
+            0x5E => (0x4D, false), // Numpad6
+            0x5F => (0x47, false), // Numpad7
+            0x60 => (0x48, false), // Numpad8
+            0x61 => (0x49, false), // Numpad9
+            0x62 => (0x52, false), // Numpad0
+            0x63 => (0x53, false), // NumpadDecimal
+            CONTROL_LEFT => (0x1D, false),
+            SHIFT_LEFT => (0x2A, false),
+            ALT_LEFT => (0x38, false),
+            SUPER_LEFT => (0x5B, true),
+            CONTROL_RIGHT => (0x1D, true),
+            SHIFT_RIGHT => (0x36, false),
+            ALT_RIGHT => (0x38, true),
+            SUPER_RIGHT => (0x5C, true),
+            _ => return None,
+        };
+        Some(pair)
+    }
+
+    /// 将 USB HID Usage Page 0x07 键码映射为 macOS Carbon/CoreGraphics `CGKeyCode`（`kVK_*`）。
+    pub fn to_macos_keycode(code: u16) -> Option<u16> {
+        let vk = match code {
+            0x04 => 0x00, // A
+            0x05 => 0x0B, // B
+            0x06 => 0x08, // C
+            0x07 => 0x02, // D
+            0x08 => 0x0E, // E
+            0x09 => 0x03, // F
+            0x0A => 0x05, // G
+            0x0B => 0x04, // H
+            0x0C => 0x22, // I
+            0x0D => 0x26, // J
+            0x0E => 0x28, // K
+            0x0F => 0x25, // L
+            0x10 => 0x2E, // M
+            0x11 => 0x2D, // N
+            0x12 => 0x1F, // O
+            0x13 => 0x23, // P
+            0x14 => 0x0C, // Q
+            0x15 => 0x0F, // R
+            0x16 => 0x01, // S
+            0x17 => 0x11, // T
+            0x18 => 0x20, // U
+            0x19 => 0x09, // V
+            0x1A => 0x0D, // W
+            0x1B => 0x07, // X
+            0x1C => 0x10, // Y
+            0x1D => 0x06, // Z
+            0x1E => 0x12, // 1
+            0x1F => 0x13, // 2
+            0x20 => 0x14, // 3
+            0x21 => 0x15, // 4
+            0x22 => 0x17, // 5
+            0x23 => 0x16, // 6
+            0x24 => 0x1A, // 7
+            0x25 => 0x1C, // 8
+            0x26 => 0x19, // 9
+            0x27 => 0x1D, // 0
+            0x28 => 0x24, // Enter
+            0x29 => 0x35, // Escape
+            0x2A => 0x33, // Backspace
+            0x2B => 0x30, // Tab
+            0x2C => 0x31, // Space
+            0x2D => 0x1B, // Minus
+            0x2E => 0x18, // Equal
+            0x2F => 0x21, // BracketLeft
+            0x30 => 0x1E, // BracketRight
+            0x31 => 0x2A, // Backslash
+            0x33 => 0x29, // Semicolon
+            0x34 => 0x27, // Quote
+            0x35 => 0x32, // Backquote
+            0x36 => 0x2B, // Comma
+            0x37 => 0x2F, // Period
+            0x38 => 0x2C, // Slash
+            0x39 => 0x39, // CapsLock
+            0x3A => 0x7A, // F1
+            0x3B => 0x78, // F2
+            0x3C => 0x63, // F3
+            0x3D => 0x76, // F4
+            0x3E => 0x60, // F5
+            0x3F => 0x61, // F6
+            0x40 => 0x62, // F7
+            0x41 => 0x64, // F8
+            0x42 => 0x65, // F9
+            0x43 => 0x6D, // F10
+            0x44 => 0x67, // F11
+            0x45 => 0x6F, // F12
+            0x4A => 0x73, // Home
+            0x4B => 0x74, // PageUp
+            0x4C => 0x75, // Delete (Forward Delete)
+            0x4D => 0x77, // End
+            0x4E => 0x79, // PageDown
+            0x4F => 0x7C, // ArrowRight
+            0x50 => 0x7B, // ArrowLeft
+            0x51 => 0x7D, // ArrowDown
+            0x52 => 0x7E, // ArrowUp
+            0x54 => 0x4B, // NumpadDivide
+            0x55 => 0x43, // NumpadMultiply
+            0x56 => 0x4E, // NumpadSubtract
+            0x57 => 0x45, // NumpadAdd
+            0x58 => 0x4C, // NumpadEnter
+            0x59 => 0x53, // Numpad1
+            0x5A => 0x54, // Numpad2
+            0x5B => 0x55, // Numpad3
+            0x5C => 0x56, // Numpad4
+            0x5D => 0x57, // Numpad5
+            0x5E => 0x58, // Numpad6
+            0x5F => 0x59, // Numpad7
+            0x60 => 0x5B, // Numpad8
+            0x61 => 0x5C, // Numpad9
+            0x62 => 0x52, // Numpad0
+            0x63 => 0x41, // NumpadDecimal
+            CONTROL_LEFT => 0x3B,
+            SHIFT_LEFT => 0x38,
+            ALT_LEFT => 0x3A,
+            SUPER_LEFT => 0x37,
+            CONTROL_RIGHT => 0x3E,
+            SHIFT_RIGHT => 0x3C,
+            ALT_RIGHT => 0x3D,
+            SUPER_RIGHT => 0x36,
+            _ => return None,
+        };
+        Some(vk)
+    }
+
+    /// 将 USB HID Usage Page 0x07 键码回退映射为逻辑 `KeyCode`（供 Linux 或未知平台兜底）。
+    pub fn to_keycode(code: u16) -> Option<KeyCode> {
+        Some(match code {
+            0x04..=0x1D => KeyCode::Char((b'a' + (code - 0x04) as u8) as char),
+            0x1E..=0x26 => KeyCode::Char((b'1' + (code - 0x1E) as u8) as char),
+            0x27 | 0x62 => KeyCode::Char('0'),
+            0x28 | 0x58 => KeyCode::Enter,
+            0x29 => KeyCode::Escape,
+            0x2A => KeyCode::Backspace,
+            0x2B => KeyCode::Tab,
+            0x2C => KeyCode::Space,
+            0x2D | 0x56 => KeyCode::Char('-'),
+            0x2E => KeyCode::Char('='),
+            0x2F => KeyCode::Char('['),
+            0x30 => KeyCode::Char(']'),
+            0x31 => KeyCode::Char('\\'),
+            0x33 => KeyCode::Char(';'),
+            0x34 => KeyCode::Char('\''),
+            0x35 => KeyCode::Char('`'),
+            0x36 => KeyCode::Char(','),
+            0x37 | 0x63 => KeyCode::Char('.'),
+            0x38 | 0x54 => KeyCode::Char('/'),
+            0x39 => KeyCode::CapsLock,
+            0x3A..=0x45 => KeyCode::F((code - 0x3A + 1) as u8),
+            0x46 => KeyCode::PrintScreen,
+            0x47 => KeyCode::ScrollLock,
+            0x48 => KeyCode::Pause,
+            0x49 => KeyCode::Insert,
+            0x4A => KeyCode::Home,
+            0x4B => KeyCode::PageUp,
+            0x4C => KeyCode::Delete,
+            0x4D => KeyCode::End,
+            0x4E => KeyCode::PageDown,
+            0x4F => KeyCode::Right,
+            0x50 => KeyCode::Left,
+            0x51 => KeyCode::Down,
+            0x52 => KeyCode::Up,
+            0x53 => KeyCode::NumLock,
+            0x55 => KeyCode::Char('*'),
+            0x57 => KeyCode::Char('+'),
+            0x59..=0x61 => KeyCode::Char((b'1' + (code - 0x59) as u8) as char),
+            CONTROL_LEFT | CONTROL_RIGHT => KeyCode::Control,
+            SHIFT_LEFT | SHIFT_RIGHT => KeyCode::Shift,
+            ALT_LEFT | ALT_RIGHT => KeyCode::Alt,
+            SUPER_LEFT | SUPER_RIGHT => KeyCode::Meta,
+            _ => return None,
+        })
+    }
 }
 
 /// 远控视口画面缩放模式（纯客户端用户态渲染，不修改被控端系统分辨率）。
@@ -513,15 +811,20 @@ pub fn map_abs_to_windows_virtual_desktop(
 }
 
 #[cfg(target_os = "windows")]
-mod win_mouse {
+mod win_input {
     use super::{VirtualDesktopRect, map_abs_to_windows_virtual_desktop};
     use anyhow::{Result, anyhow};
     use tracing::{Level, debug, enabled};
 
     const INPUT_MOUSE: u32 = 0;
+    const INPUT_KEYBOARD: u32 = 1;
     const MOUSEEVENTF_MOVE: u32 = 0x0001;
     const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
     const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const KEYEVENTF_SCANCODE: u32 = 0x0008;
 
     const SM_XVIRTUALSCREEN: i32 = 76;
     const SM_YVIRTUALSCREEN: i32 = 77;
@@ -547,9 +850,26 @@ mod win_mouse {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    /// 与 Win32 `INPUT` 保持完全一致的联合体布局（x86_64 下 `sizeof(INPUT) == 40`）。
+    #[repr(C)]
+    union InputUnion {
+        mi: MouseInput,
+        ki: KeybdInput,
+    }
+
+    #[repr(C)]
     struct Input {
         r#type: u32,
-        mi: MouseInput,
+        u: InputUnion,
     }
 
     #[link(name = "user32")]
@@ -574,13 +894,15 @@ mod win_mouse {
             let (dx, dy) = map_abs_to_windows_virtual_desktop(abs_x, abs_y, vd);
             let input = Input {
                 r#type: INPUT_MOUSE,
-                mi: MouseInput {
-                    dx,
-                    dy,
-                    mouse_data: 0,
-                    dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    time: 0,
-                    dw_extra_info: 0,
+                u: InputUnion {
+                    mi: MouseInput {
+                        dx,
+                        dy,
+                        mouse_data: 0,
+                        dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
                 },
             };
             let sent = SendInput(1, &raw const input, std::mem::size_of::<Input>() as i32);
@@ -610,13 +932,45 @@ mod win_mouse {
             Ok(())
         }
     }
+
+    /// 通过 Win32 `KEYEVENTF_SCANCODE` 直接注入硬件扫描码，彻底绕过输入法与键盘布局导致的快捷键失灵。
+    pub fn send_key_scancode(scan: u16, extended: bool, pressed: bool) -> Result<()> {
+        let mut flags = KEYEVENTF_SCANCODE;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = Input {
+            r#type: INPUT_KEYBOARD,
+            u: InputUnion {
+                ki: KeybdInput {
+                    w_vk: 0,
+                    w_scan: scan,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        };
+        // SAFETY: `Input` 与 Win32 `INPUT` 联合体 ABI 完全一致，仅向系统注入单条标准扫描码事件。
+        let sent = unsafe { SendInput(1, &raw const input, std::mem::size_of::<Input>() as i32) };
+        if sent != 1 {
+            return Err(anyhow!(
+                "SendInput scancode key inject blocked (UIPI/secure desktop?)"
+            ));
+        }
+        Ok(())
+    }
 }
 
-/// 追踪被控端当前处于按下状态的键鼠按键，用于异常断线时一键释放防止卡键。
+/// 追踪被控端当前处于按下状态的键鼠按键，用于异常断线或失焦时一键释放防止卡键。
 #[derive(Debug, Default)]
 pub struct PressedInputTracker {
     buttons: [bool; 3],
     keys: HashSet<KeyCode>,
+    hids: HashSet<u16>,
 }
 
 impl PressedInputTracker {
@@ -640,6 +994,14 @@ impl PressedInputTracker {
         }
     }
 
+    pub fn record_hid(&mut self, hid_code: u16, pressed: bool) {
+        if pressed {
+            self.hids.insert(hid_code);
+        } else {
+            self.hids.remove(&hid_code);
+        }
+    }
+
     pub fn drain_held(&mut self) -> (Vec<MouseButtonKind>, Vec<KeyCode>) {
         let mut released_buttons = Vec::new();
         let all_buttons = [
@@ -656,11 +1018,27 @@ impl PressedInputTracker {
         let released_keys: Vec<KeyCode> = self.keys.drain().collect();
         (released_buttons, released_keys)
     }
+
+    /// 按「普通键在前、修饰键在后」顺序取出所有仍处于按下状态的物理 HID 键码。
+    pub fn drain_held_hids(&mut self) -> Vec<u16> {
+        let mut regular = Vec::new();
+        let mut modifiers = Vec::new();
+        for code in self.hids.drain() {
+            if hid::is_modifier(code) {
+                modifiers.push(code);
+            } else {
+                regular.push(code);
+            }
+        }
+        regular.extend(modifiers);
+        regular
+    }
 }
 
-/// 基于 `enigo` 的跨平台键鼠输入注入器（Windows / macOS）：
-/// - 支持多显示器原点偏移（切到副屏时鼠标精确落在该副屏区域）；
-/// - 追踪已按下的键鼠状态，`Drop` 或显式调用 `release_all()` 时自动释放，杜绝断线卡键。
+/// 基于物理扫描码 + `enigo` 的跨平台键鼠输入注入器（Windows / macOS / Linux）：
+/// - Windows 下鼠标走 `SendInput(VIRTUALDESK)`、键盘走 `SendInput(KEYEVENTF_SCANCODE)`，免疫中文输入法与布局漂移；
+/// - macOS 下物理按键走 `enigo.raw(kVK_*)`，绕过输入法与布局干扰；
+/// - 追踪全部已按下键鼠状态，`ReleaseAll` 或 `Drop` 时自动安全释放，杜绝断线卡键。
 pub struct InputInjector {
     enigo: Enigo,
     bounds: MonitorBounds,
@@ -691,12 +1069,57 @@ impl InputInjector {
         self.bounds = bounds;
     }
 
-    /// 释放所有尚未抬起的鼠标键与键盘键（会话断开或切换模式时调用）。
+    fn inject_physical_hid(
+        &mut self,
+        hid_code: u16,
+        pressed: bool,
+        fallback: Option<KeyCode>,
+    ) -> Result<()> {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some((scan, ext)) = hid::to_win_scancode(hid_code) {
+                return win_input::send_key_scancode(scan, ext, pressed);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(vk) = hid::to_macos_keycode(hid_code) {
+                let dir = if pressed {
+                    Direction::Press
+                } else {
+                    Direction::Release
+                };
+                return self
+                    .enigo
+                    .raw(vk, dir)
+                    .map_err(|e| anyhow!("macOS raw key inject failed (vk={vk:#x}): {e}"));
+            }
+        }
+        if let Some(code) = fallback.or_else(|| hid::to_keycode(hid_code))
+            && let Some(mapped) = map_key(code)
+        {
+            let dir = if pressed {
+                Direction::Press
+            } else {
+                Direction::Release
+            };
+            self.enigo
+                .key(mapped, dir)
+                .map_err(|e| anyhow!("fallback key inject failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// 释放所有尚未抬起的鼠标键、物理 HID 键与旧版逻辑键（会话断开、失焦或切换模式时调用）。
     pub fn release_all(&mut self) {
         let (buttons, keys) = self.pressed.drain_held();
+        let hids = self.pressed.drain_held_hids();
         for button in buttons {
             let btn = map_mouse_button(button);
             let _ = self.enigo.button(btn, Direction::Release);
+        }
+        for hid_code in hids {
+            let _ = self.inject_physical_hid(hid_code, false, None);
         }
         for key in keys {
             if let Some(mapped) = map_key(key) {
@@ -723,7 +1146,7 @@ impl InputInjector {
                 );
                 #[cfg(target_os = "windows")]
                 {
-                    win_mouse::move_mouse_abs_virtual_desktop(abs_x, abs_y)?;
+                    win_input::move_mouse_abs_virtual_desktop(abs_x, abs_y)?;
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
@@ -769,6 +1192,24 @@ impl InputInjector {
                         .map_err(|e| anyhow!("key inject failed: {e}"))?;
                 }
             }
+            InputEvent::PhysicalKey {
+                hid: hid_code,
+                pressed,
+                fallback,
+            } => {
+                self.pressed.record_hid(hid_code, pressed);
+                self.inject_physical_hid(hid_code, pressed, fallback)?;
+            }
+            InputEvent::Text { text } => {
+                if !text.is_empty() && !text.contains('\0') {
+                    self.enigo
+                        .text(&text)
+                        .map_err(|e| anyhow!("text inject failed: {e}"))?;
+                }
+            }
+            InputEvent::ReleaseAll => {
+                self.release_all();
+            }
         }
         Ok(())
     }
@@ -805,6 +1246,25 @@ fn map_key(code: KeyCode) -> Option<Key> {
         KeyCode::PageUp => Key::PageUp,
         KeyCode::PageDown => Key::PageDown,
         KeyCode::Delete => Key::Delete,
+        KeyCode::CapsLock => Key::CapsLock,
+        #[cfg(not(target_os = "macos"))]
+        KeyCode::Insert => Key::Insert,
+        #[cfg(not(target_os = "macos"))]
+        KeyCode::PrintScreen => Key::PrintScr,
+        #[cfg(not(target_os = "macos"))]
+        KeyCode::Pause => Key::Pause,
+        #[cfg(not(target_os = "macos"))]
+        KeyCode::NumLock => Key::Numlock,
+        #[cfg(all(unix, not(target_os = "macos")))]
+        KeyCode::ScrollLock => Key::ScrollLock,
+        #[cfg(target_os = "windows")]
+        KeyCode::ScrollLock => return None,
+        #[cfg(target_os = "macos")]
+        KeyCode::Insert
+        | KeyCode::PrintScreen
+        | KeyCode::Pause
+        | KeyCode::NumLock
+        | KeyCode::ScrollLock => return None,
         KeyCode::Shift => Key::Shift,
         KeyCode::Control => Key::Control,
         KeyCode::Alt => Key::Alt,
@@ -1314,5 +1774,86 @@ mod tests {
         assert_eq!(dst_1x[3 * 8 + 5], 0x00FF_FF00);
         assert_eq!(dst_1x[2 * 8 + 1], VIEWPORT_LETTERBOX_BG);
         assert_eq!(dst_1x[2 * 8 + 6], VIEWPORT_LETTERBOX_BG);
+    }
+
+    #[test]
+    fn hid_tables_cover_core_keys_with_unique_platform_codes() {
+        use std::collections::HashSet;
+
+        // 字母 A-Z、数字 1-0、常用控制键、方向键、F1-F12 与左右修饰键均应有唯一映射
+        let mut win_seen = HashSet::new();
+        let mut mac_seen = HashSet::new();
+        let core_hids: Vec<u16> = (0x04..=0x31)
+            .chain(0x33..=0x45)
+            .chain(0x4A..=0x52)
+            .chain(hid::CONTROL_LEFT..=hid::SUPER_RIGHT)
+            .collect();
+
+        for code in core_hids {
+            let win = hid::to_win_scancode(code)
+                .unwrap_or_else(|| panic!("missing win scancode for HID {code:#04x}"));
+            assert!(
+                win_seen.insert(win),
+                "duplicate win scancode {win:?} for HID {code:#04x}"
+            );
+            let mac = hid::to_macos_keycode(code)
+                .unwrap_or_else(|| panic!("missing macOS keycode for HID {code:#04x}"));
+            assert!(
+                mac_seen.insert(mac),
+                "duplicate macOS keycode {mac:#04x} for HID {code:#04x}"
+            );
+            assert!(
+                hid::to_keycode(code).is_some(),
+                "missing fallback KeyCode for HID {code:#04x}"
+            );
+        }
+
+        // 校验常见组合键关键码（Ctrl+C / Cmd+V / Shift+1）
+        assert_eq!(hid::to_win_scancode(0x06), Some((0x2E, false))); // C
+        assert_eq!(hid::to_win_scancode(hid::CONTROL_LEFT), Some((0x1D, false)));
+        assert_eq!(hid::to_win_scancode(hid::CONTROL_RIGHT), Some((0x1D, true)));
+        assert_eq!(hid::to_macos_keycode(0x06), Some(0x08)); // kVK_ANSI_C
+        assert_eq!(hid::to_macos_keycode(hid::SUPER_LEFT), Some(0x37)); // kVK_Command
+    }
+
+    #[test]
+    fn cross_platform_key_mapper_swaps_hid_modifiers_in_smart_mode() {
+        let mac_to_win = CrossPlatformKeyMapper::new(
+            PlatformOs::Macos,
+            PlatformOs::Windows,
+            KeymapMode::Smart,
+        );
+        assert_eq!(mac_to_win.map_hid(hid::SUPER_LEFT), hid::CONTROL_LEFT);
+        assert_eq!(mac_to_win.map_hid(hid::CONTROL_LEFT), hid::SUPER_LEFT);
+        assert_eq!(mac_to_win.map_hid(hid::SUPER_RIGHT), hid::CONTROL_RIGHT);
+        assert_eq!(mac_to_win.map_hid(hid::CONTROL_RIGHT), hid::SUPER_RIGHT);
+        assert_eq!(mac_to_win.map_hid(hid::SHIFT_LEFT), hid::SHIFT_LEFT);
+        assert_eq!(mac_to_win.map_hid(0x06), 0x06);
+
+        let raw = CrossPlatformKeyMapper::new(
+            PlatformOs::Macos,
+            PlatformOs::Windows,
+            KeymapMode::Raw,
+        );
+        assert_eq!(raw.map_hid(hid::SUPER_LEFT), hid::SUPER_LEFT);
+        assert_eq!(raw.map_hid(hid::CONTROL_LEFT), hid::CONTROL_LEFT);
+    }
+
+    #[test]
+    fn pressed_input_tracker_drains_held_hids_with_modifiers_last() {
+        let mut tracker = PressedInputTracker::default();
+        tracker.record_hid(hid::CONTROL_LEFT, true);
+        tracker.record_hid(hid::SHIFT_LEFT, true);
+        tracker.record_hid(0x06, true); // C
+        tracker.record_hid(0x19, true); // V
+        tracker.record_hid(0x19, false); // V released
+
+        let drained = tracker.drain_held_hids();
+        assert_eq!(drained.len(), 3);
+        // 普通键 C 必须排在修饰键 Ctrl/Shift 之前释放
+        assert_eq!(drained[0], 0x06);
+        assert!(hid::is_modifier(drained[1]));
+        assert!(hid::is_modifier(drained[2]));
+        assert!(tracker.drain_held_hids().is_empty());
     }
 }

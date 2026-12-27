@@ -12,6 +12,9 @@ pub const ALPN_FILE: &[u8] = b"/meshdesk/file/v1";
 /// 独立实时音频流协议 ALPN（与视频/文件彻底隔离，避免关键帧或大文件引起音频卡顿）。
 pub const ALPN_AUDIO: &[u8] = b"/meshdesk/audio/v1";
 
+/// 输入事件协议版本：0 = 仅旧版逻辑 KeyCode；1 = 支持 USB HID 物理扫描码、Text 回退与 ReleaseAll 防卡键。
+pub const INPUT_PROTOCOL_V2_SCANCODE: u8 = 1;
+
 /// 文件传输流分块大小（64 KiB）。
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -137,7 +140,7 @@ pub enum MouseButtonKind {
     Middle,
 }
 
-/// 跨平台按键定义（覆盖常用字符与控制键）。
+/// 跨平台按键定义（覆盖常用字符与控制键，作为旧版协议与 Linux 回退键码）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "val", rename_all = "snake_case")]
 pub enum KeyCode {
@@ -156,6 +159,12 @@ pub enum KeyCode {
     PageUp,
     PageDown,
     Delete,
+    Insert,
+    CapsLock,
+    PrintScreen,
+    Pause,
+    NumLock,
+    ScrollLock,
     Shift,
     Control,
     Alt,
@@ -174,7 +183,19 @@ pub enum InputEvent {
         pressed: bool,
     },
     MouseWheel { dx: i32, dy: i32 },
+    /// 旧版逻辑按键事件（向后兼容 v0.1.6 及以下）
     Key { key: KeyCode, pressed: bool },
+    /// 物理按键事件（USB HID Usage Page 0x07 键码优先，附可选逻辑键回退）
+    PhysicalKey {
+        hid: u16,
+        pressed: bool,
+        #[serde(default)]
+        fallback: Option<KeyCode>,
+    },
+    /// 直接注入 Unicode 文本（用于输入法提交或非标准符号回退，不走快捷键链路）
+    Text { text: String },
+    /// 主控端失焦、切模式或重连前下发的全局防卡键释放指令
+    ReleaseAll,
 }
 
 fn default_bitrate_kbps() -> u32 {
@@ -241,6 +262,9 @@ pub enum ControlMessage {
         /// 被控端操作系统，用于主控端自动启用 Windows ↔ macOS 双向键鼠适配
         #[serde(default)]
         host_os: PlatformOs,
+        /// 被控端支持的输入协议版本（0 = 旧版逻辑键；1 = 物理 HID 扫描码 + Text + ReleaseAll）
+        #[serde(default)]
+        input_protocol_version: u8,
     },
     /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
     StreamFeedback {
@@ -267,27 +291,70 @@ pub enum ControlMessage {
     Input(InputEvent),
 }
 
+/// 文件传输允许的最大相对目录嵌套深度。
+pub const MAX_FILE_PATH_DEPTH: usize = 16;
+
+/// 校验并规范化文件传输相对路径（支持 POSIX `/` 嵌套子目录，严格禁止路径穿越、反斜杠、驱动器前缀与临时后缀）。
+pub fn sanitize_relative_path(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid empty filename".to_string());
+    }
+    if trimmed.contains('\\') || trimmed.contains('\0') {
+        return Err("path must use POSIX '/' separators and no null bytes".to_string());
+    }
+    if trimmed.starts_with('/') || trimmed.ends_with('/') {
+        return Err("path must be relative without leading or trailing slash".to_string());
+    }
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("path contains empty or traversal segment".to_string());
+        }
+        if seg.contains(':') {
+            return Err("path segment must not contain drive or colon separator".to_string());
+        }
+        if seg.len() > 255 {
+            return Err("path segment exceeds 255 bytes".to_string());
+        }
+        if seg.ends_with(".meshdesk.part") {
+            return Err("path must not target internal .meshdesk.part file".to_string());
+        }
+        segments.push(seg);
+        if segments.len() > MAX_FILE_PATH_DEPTH {
+            return Err(format!("path exceeds maximum nesting depth of {MAX_FILE_PATH_DEPTH}"));
+        }
+    }
+    Ok(segments.join("/"))
+}
+
 /// 独立文件传输协议（`ALPN_FILE`）请求头。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FileRequest {
-    /// 上传本地文件到被控端共享目录
+    /// 上传本地文件到被控端共享目录（`resume = true` 时允许从已有 `.meshdesk.part` 断点续传）
     Push {
         filename: String,
         size: u64,
         #[serde(default)]
         access_token: Option<String>,
+        #[serde(default)]
+        resume: bool,
     },
-    /// 从被控端共享目录下载文件
+    /// 从被控端共享目录下载文件（`offset > 0` 时请求断点续传）
     Pull {
         filename: String,
         #[serde(default)]
         access_token: Option<String>,
+        #[serde(default)]
+        offset: u64,
     },
-    /// 列出被控端共享目录中的文件
+    /// 列出被控端共享目录中的文件（`recursive = true` 时递归列出嵌套子目录）
     List {
         #[serde(default)]
         access_token: Option<String>,
+        #[serde(default)]
+        recursive: bool,
     },
 }
 
@@ -302,16 +369,23 @@ pub struct RemoteFileEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum FileResponse {
-    /// 被控端已准备好接收上传字节流
+    /// 被控端已准备好从偏移 0 接收上传字节流
     Ready,
-    /// 被控端即将发送指定长度的文件字节流
-    FileMeta { filename: String, size: u64 },
+    /// 被控端存在有效未完成分片，请求客户端从 `offset` 字节处继续续传
+    ResumeReady { offset: u64 },
+    /// 被控端即将发送指定长度的文件字节流（`offset` 为本次续传起始偏移）
+    FileMeta {
+        filename: String,
+        size: u64,
+        #[serde(default)]
+        offset: u64,
+    },
     /// 共享目录文件列表
     ListResult {
         dir: String,
         files: Vec<RemoteFileEntry>,
     },
-    /// 传输完成并附带校验值
+    /// 传输完成并附带校验值（续传时为本次传输区间的字节数与 CRC32）
     Done {
         bytes: u64,
         crc32: u32,
@@ -576,13 +650,20 @@ mod tests {
         let legacy = br#"{"type":"stream_info","width":1280,"height":720,"fps":30,"codec":"h264","screen_width":1920,"screen_height":1080}"#;
         let msg: ControlMessage = serde_json::from_slice(legacy).expect("legacy stream_info");
         match msg {
-            ControlMessage::StreamInfo { host_os, .. } => assert_eq!(host_os, PlatformOs::Unknown),
+            ControlMessage::StreamInfo {
+                host_os,
+                input_protocol_version,
+                ..
+            } => {
+                assert_eq!(host_os, PlatformOs::Unknown);
+                assert_eq!(input_protocol_version, 0);
+            }
             other => panic!("unexpected message: {other:?}"),
         }
     }
 
     #[test]
-    fn stream_info_roundtrips_host_os() {
+    fn stream_info_roundtrips_host_os_and_input_protocol_version() {
         let orig = ControlMessage::StreamInfo {
             width: 1920,
             height: 1080,
@@ -593,13 +674,59 @@ mod tests {
             monitor_index: 0,
             monitor_count: 1,
             host_os: PlatformOs::Macos,
+            input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
         };
         let json = serde_json::to_vec(&orig).expect("serialize");
         let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");
         match parsed {
-            ControlMessage::StreamInfo { host_os, .. } => assert_eq!(host_os, PlatformOs::Macos),
+            ControlMessage::StreamInfo {
+                host_os,
+                input_protocol_version,
+                ..
+            } => {
+                assert_eq!(host_os, PlatformOs::Macos);
+                assert_eq!(input_protocol_version, INPUT_PROTOCOL_V2_SCANCODE);
+            }
             other => panic!("unexpected message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn input_event_v2_physical_key_text_and_release_all_roundtrip() {
+        let pk = ControlMessage::Input(InputEvent::PhysicalKey {
+            hid: 0x06,
+            pressed: true,
+            fallback: Some(KeyCode::Char('c')),
+        });
+        let pk_json = serde_json::to_vec(&pk).expect("serialize physical_key");
+        match serde_json::from_slice::<ControlMessage>(&pk_json).expect("parse physical_key") {
+            ControlMessage::Input(InputEvent::PhysicalKey {
+                hid,
+                pressed,
+                fallback,
+            }) => {
+                assert_eq!(hid, 0x06);
+                assert!(pressed);
+                assert_eq!(fallback, Some(KeyCode::Char('c')));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let txt = ControlMessage::Input(InputEvent::Text {
+            text: "你好MeshDesk".to_string(),
+        });
+        let txt_json = serde_json::to_vec(&txt).expect("serialize text");
+        match serde_json::from_slice::<ControlMessage>(&txt_json).expect("parse text") {
+            ControlMessage::Input(InputEvent::Text { text }) => assert_eq!(text, "你好MeshDesk"),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let rel = ControlMessage::Input(InputEvent::ReleaseAll);
+        let rel_json = serde_json::to_vec(&rel).expect("serialize release_all");
+        assert!(matches!(
+            serde_json::from_slice::<ControlMessage>(&rel_json).expect("parse release_all"),
+            ControlMessage::Input(InputEvent::ReleaseAll)
+        ));
     }
 
     #[test]
@@ -621,6 +748,62 @@ mod tests {
                 assert_eq!(message, "locked");
             }
             other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sanitize_relative_path_allows_nested_and_blocks_traversal() {
+        assert_eq!(sanitize_relative_path("report.pdf").unwrap(), "report.pdf");
+        assert_eq!(
+            sanitize_relative_path("docs/2026/q1/report.pdf").unwrap(),
+            "docs/2026/q1/report.pdf"
+        );
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../etc/passwd",
+            "docs/../secret.txt",
+            "/etc/passwd",
+            "docs/",
+            "docs//a.txt",
+            "docs\\a.txt",
+            "C:/Windows/win.ini",
+            "foo.meshdesk.part",
+            "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q.txt",
+        ] {
+            assert!(
+                sanitize_relative_path(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn file_protocol_v2_fields_backward_compatible_with_v1() {
+        let legacy_push = br#"{"op":"push","filename":"a.bin","size":1024}"#;
+        match serde_json::from_slice::<FileRequest>(legacy_push).expect("legacy push") {
+            FileRequest::Push { resume, .. } => assert!(!resume),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let legacy_pull = br#"{"op":"pull","filename":"a.bin"}"#;
+        match serde_json::from_slice::<FileRequest>(legacy_pull).expect("legacy pull") {
+            FileRequest::Pull { offset, .. } => assert_eq!(offset, 0),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let legacy_meta = br#"{"status":"file_meta","filename":"a.bin","size":1024}"#;
+        match serde_json::from_slice::<FileResponse>(legacy_meta).expect("legacy meta") {
+            FileResponse::FileMeta { offset, .. } => assert_eq!(offset, 0),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let resume_resp = serde_json::to_vec(&FileResponse::ResumeReady { offset: 65536 }).unwrap();
+        match serde_json::from_slice::<FileResponse>(&resume_resp).expect("resume ready") {
+            FileResponse::ResumeReady { offset } => assert_eq!(offset, 65536),
+            other => panic!("unexpected: {other:?}"),
         }
     }
 }

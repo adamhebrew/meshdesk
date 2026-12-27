@@ -35,7 +35,7 @@
 
 - **P2P 优先、局域网 mDNS 与加密中继兜底**：支持局域网 mDNS 自动发现与 QUIC keepalive 保活，默认优先打洞直连（`DIRECT`），受限网络自动回退自建 TLS 中继（`RELAY`）并提供结构化断连诊断；全程端到端加密，中继无法解密任何画面、音频、文件或键鼠输入。
 - **防卡死视频管线与多通道 ALPN 隔离**：控制/视频、桌面音频、文件传输运行在独立通道；高优先级信令与高频鼠标输入隔离，内置首帧/关键帧看门狗、采集器异常自重建与高延迟音频自动静音保护。
-- **跨平台无缝键鼠与桌面体验**：支持 Windows ↔ macOS 双向智能键位映射（`Cmd ↔ Ctrl` 自动互换，可随时切直通）、高频鼠标合并与滚轮归一化、多显示器实时切换、自适应码率（ABR）、双向剪贴板、无损截图、仅观看模式与内置开机后台自启。
+- **跨平台无缝键鼠与桌面体验**：支持 USB HID 物理扫描码优先输入协议（V2 自动协商，Windows 直走 `SendInput(KEYEVENTF_SCANCODE)`、macOS 直走 `kVK_*` 绕过中文输入法与布局漂移，并兼容旧版被控端）、Windows ↔ macOS 双向智能键位映射（`Cmd ↔ Ctrl` 自动互换，可随时切直通）、失焦/快捷键防卡键回收、自适应与原始 1:1 视口缩放、多显示器实时切换、自适应码率（ABR）、双向剪贴板、无损截图、仅观看模式与内置开机后台自启。
 - **严格的安全与资源边界**：内置中继/节点双层白名单、常量时间访问口令校验、RAII 并发许可、共享目录与截图配额治理以及 CPU/内存/磁盘硬限制。
 
 ## 架构概览
@@ -57,7 +57,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `/meshdesk/v1` | 控制信令、键鼠输入、剪贴板、H.264 视频帧 | 控制走双向流，每帧视频走独立单向流，无队头阻塞 |
 | `/meshdesk/audio/v1` | 实时桌面音频回传 | 独立连接与单向流，每 20ms 一包 IMA ADPCM，与画面彻底隔离 |
-| `/meshdesk/file/v1` | 共享目录文件上传 / 下载 / 列表 | 独立连接，64 KiB 流式分块 + 端到端 CRC32 校验，不阻塞桌面帧 |
+| `/meshdesk/file/v1` | 共享目录文件/目录上传、下载与递归列表 | 独立连接，64 KiB 流式分块 + `.meshdesk.part` 断点续传 + 视频 RTT 感知节流 + 端到端 CRC32 校验 |
 
 > 核心领域术语、架构决策与文档同步规范见 [`GLOSSARY.md`](GLOSSARY.md)、[`docs/adr/0001-remote-client-seam.md`](docs/adr/0001-remote-client-seam.md)、[`docs/adr/0002-desktop-console-deep-modules.md`](docs/adr/0002-desktop-console-deep-modules.md) 与 [`docs/DOCS_POLICY.md`](docs/DOCS_POLICY.md)。
 
@@ -142,7 +142,7 @@ docker compose logs -f meshdesk-relay
 
 ### Windows / macOS 原生客户端（C/S）
 
-端侧采用纯 Rust 原生 GUI（`eframe/egui` 控制台 + `minifb` 远控渲染窗口），自动加载系统原生中文字体（macOS `PingFang` / Windows `Microsoft YaHei`），支持深浅色主题切换。
+端侧采用纯 Rust 原生 GUI（`eframe/egui` 控制台 + `winit + softbuffer` 统一物理像素远控视口），自动加载系统原生中文字体（macOS `PingFang` / Windows `Microsoft YaHei`），支持深浅色主题切换。
 
 | 运行模式 | 触发方式 | 行为说明 |
 | :--- | :--- | :--- |
@@ -174,6 +174,7 @@ docker compose logs -f meshdesk-relay
 | 快捷键 | 功能 |
 | :--- | :--- |
 | `<前缀> + 1 / 2 / 3 / 4` | 实时切换远端第 1–4 块显示器 |
+| `<前缀> + Z` | 在「自适应（等比居中）」与「原始 1:1（不放大居中）」视口缩放模式间切换 |
 | `<前缀> + S` | 无损保存当前画面至 `screenshots/meshdesk-shot-<时间戳>.bmp` |
 | `<前缀> + V` | 切换「操控模式 / 仅观看模式（`[仅观看]`）」，切入仅观看时自动释放已按键鼠 |
 | `<前缀> + M` | 切换远控音频「静音（`[静音]`）/ 恢复播放」 |
@@ -183,20 +184,20 @@ docker compose logs -f meshdesk-relay
 | `<前缀> + Esc` | 关闭主控窗口并退出 |
 
 窗口标题栏每秒刷新实时状态示例：
-`MeshDesk · 2560×1440 · P2P直连 19ms · 屏#0/1 · 30fps [Win] [智能键位]  |  右Option: 1-4切屏 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出`
+`MeshDesk · 2560×1440 · P2P直连 19ms · 屏#0/1 · 30fps [Win] [智能键位]  |  右Option: 1-4切屏 Z缩放 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出`
 
 ### 独立 QUIC 文件传输
 
-上传与下载均受限于远端 `--transfer-dir`（默认 `meshdesk-shared`），内置文件名清洗、路径穿越拦截、配额校验与临时文件原子落盘。除在桌面控制台直接操作外，也可通过命令行执行：
+上传与下载均受限于远端 `--transfer-dir`（默认 `meshdesk-shared`），内置安全相对路径校验、路径穿越拦截、配额校验、`.meshdesk.part` 断点续传、递归目录上传与临时文件原子落盘。在活跃远控窗口内可直接**拖入文件或文件夹**自动上传至被控端共享目录，传输过程依据当前视频 RTT 自动节流，避免大文件抢占画面与键鼠带宽。除远控窗口拖入与桌面控制台操作外，也可通过命令行执行：
 
 ```bash
-# 查看远端共享目录文件列表
+# 查看远端共享目录文件列表（含子目录）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --list-remote-files
 
-# 上传本地文件到远端共享目录（可选 --remote-name 重命名）
+# 上传本地文件或整个目录到远端共享目录（可选 --remote-name 重命名，中断后重跑自动断点续传）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --send-file ./report.zip
 
-# 从远端共享目录下载文件到本地（可选 --out 指定保存路径）
+# 从远端共享目录下载文件到本地（支持子目录相对路径与断点续传）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --pull-file report.zip --out ./downloaded-report.zip
 ```
 
@@ -260,7 +261,7 @@ docker compose logs -f meshdesk-relay
 ```text
 .
 ├── crates/
-│   ├── meshdesk/                  # 纯原生 C/S 桌面主程序（eframe/egui 控制台 + minifb 远控窗口 + 内置自启）
+│   ├── meshdesk/                  # 纯原生 C/S 桌面主程序（eframe/egui 控制台 + winit/softbuffer 远控窗口 + 内置自启）
 │   │   └── src/
 │   │       ├── console_state.rs   # 桌面控制台状态与配置热重载深模块
 │   │       ├── console_tasks.rs   # 异步任务编排器（连接、探测、文件列表与自启状态）

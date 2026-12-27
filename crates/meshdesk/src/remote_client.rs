@@ -2,6 +2,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -10,11 +11,11 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
 };
 use meshdesk_proto::{
-    ALPN, ALPN_FILE, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, read_frame,
-    write_frame,
+    ALPN, ALPN_FILE, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse,
+    MAX_FILE_PATH_DEPTH, read_frame, sanitize_relative_path, write_frame,
 };
 use meshdesk_transport::path::{PathSnapshot, inspect_active_path};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type ProgressCallback = Arc<dyn Fn(TransferProgress) + Send + Sync>;
@@ -65,9 +66,75 @@ pub struct TransferReceipt {
     pub filename: String,
     pub saved_path: Option<PathBuf>,
     pub bytes: u64,
+    pub resumed_bytes: u64,
     pub crc32: u32,
     pub elapsed: Duration,
     pub path: PathSnapshot,
+}
+
+/// 单文件或递归目录批量上传回执。
+#[derive(Debug, Clone)]
+pub struct BatchTransferReceipt {
+    pub files_transferred: usize,
+    pub total_bytes: u64,
+    pub resumed_bytes: u64,
+    pub elapsed: Duration,
+}
+
+/// 根据当前活跃远控视频通道的 RTT 动态计算文件分块（64 KiB）节流间隔，
+/// 防止大文件传输在高延迟或中继链路上抢占视频帧与键鼠输入带宽。
+pub fn compute_pacing_delay(video_rtt_ms: u32) -> Duration {
+    match video_rtt_ms {
+        0..50 => Duration::ZERO,
+        50..100 => Duration::from_millis(2),
+        100..200 => Duration::from_millis(8),
+        _ => Duration::from_millis(20),
+    }
+}
+
+/// 递归枚举本地目录中的所有常规文件（跳过符号链接，限制嵌套深度），
+/// 返回 `(本地绝对路径, 规范化 POSIX 相对目标路径)` 列表。
+pub fn collect_directory_files(root: &Path) -> Result<Vec<(PathBuf, String)>> {
+    if !root.is_dir() {
+        bail!("{} 不是目录", root.display());
+    }
+    let root_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .context("无效的本地目录名")?
+        .to_string();
+    let mut results = Vec::new();
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(root.to_path_buf(), root_name, 1)];
+
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .with_context(|| format!("无法读取本地目录 {}", dir.display()))?;
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(String::from) else {
+                continue;
+            };
+            if name.ends_with(".meshdesk.part") {
+                continue;
+            }
+            let rel = format!("{prefix}/{name}");
+            if ft.is_file() {
+                let safe_rel = sanitize_relative_path(&rel).map_err(anyhow::Error::msg)?;
+                results.push((entry.path(), safe_rel));
+            } else if ft.is_dir() && depth < MAX_FILE_PATH_DEPTH {
+                stack.push((entry.path(), rel, depth + 1));
+            }
+        }
+    }
+
+    results.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(results)
 }
 
 /// 单次连通性探测样本。
@@ -114,6 +181,67 @@ pub trait RemoteClient: Send + Sync {
         target: &'a PeerTarget,
     ) -> BoxFuture<'a, Result<Box<dyn ProbeSession>>>;
 
+    /// 上传本地文件或递归上传整个目录（自动跳过符号链接并汇总进度）。
+    fn push_path<'a>(
+        &'a self,
+        target: &'a PeerTarget,
+        local_path: &'a Path,
+        remote_name: Option<&'a str>,
+        on_progress: Option<ProgressCallback>,
+    ) -> BoxFuture<'a, Result<BatchTransferReceipt>> {
+        Box::pin(async move {
+            let batch_start = Instant::now();
+            if local_path.is_dir() {
+                let files = collect_directory_files(local_path)?;
+                if files.is_empty() {
+                    bail!("目录 {} 中没有可上传的文件", local_path.display());
+                }
+                let grand_total: u64 = files
+                    .iter()
+                    .filter_map(|(p, _)| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .sum();
+                let mut done_before = 0u64;
+                let mut total_resumed = 0u64;
+                let mut count = 0usize;
+                for (file_path, rel_name) in files {
+                    let per_file_cb = on_progress.as_ref().map(|cb| {
+                        let cb = Arc::clone(cb);
+                        let base = done_before;
+                        Arc::new(move |p: TransferProgress| {
+                            cb(TransferProgress {
+                                transferred_bytes: (base + p.transferred_bytes).min(grand_total),
+                                total_bytes: grand_total,
+                                elapsed: batch_start.elapsed(),
+                            });
+                        }) as ProgressCallback
+                    });
+                    let receipt = self
+                        .push_file(target, &file_path, Some(&rel_name), per_file_cb)
+                        .await?;
+                    done_before += receipt.bytes;
+                    total_resumed += receipt.resumed_bytes;
+                    count += 1;
+                }
+                Ok(BatchTransferReceipt {
+                    files_transferred: count,
+                    total_bytes: done_before,
+                    resumed_bytes: total_resumed,
+                    elapsed: batch_start.elapsed(),
+                })
+            } else {
+                let receipt = self
+                    .push_file(target, local_path, remote_name, on_progress)
+                    .await?;
+                Ok(BatchTransferReceipt {
+                    files_transferred: 1,
+                    total_bytes: receipt.bytes,
+                    resumed_bytes: receipt.resumed_bytes,
+                    elapsed: receipt.elapsed,
+                })
+            }
+        })
+    }
+
     fn ping_once<'a>(
         &'a self,
         target: &'a PeerTarget,
@@ -132,11 +260,30 @@ pub trait RemoteClient: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct IrohRemoteClient {
     endpoint: Endpoint,
+    video_rtt_ms: Option<Arc<AtomicU32>>,
 }
 
 impl IrohRemoteClient {
     pub fn new(endpoint: Endpoint) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            video_rtt_ms: None,
+        }
+    }
+
+    /// 绑定活跃远控视频会话的实时 RTT 原子读数，用于在大文件传输时自适应让出交互带宽。
+    pub fn with_video_rtt(endpoint: Endpoint, video_rtt_ms: Arc<AtomicU32>) -> Self {
+        Self {
+            endpoint,
+            video_rtt_ms: Some(video_rtt_ms),
+        }
+    }
+
+    fn pacing_delay(&self) -> Duration {
+        self.video_rtt_ms
+            .as_ref()
+            .map(|rtt| compute_pacing_delay(rtt.load(Ordering::Relaxed)))
+            .unwrap_or(Duration::ZERO)
     }
 }
 
@@ -219,6 +366,7 @@ impl RemoteClient for IrohRemoteClient {
                     &mut send,
                     &FileRequest::List {
                         access_token: target.access_token.clone(),
+                        recursive: true,
                     },
                 )
                 .await?;
@@ -265,7 +413,7 @@ impl RemoteClient for IrohRemoteClient {
                 }
                 let total_size = meta.len();
                 let filename = match remote_name {
-                    Some(name) if !name.trim().is_empty() => name.trim().to_string(),
+                    Some(name) if !name.trim().is_empty() => name.trim().replace('\\', "/"),
                     _ => local_path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -288,14 +436,24 @@ impl RemoteClient for IrohRemoteClient {
                         filename: filename.clone(),
                         size: total_size,
                         access_token: target.access_token.clone(),
+                        resume: true,
                     },
                 )
                 .await?;
 
-                match read_frame::<_, FileResponse>(&mut recv).await? {
-                    Some(FileResponse::Ready) => {}
+                let resume_offset = match read_frame::<_, FileResponse>(&mut recv).await? {
+                    Some(FileResponse::Ready) => 0,
+                    Some(FileResponse::ResumeReady { offset }) => {
+                        if offset > total_size {
+                            bail!("远端返回非法续传偏移：{offset}/{total_size}");
+                        }
+                        offset
+                    }
                     Some(FileResponse::Error { message }) => bail!("远端拒绝上传：{message}"),
                     other => bail!("收到非预期响应：{other:?}"),
+                };
+                if resume_offset > 0 {
+                    file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
                 }
 
                 let start = Instant::now();
@@ -306,7 +464,7 @@ impl RemoteClient for IrohRemoteClient {
 
                 if let Some(cb) = &on_progress {
                     cb(TransferProgress {
-                        transferred_bytes: 0,
+                        transferred_bytes: resume_offset,
                         total_bytes: total_size,
                         elapsed: Duration::ZERO,
                     });
@@ -321,11 +479,16 @@ impl RemoteClient for IrohRemoteClient {
                     hasher.update(&buf[..n]);
                     sent += n as u64;
 
+                    let delay = self.pacing_delay();
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+
                     if let Some(cb) = &on_progress
                         && last_report.elapsed() >= Duration::from_millis(150)
                     {
                         cb(TransferProgress {
-                            transferred_bytes: sent,
+                            transferred_bytes: resume_offset + sent,
                             total_bytes: total_size,
                             elapsed: start.elapsed(),
                         });
@@ -337,7 +500,7 @@ impl RemoteClient for IrohRemoteClient {
 
                 if let Some(cb) = &on_progress {
                     cb(TransferProgress {
-                        transferred_bytes: sent,
+                        transferred_bytes: resume_offset + sent,
                         total_bytes: total_size,
                         elapsed: start.elapsed(),
                     });
@@ -345,7 +508,7 @@ impl RemoteClient for IrohRemoteClient {
 
                 let result = match read_frame::<_, FileResponse>(&mut recv).await? {
                     Some(FileResponse::Done {
-                        bytes,
+                        bytes: _,
                         crc32,
                         saved_name,
                     }) => {
@@ -355,7 +518,8 @@ impl RemoteClient for IrohRemoteClient {
                         Ok(TransferReceipt {
                             filename: saved_name.unwrap_or(filename),
                             saved_path: None,
-                            bytes,
+                            bytes: total_size,
+                            resumed_bytes: resume_offset,
                             crc32,
                             elapsed: start.elapsed(),
                             path,
@@ -381,6 +545,17 @@ impl RemoteClient for IrohRemoteClient {
     ) -> BoxFuture<'a, Result<TransferReceipt>> {
         Box::pin(async move {
             with_optional_timeout(target.timeout, "下载文件超时", async {
+                let requested_offset = resolve_pull_destination(&dest, remote_name)
+                    .ok()
+                    .and_then(|p| {
+                        let part = PathBuf::from(format!("{}.meshdesk.part", p.display()));
+                        std::fs::symlink_metadata(&part)
+                            .ok()
+                            .filter(|m| m.is_file() && m.len() > 0)
+                            .map(|m| m.len())
+                    })
+                    .unwrap_or(0);
+
                 let conn = self
                     .endpoint
                     .connect(target.addr.clone(), ALPN_FILE)
@@ -394,17 +569,27 @@ impl RemoteClient for IrohRemoteClient {
                     &FileRequest::Pull {
                         filename: remote_name.to_string(),
                         access_token: target.access_token.clone(),
+                        offset: requested_offset,
                     },
                 )
                 .await?;
                 let _ = send.finish();
 
-                let (confirmed_name, total_size) =
+                let (confirmed_name, total_size, confirmed_offset) =
                     match read_frame::<_, FileResponse>(&mut recv).await? {
-                        Some(FileResponse::FileMeta { filename, size }) => (filename, size),
+                        Some(FileResponse::FileMeta {
+                            filename,
+                            size,
+                            offset,
+                        }) => (filename, size, offset),
                         Some(FileResponse::Error { message }) => bail!("远端拒绝下载：{message}"),
                         other => bail!("收到非预期响应：{other:?}"),
                     };
+                if confirmed_offset > total_size
+                    || (confirmed_offset > 0 && confirmed_offset != requested_offset)
+                {
+                    bail!("远端返回不匹配的续传偏移：{confirmed_offset}（请求 {requested_offset}）");
+                }
 
                 let dest_path = resolve_pull_destination(&dest, &confirmed_name)?;
                 if let Some(parent) = dest_path.parent()
@@ -414,20 +599,29 @@ impl RemoteClient for IrohRemoteClient {
                 }
                 let part_path = PathBuf::from(format!("{}.meshdesk.part", dest_path.display()));
 
-                let mut file = tokio::fs::File::create(&part_path)
-                    .await
-                    .with_context(|| format!("无法创建临时文件 {}", part_path.display()))?;
+                let mut file = if confirmed_offset > 0 {
+                    tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .append(true)
+                        .open(&part_path)
+                        .await
+                        .with_context(|| format!("无法打开续传临时文件 {}", part_path.display()))?
+                } else {
+                    tokio::fs::File::create(&part_path)
+                        .await
+                        .with_context(|| format!("无法创建临时文件 {}", part_path.display()))?
+                };
 
                 let start = Instant::now();
                 let mut last_report = Instant::now();
                 let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-                let mut remaining = total_size;
+                let mut remaining = total_size.saturating_sub(confirmed_offset);
                 let mut received = 0u64;
                 let mut hasher = Crc32::new();
 
                 if let Some(cb) = &on_progress {
                     cb(TransferProgress {
-                        transferred_bytes: 0,
+                        transferred_bytes: confirmed_offset,
                         total_bytes: total_size,
                         elapsed: Duration::ZERO,
                     });
@@ -446,11 +640,16 @@ impl RemoteClient for IrohRemoteClient {
                             received += n as u64;
                             remaining -= n as u64;
 
+                            let delay = self.pacing_delay();
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+
                             if let Some(cb) = &on_progress
                                 && last_report.elapsed() >= Duration::from_millis(150)
                             {
                                 cb(TransferProgress {
-                                    transferred_bytes: received,
+                                    transferred_bytes: confirmed_offset + received,
                                     total_bytes: total_size,
                                     elapsed: start.elapsed(),
                                 });
@@ -458,13 +657,22 @@ impl RemoteClient for IrohRemoteClient {
                             }
                         }
                         Ok(_) => {
+                            let _ = file.flush().await;
                             drop(file);
-                            let _ = tokio::fs::remove_file(&part_path).await;
-                            bail!("传输中断：已接收 {received}/{total_size} 字节");
+                            if confirmed_offset + received == 0 {
+                                let _ = tokio::fs::remove_file(&part_path).await;
+                            }
+                            bail!(
+                                "传输中断：已接收 {}/{total_size} 字节（再次下载将自动断点续传）",
+                                confirmed_offset + received
+                            );
                         }
                         Err(err) => {
+                            let _ = file.flush().await;
                             drop(file);
-                            let _ = tokio::fs::remove_file(&part_path).await;
+                            if confirmed_offset + received == 0 {
+                                let _ = tokio::fs::remove_file(&part_path).await;
+                            }
                             return Err(err).context("读取远端文件流失败");
                         }
                     }
@@ -476,24 +684,33 @@ impl RemoteClient for IrohRemoteClient {
 
                 if let Some(cb) = &on_progress {
                     cb(TransferProgress {
-                        transferred_bytes: received,
+                        transferred_bytes: confirmed_offset + received,
                         total_bytes: total_size,
                         elapsed: start.elapsed(),
                     });
                 }
 
                 let result = match read_frame::<_, FileResponse>(&mut recv).await? {
-                    Some(FileResponse::Done { bytes, crc32, .. }) => {
+                    Some(FileResponse::Done {
+                        bytes: _,
+                        crc32,
+                        ..
+                    }) => {
                         if crc32 != local_crc {
                             let _ = tokio::fs::remove_file(&part_path).await;
                             bail!("CRC32 校验不一致（本地={local_crc:08x}, 远端={crc32:08x}）");
                         }
                         tokio::fs::rename(&part_path, &dest_path).await?;
                         Ok(TransferReceipt {
-                            filename: sanitize_remote_filename(&confirmed_name)
+                            filename: sanitize_relative_path(&confirmed_name)
+                                .or_else(|_| {
+                                    sanitize_remote_filename(&confirmed_name)
+                                        .map_err(|e| e.to_string())
+                                })
                                 .unwrap_or(confirmed_name),
                             saved_path: Some(dest_path),
-                            bytes,
+                            bytes: total_size,
+                            resumed_bytes: confirmed_offset,
                             crc32,
                             elapsed: start.elapsed(),
                             path,
@@ -567,8 +784,16 @@ fn sanitize_remote_filename(raw: &str) -> Result<String> {
 fn resolve_pull_destination(dest: &PullDestination, confirmed_name: &str) -> Result<PathBuf> {
     match dest {
         PullDestination::IntoDir(dir) => {
-            let safe_name = sanitize_remote_filename(confirmed_name)?;
-            Ok(dir.join(safe_name))
+            if let Ok(safe_rel) = sanitize_relative_path(confirmed_name) {
+                let mut out = dir.clone();
+                for seg in safe_rel.split('/') {
+                    out.push(seg);
+                }
+                Ok(out)
+            } else {
+                let safe_name = sanitize_remote_filename(confirmed_name)?;
+                Ok(dir.join(safe_name))
+            }
         }
         PullDestination::ExactPath(path) => Ok(path.clone()),
     }
@@ -603,7 +828,7 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::RwLock;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use iroh::{RelayMode, endpoint::presets, protocol::Router};
 
@@ -879,6 +1104,119 @@ mod tests {
         client_ep.close().await;
         let _ = router.shutdown().await;
         let _ = tokio::fs::remove_dir_all(&temp_root).await;
+        Ok(())
+    }
+
+    #[test]
+    fn pacing_delay_scales_with_video_rtt() {
+        assert_eq!(compute_pacing_delay(0), Duration::ZERO);
+        assert_eq!(compute_pacing_delay(35), Duration::ZERO);
+        assert_eq!(compute_pacing_delay(65), Duration::from_millis(2));
+        assert_eq!(compute_pacing_delay(140), Duration::from_millis(8));
+        assert_eq!(compute_pacing_delay(280), Duration::from_millis(20));
+    }
+
+    #[tokio::test]
+    async fn loopback_resumable_push_and_pull_from_existing_part_file() -> Result<()> {
+        let h = LoopbackHarness::start(None).await?;
+        let target = PeerTarget {
+            addr: h.host_addr.clone(),
+            access_token: None,
+            timeout: Some(Duration::from_secs(10)),
+        };
+
+        let payload: Vec<u8> = (0..(FILE_CHUNK_SIZE * 3 + 517))
+            .map(|i| ((i * 19 + 3) % 251) as u8)
+            .collect();
+        let src_file = h.temp_root.join("big.bin");
+        tokio::fs::write(&src_file, &payload).await?;
+
+        // Pre-seed partial upload on host to simulate resume after mid-transfer disconnect
+        let push_offset = FILE_CHUNK_SIZE + 77;
+        tokio::fs::write(
+            h.host_dir.join("resumed.bin.meshdesk.part"),
+            &payload[..push_offset],
+        )
+        .await?;
+
+        let push_receipt = h
+            .client
+            .push_file(&target, &src_file, Some("resumed.bin"), None)
+            .await?;
+        assert_eq!(push_receipt.bytes, payload.len() as u64);
+        assert_eq!(push_receipt.resumed_bytes, push_offset as u64);
+        assert!(!h.host_dir.join("resumed.bin.meshdesk.part").exists());
+        assert_eq!(tokio::fs::read(h.host_dir.join("resumed.bin")).await?, payload);
+
+        // Pre-seed partial download on client to simulate resume after interrupted pull
+        let dl_dir = h.temp_root.join("downloads");
+        tokio::fs::create_dir_all(&dl_dir).await?;
+        let pull_offset = FILE_CHUNK_SIZE * 2 + 11;
+        tokio::fs::write(
+            dl_dir.join("resumed.bin.meshdesk.part"),
+            &payload[..pull_offset],
+        )
+        .await?;
+
+        let pull_receipt = h
+            .client
+            .pull_file(
+                &target,
+                "resumed.bin",
+                PullDestination::IntoDir(dl_dir.clone()),
+                None,
+            )
+            .await?;
+        assert_eq!(pull_receipt.bytes, payload.len() as u64);
+        assert_eq!(pull_receipt.resumed_bytes, pull_offset as u64);
+        assert!(!dl_dir.join("resumed.bin.meshdesk.part").exists());
+        assert_eq!(tokio::fs::read(dl_dir.join("resumed.bin")).await?, payload);
+
+        h.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loopback_recursive_directory_push_list_and_pull() -> Result<()> {
+        let h = LoopbackHarness::start(None).await?;
+        let target = PeerTarget {
+            addr: h.host_addr.clone(),
+            access_token: None,
+            timeout: Some(Duration::from_secs(10)),
+        };
+
+        let proj_dir = h.temp_root.join("project");
+        tokio::fs::create_dir_all(proj_dir.join("sub")).await?;
+        let a_bytes = b"hello meshdesk directory transfer".to_vec();
+        let b_bytes: Vec<u8> = (0..(FILE_CHUNK_SIZE + 99))
+            .map(|i| ((i * 13 + 5) % 251) as u8)
+            .collect();
+        tokio::fs::write(proj_dir.join("a.txt"), &a_bytes).await?;
+        tokio::fs::write(proj_dir.join("sub").join("b.bin"), &b_bytes).await?;
+
+        let batch = h.client.push_path(&target, &proj_dir, None, None).await?;
+        assert_eq!(batch.files_transferred, 2);
+        assert_eq!(batch.total_bytes, (a_bytes.len() + b_bytes.len()) as u64);
+
+        let listing = h.client.list_files(&target).await?;
+        let names: Vec<&str> = listing.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["project/a.txt", "project/sub/b.bin"]);
+
+        let dl_dir = h.temp_root.join("dl-nested");
+        let pulled = h
+            .client
+            .pull_file(
+                &target,
+                "project/sub/b.bin",
+                PullDestination::IntoDir(dl_dir.clone()),
+                None,
+            )
+            .await?;
+        let saved = pulled.saved_path.expect("saved_path");
+        assert_eq!(saved, dl_dir.join("project").join("sub").join("b.bin"));
+        assert_eq!(tokio::fs::read(&saved).await?, b_bytes);
+
+        h.shutdown().await;
         Ok(())
     }
 }
