@@ -15,8 +15,8 @@ use meshdesk_media::{
     power::{DisplayAwakeGuard, is_input_desktop_accessible, wake_display_now},
 };
 use meshdesk_proto::{
-    CODEC_H264, ControlMessage, FLAG_KEYFRAME, HostDesktopState, InputEvent, PlatformOs,
-    VideoFrameHeader, write_video_frame,
+    CODEC_H264, ControlMessage, FLAG_KEYFRAME, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE,
+    InputEvent, PlatformOs, VideoFrameHeader, write_video_frame,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
@@ -183,6 +183,7 @@ fn emit_stream_info(
         monitor_index: capturer.monitor_index(),
         monitor_count: capturer.monitor_count(),
         host_os: PlatformOs::current(),
+        input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
     });
 }
 

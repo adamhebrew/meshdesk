@@ -21,7 +21,8 @@ use meshdesk_media::{
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
     AudioStartResponse, ControlMessage, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse,
-    MAX_CLIPBOARD_BYTES, PlatformOs, RemoteFileEntry, read_frame, write_audio_frame, write_frame,
+    INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES, PlatformOs, RemoteFileEntry, read_frame,
+    write_audio_frame, write_frame,
 };
 use meshdesk_transport::{
     format_ticket,
@@ -341,6 +342,7 @@ impl ProtocolHandler for SessionHandler {
                             monitor_index: layout.monitor_index,
                             monitor_count: layout.monitor_count,
                             host_os: PlatformOs::current(),
+                            input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
                         })
                         .await;
 

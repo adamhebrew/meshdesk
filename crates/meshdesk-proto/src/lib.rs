@@ -12,6 +12,9 @@ pub const ALPN_FILE: &[u8] = b"/meshdesk/file/v1";
 /// 独立实时音频流协议 ALPN（与视频/文件彻底隔离，避免关键帧或大文件引起音频卡顿）。
 pub const ALPN_AUDIO: &[u8] = b"/meshdesk/audio/v1";
 
+/// 输入事件协议版本：0 = 仅旧版逻辑 KeyCode；1 = 支持 USB HID 物理扫描码、Text 回退与 ReleaseAll 防卡键。
+pub const INPUT_PROTOCOL_V2_SCANCODE: u8 = 1;
+
 /// 文件传输流分块大小（64 KiB）。
 pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -137,7 +140,7 @@ pub enum MouseButtonKind {
     Middle,
 }
 
-/// 跨平台按键定义（覆盖常用字符与控制键）。
+/// 跨平台按键定义（覆盖常用字符与控制键，作为旧版协议与 Linux 回退键码）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "val", rename_all = "snake_case")]
 pub enum KeyCode {
@@ -156,6 +159,12 @@ pub enum KeyCode {
     PageUp,
     PageDown,
     Delete,
+    Insert,
+    CapsLock,
+    PrintScreen,
+    Pause,
+    NumLock,
+    ScrollLock,
     Shift,
     Control,
     Alt,
@@ -174,7 +183,19 @@ pub enum InputEvent {
         pressed: bool,
     },
     MouseWheel { dx: i32, dy: i32 },
+    /// 旧版逻辑按键事件（向后兼容 v0.1.6 及以下）
     Key { key: KeyCode, pressed: bool },
+    /// 物理按键事件（USB HID Usage Page 0x07 键码优先，附可选逻辑键回退）
+    PhysicalKey {
+        hid: u16,
+        pressed: bool,
+        #[serde(default)]
+        fallback: Option<KeyCode>,
+    },
+    /// 直接注入 Unicode 文本（用于输入法提交或非标准符号回退，不走快捷键链路）
+    Text { text: String },
+    /// 主控端失焦、切模式或重连前下发的全局防卡键释放指令
+    ReleaseAll,
 }
 
 fn default_bitrate_kbps() -> u32 {
@@ -241,6 +262,9 @@ pub enum ControlMessage {
         /// 被控端操作系统，用于主控端自动启用 Windows ↔ macOS 双向键鼠适配
         #[serde(default)]
         host_os: PlatformOs,
+        /// 被控端支持的输入协议版本（0 = 旧版逻辑键；1 = 物理 HID 扫描码 + Text + ReleaseAll）
+        #[serde(default)]
+        input_protocol_version: u8,
     },
     /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
     StreamFeedback {
@@ -576,13 +600,20 @@ mod tests {
         let legacy = br#"{"type":"stream_info","width":1280,"height":720,"fps":30,"codec":"h264","screen_width":1920,"screen_height":1080}"#;
         let msg: ControlMessage = serde_json::from_slice(legacy).expect("legacy stream_info");
         match msg {
-            ControlMessage::StreamInfo { host_os, .. } => assert_eq!(host_os, PlatformOs::Unknown),
+            ControlMessage::StreamInfo {
+                host_os,
+                input_protocol_version,
+                ..
+            } => {
+                assert_eq!(host_os, PlatformOs::Unknown);
+                assert_eq!(input_protocol_version, 0);
+            }
             other => panic!("unexpected message: {other:?}"),
         }
     }
 
     #[test]
-    fn stream_info_roundtrips_host_os() {
+    fn stream_info_roundtrips_host_os_and_input_protocol_version() {
         let orig = ControlMessage::StreamInfo {
             width: 1920,
             height: 1080,
@@ -593,13 +624,59 @@ mod tests {
             monitor_index: 0,
             monitor_count: 1,
             host_os: PlatformOs::Macos,
+            input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
         };
         let json = serde_json::to_vec(&orig).expect("serialize");
         let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");
         match parsed {
-            ControlMessage::StreamInfo { host_os, .. } => assert_eq!(host_os, PlatformOs::Macos),
+            ControlMessage::StreamInfo {
+                host_os,
+                input_protocol_version,
+                ..
+            } => {
+                assert_eq!(host_os, PlatformOs::Macos);
+                assert_eq!(input_protocol_version, INPUT_PROTOCOL_V2_SCANCODE);
+            }
             other => panic!("unexpected message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn input_event_v2_physical_key_text_and_release_all_roundtrip() {
+        let pk = ControlMessage::Input(InputEvent::PhysicalKey {
+            hid: 0x06,
+            pressed: true,
+            fallback: Some(KeyCode::Char('c')),
+        });
+        let pk_json = serde_json::to_vec(&pk).expect("serialize physical_key");
+        match serde_json::from_slice::<ControlMessage>(&pk_json).expect("parse physical_key") {
+            ControlMessage::Input(InputEvent::PhysicalKey {
+                hid,
+                pressed,
+                fallback,
+            }) => {
+                assert_eq!(hid, 0x06);
+                assert!(pressed);
+                assert_eq!(fallback, Some(KeyCode::Char('c')));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let txt = ControlMessage::Input(InputEvent::Text {
+            text: "你好MeshDesk".to_string(),
+        });
+        let txt_json = serde_json::to_vec(&txt).expect("serialize text");
+        match serde_json::from_slice::<ControlMessage>(&txt_json).expect("parse text") {
+            ControlMessage::Input(InputEvent::Text { text }) => assert_eq!(text, "你好MeshDesk"),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let rel = ControlMessage::Input(InputEvent::ReleaseAll);
+        let rel_json = serde_json::to_vec(&rel).expect("serialize release_all");
+        assert!(matches!(
+            serde_json::from_slice::<ControlMessage>(&rel_json).expect("parse release_all"),
+            ControlMessage::Input(InputEvent::ReleaseAll)
+        ));
     }
 
     #[test]

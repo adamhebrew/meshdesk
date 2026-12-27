@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,13 +20,14 @@ use meshdesk_media::{
     freshness::FreshnessSlot,
     input::{
         CrossPlatformKeyMapper, KeymapMode, MouseCoalescer, ScrollNormalizer, ViewScaleMode,
-        blit_xrgb_to_surface, map_viewport_cursor_to_normalized_with_mode,
+        blit_xrgb_to_surface, hid, map_viewport_cursor_to_normalized_with_mode,
     },
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioStartRequest, AudioStartResponse,
-    ControlMessage, HostDesktopState, InputEvent, KeyCode, MouseButtonKind, PlatformOs,
-    VideoFrameHeader, read_audio_frame, read_frame, read_video_frame, write_frame,
+    ControlMessage, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE, InputEvent, KeyCode,
+    MouseButtonKind, PlatformOs, VideoFrameHeader, read_audio_frame, read_frame,
+    read_video_frame, write_frame,
 };
 use meshdesk_transport::{
     TransportConfig, bind_endpoint,
@@ -39,7 +40,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode as WinitKeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode as WinitKeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Semaphore, mpsc};
@@ -175,11 +176,15 @@ struct ClientInputState {
     scroll: ScrollNormalizer,
     buttons: [bool; 3],
     pressed_remote_keys: HashSet<KeyCode>,
+    pressed_remote_hids: HashSet<u16>,
 }
 
 impl ClientInputState {
     /// 切入仅观看模式、窗口失焦或切换键位模式时自动释放所有已按下的远端键鼠，避免被控端卡键。
-    fn release_all(&mut self, prio_tx: &mpsc::Sender<ControlMessage>) {
+    fn release_all(&mut self, prio_tx: &mpsc::Sender<ControlMessage>, supports_v2: bool) {
+        let had_held = self.buttons.iter().any(|&b| b)
+            || !self.pressed_remote_keys.is_empty()
+            || !self.pressed_remote_hids.is_empty();
         let kinds = [
             MouseButtonKind::Left,
             MouseButtonKind::Right,
@@ -194,14 +199,75 @@ impl ClientInputState {
                 }));
             }
         }
+        let mut regular_hids = Vec::new();
+        let mut mod_hids = Vec::new();
+        for code in self.pressed_remote_hids.drain() {
+            if hid::is_modifier(code) {
+                mod_hids.push(code);
+            } else {
+                regular_hids.push(code);
+            }
+        }
+        if supports_v2 {
+            for code in regular_hids.into_iter().chain(mod_hids) {
+                let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::PhysicalKey {
+                    hid: code,
+                    pressed: false,
+                    fallback: hid::to_keycode(code),
+                }));
+            }
+        }
         for code in self.pressed_remote_keys.drain() {
             let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::Key {
                 key: code,
                 pressed: false,
             }));
         }
+        if supports_v2 && had_held {
+            let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::ReleaseAll));
+        }
         self.mouse.reset();
         self.scroll.reset();
+    }
+
+    /// 当 OS 拦截快捷键（如 Cmd+Tab / Alt+Tab / Win+L）吞掉修饰键抬起事件时，依据 `ModifiersChanged` 自动回收悬空修饰键。
+    fn reconcile_modifiers(
+        &mut self,
+        state: ModifiersState,
+        mapper: CrossPlatformKeyMapper,
+        prio_tx: &mpsc::Sender<ControlMessage>,
+        supports_v2: bool,
+    ) {
+        let release_pair = [
+            (!state.shift_key(), hid::SHIFT_LEFT, hid::SHIFT_RIGHT, KeyCode::Shift),
+            (!state.control_key(), hid::CONTROL_LEFT, hid::CONTROL_RIGHT, KeyCode::Control),
+            (!state.alt_key(), hid::ALT_LEFT, hid::ALT_RIGHT, KeyCode::Alt),
+            (!state.super_key(), hid::SUPER_LEFT, hid::SUPER_RIGHT, KeyCode::Meta),
+        ];
+        for (is_up, left_hid, right_hid, legacy_key) in release_pair {
+            if !is_up {
+                continue;
+            }
+            if supports_v2 {
+                for raw_hid in [left_hid, right_hid] {
+                    let remote_hid = mapper.map_hid(raw_hid);
+                    if self.pressed_remote_hids.remove(&remote_hid) {
+                        let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::PhysicalKey {
+                            hid: remote_hid,
+                            pressed: false,
+                            fallback: hid::to_keycode(remote_hid),
+                        }));
+                    }
+                }
+            }
+            let remote_key = mapper.map_key(legacy_key);
+            if self.pressed_remote_keys.remove(&remote_key) {
+                let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::Key {
+                    key: remote_key,
+                    pressed: false,
+                }));
+            }
+        }
     }
 }
 
@@ -226,6 +292,7 @@ pub fn run_remote_desktop_gui(
     let manual_reconnect_flag = Arc::new(AtomicBool::new(false));
     let status_text = Arc::new(Mutex::new("正在连接...".to_string()));
     let remote_host_os = Arc::new(Mutex::new(PlatformOs::Unknown));
+    let remote_input_proto_ver = Arc::new(AtomicU8::new(0));
     let shared_notice: Arc<Mutex<Option<(String, Instant)>>> = Arc::new(Mutex::new(None));
     let live_fps = Arc::new(AtomicU32::new(0));
     let clipboard_state = ClipboardState::shared();
@@ -342,6 +409,7 @@ pub fn run_remote_desktop_gui(
     let net_encoded = Arc::clone(&encoded_slot);
     let net_status = Arc::clone(&status_text);
     let net_host_os = Arc::clone(&remote_host_os);
+    let net_input_proto_ver = Arc::clone(&remote_input_proto_ver);
     let net_notice = Arc::clone(&shared_notice);
     let net_fps = Arc::clone(&live_fps);
     let net_clip = Arc::clone(&clipboard_state);
@@ -574,6 +642,7 @@ pub fn run_remote_desktop_gui(
                     net_dec_reset.store(true, Ordering::Relaxed);
                     net_host_locked.store(false, Ordering::Relaxed);
                     net_manual_reconnect.store(false, Ordering::Relaxed);
+                    net_input_proto_ver.store(0, Ordering::Relaxed);
                     net_auto_muted.store(false, Ordering::Relaxed);
                     net_effective_muted.store(
                         net_manual_muted.load(Ordering::Relaxed),
@@ -590,6 +659,7 @@ pub fn run_remote_desktop_gui(
                     let recv_timings = Arc::clone(&stage_timings);
                     let recv_status = Arc::clone(&net_status);
                     let recv_host_os = Arc::clone(&net_host_os);
+                    let recv_input_proto_ver = Arc::clone(&net_input_proto_ver);
                     let recv_host_locked = Arc::clone(&net_host_locked);
                     let recv_notice = Arc::clone(&net_notice);
                     let recv_clip = Arc::clone(&net_clip);
@@ -620,6 +690,7 @@ pub fn run_remote_desktop_gui(
                                     monitor_index,
                                     monitor_count,
                                     host_os,
+                                    input_protocol_version,
                                     ..
                                 } => {
                                     if let Ok(mut t) = recv_timings.lock()
@@ -632,6 +703,8 @@ pub fn run_remote_desktop_gui(
                                     {
                                         *os_slot = host_os;
                                     }
+                                    recv_input_proto_ver
+                                        .store(input_protocol_version, Ordering::Relaxed);
                                     info!(
                                         width,
                                         height,
@@ -640,6 +713,7 @@ pub fn run_remote_desktop_gui(
                                         monitor_index,
                                         monitor_count,
                                         ?host_os,
+                                        input_protocol_version,
                                         "stream info updated"
                                     );
                                     if let Ok(mut m) = recv_mon.lock() {
@@ -1044,6 +1118,7 @@ pub fn run_remote_desktop_gui(
         manual_reconnect_flag,
         status_text,
         remote_host_os,
+        remote_input_proto_ver,
         shared_notice,
         live_fps,
         app_epoch,
@@ -1357,6 +1432,7 @@ struct ViewerApp {
     manual_reconnect_flag: Arc<AtomicBool>,
     status_text: Arc<Mutex<String>>,
     remote_host_os: Arc<Mutex<PlatformOs>>,
+    remote_input_proto_ver: Arc<AtomicU8>,
     shared_notice: Arc<Mutex<Option<(String, Instant)>>>,
     live_fps: Arc<AtomicU32>,
     app_epoch: Instant,
@@ -1383,6 +1459,15 @@ struct ViewerApp {
 }
 
 impl ViewerApp {
+    fn supports_scancode_v2(&self) -> bool {
+        self.remote_input_proto_ver.load(Ordering::Relaxed) >= INPUT_PROTOCOL_V2_SCANCODE
+    }
+
+    fn release_all_inputs(&mut self) {
+        let supports_v2 = self.supports_scancode_v2();
+        self.input_state.release_all(&self.prio_tx, supports_v2);
+    }
+
     fn current_host_os(&mut self) -> PlatformOs {
         let host_os = self
             .remote_host_os
@@ -1390,7 +1475,7 @@ impl ViewerApp {
             .map(|os| *os)
             .unwrap_or(PlatformOs::Unknown);
         if host_os != self.last_host_os {
-            self.input_state.release_all(&self.prio_tx);
+            self.release_all_inputs();
             self.last_host_os = host_os;
         }
         host_os
@@ -1543,7 +1628,7 @@ impl ViewerApp {
 
     fn handle_hotkey(&mut self, code: WinitKeyCode, event_loop: &ActiveEventLoop) {
         if code == WinitKeyCode::Escape {
-            self.input_state.release_all(&self.prio_tx);
+            self.release_all_inputs();
             self.stop_flag.store(true, Ordering::Relaxed);
             event_loop.exit();
             return;
@@ -1615,7 +1700,7 @@ impl ViewerApp {
                 self.last_hotkey_time = Instant::now();
             }
             WinitKeyCode::KeyK => {
-                self.input_state.release_all(&self.prio_tx);
+                self.release_all_inputs();
                 self.keymap_mode = self.keymap_mode.toggle();
                 let host_os = self.current_host_os();
                 info!(
@@ -1630,7 +1715,7 @@ impl ViewerApp {
             WinitKeyCode::KeyV => {
                 self.view_only = !self.view_only;
                 if self.view_only {
-                    self.input_state.release_all(&self.prio_tx);
+                    self.release_all_inputs();
                 }
                 info!(view_only = self.view_only, "toggled view-only mode");
                 self.flash_notice = Some((
@@ -1831,11 +1916,45 @@ impl ViewerApp {
             }
             return;
         }
-        let Some(base_code) = map_winit_key(phys) else {
+        let mapper = self.current_mapper();
+        let fallback_code = map_winit_key(phys).map(|k| mapper.map_key(k));
+        if self.supports_scancode_v2()
+            && let Some(raw_hid) = map_winit_to_hid(phys)
+        {
+            let remote_hid = mapper.map_hid(raw_hid);
+            if pressed {
+                if !self.is_focused || self.view_only {
+                    return;
+                }
+                // 普通键允许按住自动连发（方向键/退格等），修饰键抑制重复按下
+                if event.repeat && hid::is_modifier(remote_hid) {
+                    return;
+                }
+                self.input_state.pressed_remote_hids.insert(remote_hid);
+                let _ = self
+                    .prio_tx
+                    .try_send(ControlMessage::Input(InputEvent::PhysicalKey {
+                        hid: remote_hid,
+                        pressed: true,
+                        fallback: fallback_code,
+                    }));
+                self.mark_user_input();
+            } else if self.input_state.pressed_remote_hids.remove(&remote_hid) {
+                let _ = self
+                    .prio_tx
+                    .try_send(ControlMessage::Input(InputEvent::PhysicalKey {
+                        hid: remote_hid,
+                        pressed: false,
+                        fallback: fallback_code,
+                    }));
+                self.mark_user_input();
+            }
+            return;
+        }
+        // 兼容旧版 v0.1.6 被控端：自动回退为逻辑 KeyCode 事件
+        let Some(remote_code) = fallback_code else {
             return;
         };
-        let mapper = self.current_mapper();
-        let remote_code = mapper.map_key(base_code);
         if pressed {
             if !self.is_focused || self.view_only || event.repeat {
                 return;
@@ -1918,7 +2037,7 @@ impl ApplicationHandler for ViewerApp {
     ) {
         match event {
             WindowEvent::CloseRequested => {
-                self.input_state.release_all(&self.prio_tx);
+                self.release_all_inputs();
                 self.stop_flag.store(true, Ordering::Relaxed);
                 event_loop.exit();
             }
@@ -1933,8 +2052,18 @@ impl ApplicationHandler for ViewerApp {
                 self.is_focused = focused;
                 if !focused {
                     self.hotkey_mod_down = false;
-                    self.input_state.release_all(&self.prio_tx);
+                    self.release_all_inputs();
                 }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                let mapper = self.current_mapper();
+                let supports_v2 = self.supports_scancode_v2();
+                self.input_state.reconcile_modifiers(
+                    modifiers.state(),
+                    mapper,
+                    &self.prio_tx,
+                    supports_v2,
+                );
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_cursor_moved(position);
@@ -1962,7 +2091,7 @@ impl ApplicationHandler for ViewerApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.stop_flag.load(Ordering::Relaxed) {
-            self.input_state.release_all(&self.prio_tx);
+            self.release_all_inputs();
             event_loop.exit();
             return;
         }
@@ -1994,6 +2123,116 @@ impl ApplicationHandler for ViewerApp {
 
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + self.poll_interval));
     }
+}
+
+/// 将 `winit::keyboard::KeyCode` 映射为标准 USB HID Usage Page 0x07 物理键码。
+fn map_winit_to_hid(key: WinitKeyCode) -> Option<u16> {
+    Some(match key {
+        WinitKeyCode::KeyA => 0x04,
+        WinitKeyCode::KeyB => 0x05,
+        WinitKeyCode::KeyC => 0x06,
+        WinitKeyCode::KeyD => 0x07,
+        WinitKeyCode::KeyE => 0x08,
+        WinitKeyCode::KeyF => 0x09,
+        WinitKeyCode::KeyG => 0x0A,
+        WinitKeyCode::KeyH => 0x0B,
+        WinitKeyCode::KeyI => 0x0C,
+        WinitKeyCode::KeyJ => 0x0D,
+        WinitKeyCode::KeyK => 0x0E,
+        WinitKeyCode::KeyL => 0x0F,
+        WinitKeyCode::KeyM => 0x10,
+        WinitKeyCode::KeyN => 0x11,
+        WinitKeyCode::KeyO => 0x12,
+        WinitKeyCode::KeyP => 0x13,
+        WinitKeyCode::KeyQ => 0x14,
+        WinitKeyCode::KeyR => 0x15,
+        WinitKeyCode::KeyS => 0x16,
+        WinitKeyCode::KeyT => 0x17,
+        WinitKeyCode::KeyU => 0x18,
+        WinitKeyCode::KeyV => 0x19,
+        WinitKeyCode::KeyW => 0x1A,
+        WinitKeyCode::KeyX => 0x1B,
+        WinitKeyCode::KeyY => 0x1C,
+        WinitKeyCode::KeyZ => 0x1D,
+        WinitKeyCode::Digit1 => 0x1E,
+        WinitKeyCode::Digit2 => 0x1F,
+        WinitKeyCode::Digit3 => 0x20,
+        WinitKeyCode::Digit4 => 0x21,
+        WinitKeyCode::Digit5 => 0x22,
+        WinitKeyCode::Digit6 => 0x23,
+        WinitKeyCode::Digit7 => 0x24,
+        WinitKeyCode::Digit8 => 0x25,
+        WinitKeyCode::Digit9 => 0x26,
+        WinitKeyCode::Digit0 => 0x27,
+        WinitKeyCode::Enter => 0x28,
+        WinitKeyCode::Escape => 0x29,
+        WinitKeyCode::Backspace => 0x2A,
+        WinitKeyCode::Tab => 0x2B,
+        WinitKeyCode::Space => 0x2C,
+        WinitKeyCode::Minus => 0x2D,
+        WinitKeyCode::Equal => 0x2E,
+        WinitKeyCode::BracketLeft => 0x2F,
+        WinitKeyCode::BracketRight => 0x30,
+        WinitKeyCode::Backslash => 0x31,
+        WinitKeyCode::Semicolon => 0x33,
+        WinitKeyCode::Quote => 0x34,
+        WinitKeyCode::Backquote => 0x35,
+        WinitKeyCode::Comma => 0x36,
+        WinitKeyCode::Period => 0x37,
+        WinitKeyCode::Slash => 0x38,
+        WinitKeyCode::CapsLock => 0x39,
+        WinitKeyCode::F1 => 0x3A,
+        WinitKeyCode::F2 => 0x3B,
+        WinitKeyCode::F3 => 0x3C,
+        WinitKeyCode::F4 => 0x3D,
+        WinitKeyCode::F5 => 0x3E,
+        WinitKeyCode::F6 => 0x3F,
+        WinitKeyCode::F7 => 0x40,
+        WinitKeyCode::F8 => 0x41,
+        WinitKeyCode::F9 => 0x42,
+        WinitKeyCode::F10 => 0x43,
+        WinitKeyCode::F11 => 0x44,
+        WinitKeyCode::F12 => 0x45,
+        WinitKeyCode::PrintScreen => 0x46,
+        WinitKeyCode::ScrollLock => 0x47,
+        WinitKeyCode::Pause => 0x48,
+        WinitKeyCode::Insert => 0x49,
+        WinitKeyCode::Home => 0x4A,
+        WinitKeyCode::PageUp => 0x4B,
+        WinitKeyCode::Delete => 0x4C,
+        WinitKeyCode::End => 0x4D,
+        WinitKeyCode::PageDown => 0x4E,
+        WinitKeyCode::ArrowRight => 0x4F,
+        WinitKeyCode::ArrowLeft => 0x50,
+        WinitKeyCode::ArrowDown => 0x51,
+        WinitKeyCode::ArrowUp => 0x52,
+        WinitKeyCode::NumLock => 0x53,
+        WinitKeyCode::NumpadDivide => 0x54,
+        WinitKeyCode::NumpadMultiply => 0x55,
+        WinitKeyCode::NumpadSubtract => 0x56,
+        WinitKeyCode::NumpadAdd => 0x57,
+        WinitKeyCode::NumpadEnter => 0x58,
+        WinitKeyCode::Numpad1 => 0x59,
+        WinitKeyCode::Numpad2 => 0x5A,
+        WinitKeyCode::Numpad3 => 0x5B,
+        WinitKeyCode::Numpad4 => 0x5C,
+        WinitKeyCode::Numpad5 => 0x5D,
+        WinitKeyCode::Numpad6 => 0x5E,
+        WinitKeyCode::Numpad7 => 0x5F,
+        WinitKeyCode::Numpad8 => 0x60,
+        WinitKeyCode::Numpad9 => 0x61,
+        WinitKeyCode::Numpad0 => 0x62,
+        WinitKeyCode::NumpadDecimal => 0x63,
+        WinitKeyCode::ControlLeft => hid::CONTROL_LEFT,
+        WinitKeyCode::ShiftLeft => hid::SHIFT_LEFT,
+        WinitKeyCode::AltLeft => hid::ALT_LEFT,
+        WinitKeyCode::SuperLeft => hid::SUPER_LEFT,
+        WinitKeyCode::ControlRight => hid::CONTROL_RIGHT,
+        WinitKeyCode::ShiftRight => hid::SHIFT_RIGHT,
+        WinitKeyCode::AltRight => hid::ALT_RIGHT,
+        WinitKeyCode::SuperRight => hid::SUPER_RIGHT,
+        _ => return None,
+    })
 }
 
 fn map_winit_key(key: WinitKeyCode) -> Option<KeyCode> {
@@ -2061,6 +2300,12 @@ fn map_winit_key(key: WinitKeyCode) -> Option<KeyCode> {
         WinitKeyCode::PageUp => KeyCode::PageUp,
         WinitKeyCode::PageDown => KeyCode::PageDown,
         WinitKeyCode::Delete => KeyCode::Delete,
+        WinitKeyCode::Insert => KeyCode::Insert,
+        WinitKeyCode::CapsLock => KeyCode::CapsLock,
+        WinitKeyCode::PrintScreen => KeyCode::PrintScreen,
+        WinitKeyCode::Pause => KeyCode::Pause,
+        WinitKeyCode::NumLock => KeyCode::NumLock,
+        WinitKeyCode::ScrollLock => KeyCode::ScrollLock,
         WinitKeyCode::ShiftLeft | WinitKeyCode::ShiftRight => KeyCode::Shift,
         WinitKeyCode::ControlLeft | WinitKeyCode::ControlRight => KeyCode::Control,
         WinitKeyCode::AltLeft | WinitKeyCode::AltRight => KeyCode::Alt,
