@@ -26,14 +26,14 @@ on:
           - relay
           - macos-bench
       macos_runner:
-        description: '手动触发时覆盖 macOS Runner 标签（默认 macos-15-intel）'
+        description: '手动触发时覆盖 macOS Runner 标签（默认 macos-15-intel，macos-latest 即 macOS 26）'
         required: false
         default: 'macos-15-intel'
         type: choice
         options:
           - macos-15-intel
           - macos-15
-          - macos-26
+          - macos-latest
 
 permissions:
   contents: read
@@ -73,9 +73,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            echo "macos=true" >> "$GITHUB_OUTPUT"
-            echo "relay=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "rust=true"
+              echo "macos=true"
+              echo "relay=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -115,9 +117,11 @@ jobs:
             fi
           fi
 
-          echo "rust=$RUST_CHANGED" >> "$GITHUB_OUTPUT"
-          echo "macos=$MACOS_CHANGED" >> "$GITHUB_OUTPUT"
-          echo "relay=$RELAY_CHANGED" >> "$GITHUB_OUTPUT"
+          {
+            echo "rust=$RUST_CHANGED"
+            echo "macos=$MACOS_CHANGED"
+            echo "relay=$RELAY_CHANGED"
+          } >> "$GITHUB_OUTPUT"
 
   rust-check:
     name: Rust Test & Clippy (Linux)
@@ -191,7 +195,7 @@ jobs:
         runner:
           - macos-15-intel
           - macos-15
-          - macos-26
+          - macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v6
