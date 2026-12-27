@@ -315,7 +315,7 @@ mod win_impl {
             if module.is_null() {
                 return Err("无法加载系统 sas.dll".to_string());
             }
-            let proc = GetProcAddress(module, b"SendSAS\0".as_ptr());
+            let proc = GetProcAddress(module, c"SendSAS".as_ptr().cast::<u8>());
             if proc.is_null() {
                 let _ = FreeLibrary(module);
                 return Err("sas.dll 中未找到 SendSAS 导出函数".to_string());

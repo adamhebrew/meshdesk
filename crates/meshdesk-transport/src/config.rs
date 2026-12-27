@@ -191,25 +191,20 @@ pub fn user_data_dir() -> PathBuf {
 
 /// 判断当前进程是否运行在系统级服务模式（如 Windows LocalSystem 服务 / 控制台会话代理）。
 pub fn is_system_service_mode() -> bool {
-    if std::env::var("MESHDESK_SYSTEM_MODE")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-    {
-        return true;
-    }
+    let env_enabled = std::env::var("MESHDESK_SYSTEM_MODE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     #[cfg(target_os = "windows")]
     {
-        if std::env::var("USERNAME")
-            .is_ok_and(|u| u.eq_ignore_ascii_case("SYSTEM") || u.ends_with('$'))
-        {
-            return true;
-        }
-        if std::env::var("APPDATA")
-            .is_ok_and(|p| p.to_ascii_lowercase().contains(r"\systemprofile\"))
-        {
-            return true;
-        }
+        env_enabled
+            || std::env::var("USERNAME")
+                .is_ok_and(|u| u.eq_ignore_ascii_case("SYSTEM") || u.ends_with('$'))
+            || std::env::var("APPDATA")
+                .is_ok_and(|p| p.to_ascii_lowercase().contains(r"\systemprofile\"))
     }
-    false
+    #[cfg(not(target_os = "windows"))]
+    {
+        env_enabled
+    }
 }
 
 /// 返回操作系统标准的 MeshDesk 可写数据目录：
