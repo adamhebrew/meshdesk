@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""生成单文件自包含的 deploy/relay/docker-compose.yml。
+"""生成单文件自包含的 deploy/relay/docker-compose.yml（纯中继 + 443 隐蔽伪装反代）。
 
-在 Linux 服务器上只需拉取这一个 docker-compose.yml，即可通过
-`docker compose up -d --build` 直接在本地构建并运行 meshdesk-relay 容器
-（内置 iroh-relay 1.7.0 与 B/S 中文管理控制台，无需解压压缩包、无需登录私有仓库）。
+特性：
+- 彻底去除 Web 管理后台、Python 运行时、8080/3340/7842-udp 暴露面
+- 对外仅暴露 TCP 80（ACME）与 TCP 443（TLS 1.3 + 普通静态站点伪装）
+- 仅将带 `Upgrade: websocket` 的 `/relay` 与 `/ping` `/generate_204` 透传至容器内网 `meshdesk-relay:3340`
 """
 
 from __future__ import annotations
@@ -17,17 +18,11 @@ from pathlib import Path
 RELAY_DIR = Path(__file__).resolve().parent
 OUTPUT_PATH = RELAY_DIR / "docker-compose.yml"
 
-EMBEDDED_FILES = [
-    ("entrypoint.sh", "usr/local/bin/entrypoint.sh", 0o755),
-    ("admin_server.py", "usr/local/bin/admin_server.py", 0o755),
-    ("admin_ui/index.html", "app/admin_ui/index.html", 0o644),
-]
 
-
-def build_payload_b64() -> str:
+def build_tar_b64(entries: list[tuple[str, str, int]]) -> str:
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-        for rel_src, arcname, mode in EMBEDDED_FILES:
+        for rel_src, arcname, mode in entries:
             src = RELAY_DIR / rel_src
             data = src.read_bytes()
             info = tarfile.TarInfo(name=arcname)
@@ -52,77 +47,68 @@ def format_b64_chunks(b64: str, width: int = 76) -> str:
     return "\n".join(lines)
 
 
-def render_compose(b64: str) -> str:
-    assert "$" not in b64, "base64 payload must not contain '$'"
-    chunks = format_b64_chunks(b64)
-    return f"""# MeshDesk Linux 中继服务器 · 单文件自包含 Docker Compose 部署配置
+def render_compose(relay_b64: str, proxy_b64: str) -> str:
+    assert "$" not in relay_b64 and "$" not in proxy_b64
+    relay_chunks = format_b64_chunks(relay_b64)
+    proxy_chunks = format_b64_chunks(proxy_b64)
+    return f"""# MeshDesk Linux 纯中继服务器 · 443 隐蔽反代单文件部署配置
 #
-# 使用方式（Linux 服务器只需下载本文件，无需额外脚本或解压部署包）：
-#   1. 编辑下方 environment，或在同目录新建 .env 文件覆盖配置
+# 安全与抗企业 DPI 设计：
+#   - 零 Web 管理台、零 Python 运行时、零 8080/3340/7842-udp 暴露面
+#   - 对外仅开放 TCP 80（ACME 证书校验）与 TCP 443（TLS 1.3）
+#   - 根路径 / 与非 WebSocket 探测请求返回中性静态页并剥离 Server 头
+#   - 仅透传合法 WebSocket Upgrade (/relay) 与连通性探针 (/ping, /generate_204) 至内网纯中继
+#
+# 使用方式（Linux 服务器只需下载本文件）：
+#   1. 在同目录创建 .env，填入中性域名 RELAY_DOMAIN（如 sync.example.com）与 RELAY_EMAIL
 #   2. 一键构建并后台启动：
 #        docker compose up -d --build
-#   3. 查看发布地址与 B/S 管理台随机登录口令：
-#        docker compose logs -f meshdesk-relay
+#   3. 端侧在 MeshDesk「设置 -> 网络与安全」填写 https://<你的域名>
 
 services:
   meshdesk-relay:
     container_name: meshdesk-relay
     image: meshdesk-relay:local
     restart: unless-stopped
-    # 严格限制容器资源占用：默认 256MB 内存（禁 swap）、1 核 CPU、128 进程数、32MB /tmp 与 30MB 日志上限
-    mem_limit: ${{RELAY_MEM_LIMIT:-256m}}
-    memswap_limit: ${{RELAY_MEM_LIMIT:-256m}}
+    mem_limit: ${{RELAY_MEM_LIMIT:-192m}}
+    memswap_limit: ${{RELAY_MEM_LIMIT:-192m}}
     cpus: ${{RELAY_CPU_LIMIT:-1.0}}
-    pids_limit: 128
+    pids_limit: 64
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=32m
+      - /tmp:rw,noexec,nosuid,size=16m
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+    expose:
+      - "3340"
     healthcheck:
-      test: ["CMD", "python3", "/usr/local/bin/admin_server.py", "--healthcheck"]
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3340 && printf 'GET /generate_204 HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q 204"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 15s
+      start_period: 10s
     env_file:
       - path: .env
         required: false
     environment:
-      # tls（生产推荐，需配置 RELAY_DOMAIN 自动签发 443 证书）或 dev（无域名时用公网 IP:3340 快速联调）
-      RELAY_MODE: ${{RELAY_MODE:-tls}}
-      RELAY_DOMAIN: ${{RELAY_DOMAIN:-}}
-      RELAY_EMAIL: ${{RELAY_EMAIL:-admin@localhost}}
-      RELAY_PUBLIC_IP: ${{RELAY_PUBLIC_IP:-<YOUR_VPS_IP>}}
-      # 逗号分隔的节点 ID 白名单（可留空，启动后在 B/S 管理台在线添加）
       RELAY_ALLOWLIST: ${{RELAY_ALLOWLIST:-}}
-      # B/S 中文 Web 管理台开关、端口与登录口令（口令留空将自动生成并打印在启动日志中）
-      RELAY_ADMIN_ENABLE: ${{RELAY_ADMIN_ENABLE:-true}}
-      RELAY_ADMIN_PORT: ${{RELAY_ADMIN_PORT:-8080}}
-      RELAY_ADMIN_TOKEN: ${{RELAY_ADMIN_TOKEN:-}}
-      # 限制 iroh-relay 异步工作线程数，防止多核机器空耗内存与 CPU
       TOKIO_WORKER_THREADS: ${{TOKIO_WORKER_THREADS:-2}}
-    ports:
-      - "80:8081"
-      - "443:8443"
-      - "7842:7842/udp"
-      - "3340:3340"
-      - "${{RELAY_ADMIN_BIND_HOST:-0.0.0.0}}:${{RELAY_ADMIN_PORT:-8080}}:${{RELAY_ADMIN_PORT:-8080}}"
     volumes:
-      - ./certs:/app/certs
       - ./data:/app/data
-      # 如需以只读方式完全接管静态配置，可取消下面注释（将禁用 B/S 在线保存）：
+      # 如需以只读方式完全接管静态配置，可取消下面注释：
       # - ./relay.toml:/app/relay.toml:ro
+    networks:
+      - relay-internal
     build:
       context: .
       dockerfile_inline: |
-        # 自动生成的自包含多阶段构建（请勿手工编辑下方内嵌载荷；修改源码后运行 build_standalone_compose.py 重新生成）
+        # 自动生成的纯中继镜像（修改源码后运行 build_standalone_compose.py 重新生成）
         FROM rust:1.91-bookworm AS builder
 
         RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /out \\
@@ -130,40 +116,85 @@ services:
 
         FROM debian:bookworm-slim
 
-        ENV PYTHONDONTWRITEBYTECODE=1 \\
-            PYTHONUNBUFFERED=1 \\
-            TOKIO_WORKER_THREADS=2
+        ENV TOKIO_WORKER_THREADS=2
 
         RUN apt-get update \\
-            && apt-get install -y --no-install-recommends ca-certificates python3 \\
+            && apt-get install -y --no-install-recommends ca-certificates \\
             && rm -rf /var/lib/apt/lists/* \\
             && useradd --system --no-create-home --shell /usr/sbin/nologin relay \\
-            && mkdir -p /app /app/certs /app/data /app/admin_ui \\
+            && mkdir -p /app /app/data \\
             && chown -R relay:relay /app
 
         COPY --from=builder /out/bin/iroh-relay /usr/local/bin/iroh-relay
 
         RUN printf '%s' \\
-{chunks}
+{relay_chunks}
           | base64 -d | tar -xz -C / \\
-          && chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/admin_server.py \\
-          && chown -R relay:relay /app/admin_ui
+          && chmod +x /usr/local/bin/entrypoint.sh
 
         WORKDIR /app
         USER relay
-
-        # 8081: ACME HTTP (宿主机 80), 8443: HTTPS TLS 中继 (宿主机 443), 7842/udp: QUIC 地址发现, 3340: 开发模式 HTTP 中继, 8080: B/S 管理台
-        EXPOSE 8081 8443 7842/udp 3340 8080
-
+        EXPOSE 3340
         ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+  meshdesk-proxy:
+    container_name: meshdesk-proxy
+    image: meshdesk-proxy:local
+    restart: unless-stopped
+    depends_on:
+      meshdesk-relay:
+        condition: service_healthy
+    mem_limit: 96m
+    memswap_limit: 96m
+    cpus: 0.5
+    pids_limit: 64
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      RELAY_DOMAIN: ${{RELAY_DOMAIN:-:443}}
+      RELAY_EMAIL: ${{RELAY_EMAIL:-admin@localhost}}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./caddy_data:/data
+      - ./caddy_config:/config
+    networks:
+      - relay-internal
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM caddy:2.9-alpine
+        RUN printf '%s' \\
+{proxy_chunks}
+          | base64 -d | tar -xz -C /
+
+networks:
+  relay-internal:
+    driver: bridge
 """
 
 
 def main() -> None:
-    b64 = build_payload_b64()
-    content = render_compose(b64)
+    relay_b64 = build_tar_b64([("entrypoint.sh", "usr/local/bin/entrypoint.sh", 0o755)])
+    proxy_b64 = build_tar_b64([("Caddyfile", "etc/caddy/Caddyfile", 0o644)])
+    content = render_compose(relay_b64, proxy_b64)
     OUTPUT_PATH.write_text(content, encoding="utf-8")
-    print(f"Generated {OUTPUT_PATH} ({len(content)} bytes, payload {len(b64)} base64 chars)")
+    print(
+        f"Generated {OUTPUT_PATH} ({len(content)} bytes, relay={len(relay_b64)}b64, proxy={len(proxy_b64)}b64)"
+    )
 
 
 if __name__ == "__main__":

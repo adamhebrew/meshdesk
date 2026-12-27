@@ -20,14 +20,16 @@ use meshdesk_media::{
     input::InputInjector,
 };
 use meshdesk_proto::{
-    ALPN, ALPN_AUDIO, ALPN_FILE, AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest,
-    AudioStartResponse, ControlMessage, Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE,
-    FileRequest, FileResponse, INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES,
-    MAX_FILE_PATH_DEPTH, PlatformOs, RemoteDisplayModeInfo, RemoteFileEntry, read_frame,
-    sanitize_relative_path, write_audio_frame, write_frame,
+    ALPN, ALPN_AUDIO, ALPN_AUDIO_LEGACY, ALPN_FILE, ALPN_FILE_LEGACY, ALPN_LEGACY,
+    AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest, AudioStartResponse, ControlMessage,
+    Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE, FileRequest, FileResponse,
+    INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES, MAX_FILE_PATH_DEPTH, PlatformOs,
+    RemoteDisplayModeInfo, RemoteFileEntry, read_frame, sanitize_relative_path, write_audio_frame,
+    write_frame,
 };
 use meshdesk_transport::{
     format_ticket,
+    identity::short_node_code,
     path::{ActivePathKind, inspect_active_path},
     storage::{StorageGovernance, StoragePolicy},
 };
@@ -62,9 +64,12 @@ pub fn spawn_host_router(endpoint: Endpoint, cfg: Arc<RwLock<HostRuntimeConfig>>
     let audio_handler = AudioHandler { gate };
 
     Router::builder(endpoint)
-        .accept(ALPN, session_handler)
-        .accept(ALPN_FILE, file_handler)
-        .accept(ALPN_AUDIO, audio_handler)
+        .accept(ALPN, session_handler.clone())
+        .accept(ALPN_LEGACY, session_handler)
+        .accept(ALPN_FILE, file_handler.clone())
+        .accept(ALPN_FILE_LEGACY, file_handler)
+        .accept(ALPN_AUDIO, audio_handler.clone())
+        .accept(ALPN_AUDIO_LEGACY, audio_handler)
         .spawn()
 }
 
@@ -84,6 +89,7 @@ pub fn print_host_banner(
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+    println!("Node Code   : {}", short_node_code(&endpoint_id.to_string()));
     println!("Endpoint ID : {endpoint_id}");
     if let Some(relay) = relay_url {
         println!("Custom Relay: {relay}");
@@ -207,6 +213,10 @@ struct SessionHandler {
 impl ProtocolHandler for SessionHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let peer_id = connection.remote_id();
+        if let Err(denial) = self.gate.check_peer(peer_id) {
+            warn!(%peer_id, reason = denial.message(), "rejected unauthorized peer at session accept");
+            return Err(permission_denied(&denial));
+        }
         let initial_path = inspect_active_path(&connection);
         info!(%peer_id, path = %initial_path, "remote peer connected to local host service");
 
@@ -292,6 +302,7 @@ impl ProtocolHandler for SessionHandler {
                     bitrate_kbps,
                     monitor_index,
                     access_token,
+                    color_bt709_full,
                 } => {
                     if let Some(active) = &pipeline {
                         active.request_keyframe();
@@ -352,6 +363,7 @@ impl ProtocolHandler for SessionHandler {
                         monitor_index,
                         default_monitor: snap.default_monitor,
                         default_bitrate_kbps: snap.default_bitrate_kbps,
+                        color_bt709_full,
                     }) {
                         Ok(l) => l,
                         Err(err) => {
@@ -372,10 +384,13 @@ impl ProtocolHandler for SessionHandler {
                         mon_count = layout.monitor_count,
                         screen_w = layout.screen_width,
                         screen_h = layout.screen_height,
+                        capture_w = layout.capture_width,
+                        capture_h = layout.capture_height,
                         enc_w = layout.enc_width,
                         enc_h = layout.enc_height,
                         fps = layout.fps,
                         bitrate_kbps = layout.bitrate_kbps,
+                        color_space = ?layout.color_space,
                         "starting adaptive screen stream"
                     );
 
@@ -396,6 +411,8 @@ impl ProtocolHandler for SessionHandler {
                             codec: "h264".to_string(),
                             screen_width: layout.screen_width,
                             screen_height: layout.screen_height,
+                            capture_width: layout.capture_width,
+                            capture_height: layout.capture_height,
                             monitor_index: layout.monitor_index,
                             monitor_count: layout.monitor_count,
                             host_os: PlatformOs::current(),
@@ -426,6 +443,7 @@ impl ProtocolHandler for SessionHandler {
                                 while let Ok(cmd) = rx.recv() {
                                     match cmd {
                                         InputCommand::Event(ev) => {
+                                            let _ = meshdesk_media::power::attach_thread_to_active_input_desktop();
                                             if let Err(err) = injector.apply(ev) {
                                                 debug!(%err, "input event apply error");
                                             }
@@ -468,7 +486,7 @@ impl ProtocolHandler for SessionHandler {
                     encode_max_width,
                     request_host_mode_match,
                 } => {
-                    if let Some(active) = &pipeline {
+                    if let Some(active) = pipeline.as_mut() {
                         active.apply_viewport(
                             logical_width,
                             logical_height,
@@ -494,6 +512,14 @@ impl ProtocolHandler for SessionHandler {
                     meshdesk_media::power::wake_display_now();
                     if let Some(active) = &pipeline {
                         active.request_wake();
+                    }
+                }
+                ControlMessage::SendSas => {
+                    if pipeline.is_some() && input_tx.is_some() {
+                        info!(%peer_id, "SendSAS (Ctrl+Alt+Del) requested by client");
+                        if let Err(err) = meshdesk_media::power::send_secure_attention_sequence() {
+                            warn!(%peer_id, %err, "SendSAS failed");
+                        }
                     }
                 }
                 ControlMessage::ClipboardText { text } => {

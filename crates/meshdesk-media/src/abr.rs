@@ -1,17 +1,35 @@
+/// 按编码分辨率与帧率推荐目标码率（kbps）：
+/// - 直连（Direct）：720p ~3.5 Mbps，1080p ~6.4 Mbps，2K (2560×1440) ~11.4 Mbps，4K ~16 Mbps；
+/// - 中继（Relay）：平滑缩放并封顶在 5.5 Mbps，兼顾高清文字清晰度与中继带宽成本。
+pub fn recommended_bitrate_kbps(width: usize, height: usize, fps: u8, direct: bool) -> u32 {
+    let pixels = (width.max(320) as u64).saturating_mul(height.max(180) as u64);
+    let base_30fps = (pixels as f64) * 0.0031;
+    let fps_scale = ((fps.clamp(10, 60) as f64) / 30.0).clamp(0.75, 1.35);
+    let raw = (base_30fps * fps_scale).round() as u32;
+    if direct {
+        raw.clamp(2000, 16_000)
+    } else {
+        raw.clamp(1500, 5500)
+    }
+}
+
 /// 自适应码率与帧率控制器（ABR，流畅度优先策略）：
 /// - 弱网拥塞时优先大幅下调码率以维持高帧率与键鼠交互流畅度，仅当码率已逼近下限时才降帧率；
 /// - 区分直连（DIRECT）与中继（RELAY）RTT 基线，配合迟滞与冷却窗口消除编码器频繁重建震荡；
+/// - 支持随编码分辨率动态联动目标码率上限（BPP 缩放），避免 2K/4K 画面被固定低码率压糊；
 /// - 静止桌面跳帧导致 `decoded_fps` 偏低时不再阻断网络恢复后的码率回升；
 /// - 正确处理客户端重连后的 `dropped_frames` 计数器归零。
 #[derive(Debug, Clone)]
 pub struct AdaptiveController {
     min_bitrate_kbps: u32,
+    user_initial_bitrate_kbps: u32,
     max_direct_bitrate_kbps: u32,
     max_relay_bitrate_kbps: u32,
     min_fps: u8,
     max_fps: u8,
     current_bitrate_kbps: u32,
     current_fps: u8,
+    last_direct: bool,
     last_dropped: u64,
     clean_streak: u8,
     ticks_since_reconfigure: u8,
@@ -29,15 +47,17 @@ impl AdaptiveController {
     pub fn new(initial_bitrate_kbps: u32, max_fps: u8) -> Self {
         let max_fps = max_fps.clamp(5, 60);
         let max_direct = initial_bitrate_kbps.clamp(800, 16_000);
-        let max_relay = max_direct.clamp(800, 2500);
+        let max_relay = max_direct.clamp(800, 5500);
         Self {
             min_bitrate_kbps: 600,
+            user_initial_bitrate_kbps: max_direct,
             max_direct_bitrate_kbps: max_direct,
             max_relay_bitrate_kbps: max_relay,
             min_fps: max_fps.min(15),
             max_fps,
             current_bitrate_kbps: max_direct,
             current_fps: max_fps,
+            last_direct: true,
             last_dropped: 0,
             clean_streak: 0,
             ticks_since_reconfigure: 2,
@@ -52,6 +72,54 @@ impl AdaptiveController {
         self.current_fps
     }
 
+    /// 当编码分辨率发生切换（初始建流、SetViewport、切屏）时，按像素量联动更新码率上限。
+    /// 若用户明确选择了低带宽档（< 4000 kbps），则尊重用户上限不自动拉高。
+    pub fn update_resolution(&mut self, width: usize, height: usize) -> Option<AbrDecision> {
+        let old_cap = if self.last_direct {
+            self.max_direct_bitrate_kbps
+        } else {
+            self.max_relay_bitrate_kbps
+        };
+        let (new_direct, new_relay) = if self.user_initial_bitrate_kbps < 4000 {
+            let cap = self.user_initial_bitrate_kbps.clamp(800, 5500);
+            (cap, cap)
+        } else {
+            (
+                recommended_bitrate_kbps(width, height, self.max_fps, true),
+                recommended_bitrate_kbps(width, height, self.max_fps, false),
+            )
+        };
+        self.max_direct_bitrate_kbps = new_direct;
+        self.max_relay_bitrate_kbps = new_relay;
+
+        let new_cap = if self.last_direct {
+            new_direct
+        } else {
+            new_relay
+        };
+        let old_bitrate = self.current_bitrate_kbps;
+        let congested = old_bitrate.saturating_mul(4) < old_cap.saturating_mul(3);
+        let next_bitrate = if congested {
+            old_bitrate.clamp(self.min_bitrate_kbps, new_cap)
+        } else {
+            new_cap.max(self.min_bitrate_kbps)
+        };
+        self.current_bitrate_kbps = next_bitrate;
+
+        let diff_ratio = (next_bitrate as i64 - old_bitrate as i64).unsigned_abs() as f32
+            / old_bitrate.max(1) as f32;
+        if diff_ratio >= 0.12 {
+            self.ticks_since_reconfigure = 0;
+            Some(AbrDecision {
+                bitrate_kbps: next_bitrate,
+                fps: self.current_fps,
+                should_reconfigure: true,
+            })
+        } else {
+            None
+        }
+    }
+
     /// 消费客户端发来的周期反馈，输出新的目标码率与帧率。
     pub fn on_feedback(
         &mut self,
@@ -63,6 +131,7 @@ impl AdaptiveController {
         // 若客户端重连导致累计丢帧计数回退，重置基线避免漏算
         let delta_drop = dropped_frames.saturating_sub(self.last_dropped);
         self.last_dropped = dropped_frames;
+        self.last_direct = direct;
         self.ticks_since_reconfigure = self.ticks_since_reconfigure.saturating_add(1);
 
         let (cap, severe_rtt, mild_rtt, clean_rtt) = if direct {
@@ -231,19 +300,42 @@ mod tests {
 
     #[test]
     fn relay_120ms_steady_rtt_does_not_collapse_or_oscillate() {
-        let mut abr = AdaptiveController::new(4000, 30);
+        let mut abr = AdaptiveController::new(8000, 30);
         let mut reconf_count = 0u32;
 
-        // 中继常态 120ms、零丢包：应稳定在 relay 上限 2500kbps / 30fps，不发生反复重建
+        // 中继常态 120ms、零丢包：应稳定在 relay 上限 5500kbps / 30fps，不发生反复重建
         for _ in 0..10 {
             let d = abr.on_feedback(120.0, 25, 0, false);
             if d.should_reconfigure {
                 reconf_count += 1;
             }
         }
-        assert_eq!(abr.current_bitrate_kbps(), 2500);
+        assert_eq!(abr.current_bitrate_kbps(), 5500);
         assert_eq!(abr.current_fps(), 30);
         assert!(reconf_count <= 1, "reconf_count={reconf_count}");
+    }
+
+    #[test]
+    fn recommended_bitrate_and_update_resolution_scale_with_pixels() {
+        let br_1080 = recommended_bitrate_kbps(1920, 1080, 30, true);
+        let br_2k = recommended_bitrate_kbps(2560, 1440, 30, true);
+        let br_4k = recommended_bitrate_kbps(3840, 2160, 30, true);
+        assert!((5500..=7500).contains(&br_1080), "1080p={br_1080}");
+        assert!((10_000..=13_000).contains(&br_2k), "2k={br_2k}");
+        assert_eq!(br_4k, 16_000);
+        assert_eq!(recommended_bitrate_kbps(3840, 2160, 30, false), 5500);
+
+        let mut abr = AdaptiveController::new(8000, 30);
+        let dec = abr
+            .update_resolution(2560, 1440)
+            .expect("2k should raise bitrate");
+        assert!(dec.should_reconfigure);
+        assert_eq!(dec.bitrate_kbps, br_2k);
+
+        // 低带宽模式不自动抬高码率
+        let mut low = AdaptiveController::new(2000, 24);
+        assert!(low.update_resolution(3840, 2160).is_none());
+        assert_eq!(low.current_bitrate_kbps(), 2000);
     }
 
     #[test]

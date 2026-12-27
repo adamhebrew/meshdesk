@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for self-hosted meshdesk-relay (iroh-relay + B/S Web Admin Console)
+# Multi-stage Dockerfile for pure stealth meshdesk-relay (iroh-relay only, no admin UI, no Python)
 FROM rust:1.91-bookworm AS builder
 
 RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /out \
@@ -6,31 +6,26 @@ RUN cargo install --locked iroh-relay --version 1.7.0 --features server --root /
 
 FROM debian:bookworm-slim
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    TOKIO_WORKER_THREADS=2
+ENV TOKIO_WORKER_THREADS=2
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates python3 \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --no-create-home --shell /usr/sbin/nologin relay \
-    && mkdir -p /app /app/certs /app/data /app/admin_ui \
+    && mkdir -p /app /app/data \
     && chown -R relay:relay /app
 
 COPY --from=builder /out/bin/iroh-relay /usr/local/bin/iroh-relay
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-COPY admin_server.py /usr/local/bin/admin_server.py
-COPY admin_ui/index.html /app/admin_ui/index.html
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/admin_server.py \
-    && chown -R relay:relay /app/admin_ui
+RUN chmod +x /usr/local/bin/entrypoint.sh
 
 WORKDIR /app
 USER relay
 
-# 8081: ACME HTTP (mapped from host 80), 8443: HTTPS TLS relay (mapped from host 443), 7842/udp: QUIC addr discovery, 3340: dev HTTP relay, 8080: B/S Web Admin Console
-EXPOSE 8081 8443 7842/udp 3340 8080
+# 仅在容器内网暴露 HTTP 中继端口 3340，由前置 443 伪装反代统一终结 TLS 1.3 并透传 WebSocket
+EXPOSE 3340
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["python3", "/usr/local/bin/admin_server.py", "--healthcheck"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3340 && printf 'GET /generate_204 HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q 204"]
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

@@ -1,35 +1,21 @@
-# iroh-relay 生产配置模板
-# 使用前请复制为 relay.toml，并替换域名、邮箱与节点白名单：
-#   cp relay.toml.example relay.toml
+# MeshDesk 纯中继服务器配置示例（配合前置 443 隐蔽反代使用）
+#
+# 说明：
+# - 对外仅由前置反代监听 TCP 443（TLS 1.3），关闭 8080 管理台、3340 裸端口与 7842/udp
+# - 本进程仅监听内网 0.0.0.0:3340，接收反代转发的 /relay WebSocket 流量
 
 enable_relay = true
-enable_quic_addr_discovery = true
-
-# HTTP 端口（用于 Let's Encrypt 自动签发/续期证书）
-http_bind_addr = "[::]:80"
-
-# 启用 Prometheus 指标（仅监听容器内或按需关闭）
+enable_quic_addr_discovery = false
+http_bind_addr = "0.0.0.0:3340"
 enable_metrics = false
 
-[tls]
-# 替换为指向你 VPS 公网 IP 的域名
-hostname = "relay.example.com"
-cert_mode = "LetsEncrypt"
-cert_dir = "/app/certs"
-contact = "admin@example.com"
-prod_tls = true
-https_bind_addr = "[::]:443"
-quic_bind_addr = "[::]:7842"
-
-# 访问控制：强烈建议上线后改为白名单，避免 VPS 带宽被第三方蹭用
-# 先在 Windows 被控端和 Mac 主控端各运行一次查看各自 EndpointId，然后填入下方：
-[access]
-allowlist = [
-    # "<windows-host-endpoint-id>",
-    # "<macos-client-endpoint-id>",
-]
-
-# 可选：单客户端中继限流（仅在打洞失败走中继时生效）
 [limits.client.rx]
-bytes_per_second = 10485760   # 10 MB/s
-max_burst_bytes = 20971520    # 20 MB
+bytes_per_second = 10485760
+max_burst_bytes = 20971520
+
+# 可选：强白名单模式（仅允许指定 Ed25519 EndpointId 节点通过本中继转发）
+# [access]
+# allowlist = [
+#     "替换为你的被控端_64位_EndpointId",
+#     "替换为你的主控端_64位_EndpointId",
+# ]

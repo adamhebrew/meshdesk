@@ -3,14 +3,31 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// 远控桌面控制与视频流 ALPN，在 QUIC TLS 握手阶段协商。
-pub const ALPN: &[u8] = b"/meshdesk/v1";
+/// 远控桌面控制与视频流中性 ALPN（在 QUIC TLS 握手阶段协商，避免明文暴露产品名）。
+pub const ALPN: &[u8] = b"/sync-media/v1";
 
-/// 独立文件传输协议 ALPN（与画面/输入彻底隔离，避免大文件阻塞桌面帧）。
-pub const ALPN_FILE: &[u8] = b"/meshdesk/file/v1";
+/// 独立文件传输中性 ALPN（与画面/输入彻底隔离，避免大文件阻塞桌面帧）。
+pub const ALPN_FILE: &[u8] = b"/sync-blob/v1";
 
-/// 独立实时音频流协议 ALPN（与视频/文件彻底隔离，避免关键帧或大文件引起音频卡顿）。
-pub const ALPN_AUDIO: &[u8] = b"/meshdesk/audio/v1";
+/// 独立实时音频流中性 ALPN（与视频/文件彻底隔离，避免关键帧或大文件引起音频卡顿）。
+pub const ALPN_AUDIO: &[u8] = b"/sync-stream/v1";
+
+/// 旧版兼容 ALPN（仅被控端双栈监听以平滑兼容旧客户端，客户端默认不再发送）。
+pub const ALPN_LEGACY: &[u8] = b"/meshdesk/v1";
+pub const ALPN_FILE_LEGACY: &[u8] = b"/meshdesk/file/v1";
+pub const ALPN_AUDIO_LEGACY: &[u8] = b"/meshdesk/audio/v1";
+
+/// 返回被控端需要声明接受的全部 ALPN 列表（新中性 ALPN + 旧版兼容 ALPN）。
+pub fn host_alpns() -> Vec<Vec<u8>> {
+    vec![
+        ALPN.to_vec(),
+        ALPN_FILE.to_vec(),
+        ALPN_AUDIO.to_vec(),
+        ALPN_LEGACY.to_vec(),
+        ALPN_FILE_LEGACY.to_vec(),
+        ALPN_AUDIO_LEGACY.to_vec(),
+    ]
+}
 
 /// 输入事件协议版本：0 = 仅旧版逻辑 KeyCode；1 = 支持 USB HID 物理扫描码、Text 回退与 ReleaseAll 防卡键。
 pub const INPUT_PROTOCOL_V2_SCANCODE: u8 = 1;
@@ -49,6 +66,8 @@ pub const VIDEO_HEADER_LEN: usize = 26;
 
 pub const CODEC_H264: u8 = 1;
 pub const FLAG_KEYFRAME: u8 = 1 << 0;
+/// 视频帧采用 BT.709 Full-Range (0..=255) 编码；未置位时兼容旧版 BT.601 Studio-Range。
+pub const FLAG_COLOR_BT709_FULL: u8 = 1 << 1;
 
 /// 恒定时间字节比较，用于校验会话访问口令，避免时序侧信道。
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -265,6 +284,9 @@ pub enum ControlMessage {
         /// 可选会话访问口令（当被控端启用 --access-token 时必填）
         #[serde(default)]
         access_token: Option<String>,
+        /// 客户端是否支持 BT.709 Full-Range 解码（向后兼容：旧版默认 false，保持 BT.601 Studio-Range）
+        #[serde(default)]
+        color_bt709_full: bool,
     },
     /// 访问口令校验失败或会话被拒绝
     AuthFailed { reason: String },
@@ -292,6 +314,11 @@ pub enum ControlMessage {
         /// 被控端当前活跃显示器支持的桌面分辨率列表（向后兼容，旧版默认为空）
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         available_modes: Vec<RemoteDisplayModeInfo>,
+        /// 被控端实际物理采图分辨率（HiDPI/Retina 下大于逻辑 screen_width/height；旧版默认 0 表示回退到逻辑宽高）
+        #[serde(default)]
+        capture_width: u16,
+        #[serde(default)]
+        capture_height: u16,
     },
     /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
     StreamFeedback {
@@ -306,6 +333,8 @@ pub enum ControlMessage {
     RequestKeyframe,
     /// 客户端请求唤醒被控端显示器并重建采图管线/补发关键帧
     WakeHost,
+    /// 客户端请求向 Windows 被控端注入安全注意序列 SAS（Ctrl+Alt+Del，需 LocalSystem 服务）
+    SendSas,
     /// 被控端上报当前桌面可用性状态（锁屏/安全桌面/恢复正常）
     HostStatus {
         state: HostDesktopState,
@@ -555,6 +584,10 @@ impl VideoFrameHeader {
         (self.flags & FLAG_KEYFRAME) != 0
     }
 
+    pub fn is_bt709_full(&self) -> bool {
+        (self.flags & FLAG_COLOR_BT709_FULL) != 0
+    }
+
     pub fn encode(&self) -> [u8; VIDEO_HEADER_LEN] {
         let mut buf = [0u8; VIDEO_HEADER_LEN];
         buf[0..8].copy_from_slice(&self.frame_id.to_be_bytes());
@@ -693,11 +726,15 @@ mod tests {
                 host_os,
                 input_protocol_version,
                 display_protocol_version,
+                capture_width,
+                capture_height,
                 ..
             } => {
                 assert_eq!(host_os, PlatformOs::Unknown);
                 assert_eq!(input_protocol_version, 0);
                 assert_eq!(display_protocol_version, 0);
+                assert_eq!(capture_width, 0);
+                assert_eq!(capture_height, 0);
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -710,8 +747,8 @@ mod tests {
             height: 1080,
             fps: 30,
             codec: "h264".to_string(),
-            screen_width: 1920,
-            screen_height: 1080,
+            screen_width: 1512,
+            screen_height: 982,
             monitor_index: 0,
             monitor_count: 1,
             host_os: PlatformOs::Macos,
@@ -723,6 +760,8 @@ mod tests {
                 refresh_hz: 60,
                 hidpi: true,
             }],
+            capture_width: 3024,
+            capture_height: 1964,
         };
         let json = serde_json::to_vec(&orig).expect("serialize");
         let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");
@@ -732,6 +771,8 @@ mod tests {
                 input_protocol_version,
                 display_protocol_version,
                 available_modes,
+                capture_width,
+                capture_height,
                 ..
             } => {
                 assert_eq!(host_os, PlatformOs::Macos);
@@ -739,9 +780,47 @@ mod tests {
                 assert_eq!(display_protocol_version, DISPLAY_PROTOCOL_V2_HOST_MODE);
                 assert_eq!(available_modes.len(), 1);
                 assert_eq!(available_modes[0].width, 1920);
+                assert_eq!(capture_width, 3024);
+                assert_eq!(capture_height, 1964);
             }
             other => panic!("unexpected message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn start_stream_and_video_header_bt709_flag_backward_compatible() {
+        let legacy_start = br#"{"type":"start_stream","max_width":1280,"fps":30}"#;
+        match serde_json::from_slice::<ControlMessage>(legacy_start).expect("legacy start_stream") {
+            ControlMessage::StartStream {
+                color_bt709_full,
+                bitrate_kbps,
+                ..
+            } => {
+                assert!(!color_bt709_full);
+                assert_eq!(bitrate_kbps, 4000);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let hdr = VideoFrameHeader {
+            frame_id: 7,
+            pts_us: 1234,
+            width: 2560,
+            height: 1440,
+            codec: CODEC_H264,
+            flags: FLAG_KEYFRAME | FLAG_COLOR_BT709_FULL,
+            payload_len: 512,
+        };
+        let decoded = VideoFrameHeader::decode(&hdr.encode());
+        assert!(decoded.is_keyframe());
+        assert!(decoded.is_bt709_full());
+
+        let legacy_hdr = VideoFrameHeader {
+            flags: FLAG_KEYFRAME,
+            ..hdr
+        };
+        assert!(legacy_hdr.is_keyframe());
+        assert!(!legacy_hdr.is_bt709_full());
     }
 
     #[test]
@@ -842,6 +921,12 @@ mod tests {
         assert!(matches!(
             serde_json::from_slice::<ControlMessage>(&wake).expect("parse wake"),
             ControlMessage::WakeHost
+        ));
+
+        let sas = serde_json::to_vec(&ControlMessage::SendSas).expect("serialize send_sas");
+        assert!(matches!(
+            serde_json::from_slice::<ControlMessage>(&sas).expect("parse send_sas"),
+            ControlMessage::SendSas
         ));
 
         let status = ControlMessage::HostStatus {

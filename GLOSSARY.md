@@ -68,3 +68,10 @@ The display adaptation protocol (`DISPLAY_PROTOCOL_V1_VIEWPORT = 1` and `DISPLAY
 **Physical Key Input**:
 The V2 keyboard input protocol (`INPUT_PROTOCOL_V2_SCANCODE = 1`, negotiated via `StreamInfo.input_protocol_version`) that transmits platform-neutral USB HID Usage Page 0x07 physical keycodes (`InputEvent::PhysicalKey`) with `InputEvent::Text` fallback and explicit `InputEvent::ReleaseAll` stuck-key recovery, automatically falling back to legacy logical `KeyCode` when connected to older **Hosts**.
 
+**Single-Window Multi-Tab Shell**:
+The unified `eframe (glow)` desktop **Client** shell (`app/`, `state/`, `session/`, `render/`, `ui/`) that replaces dual `eframe` + `winit`/`softbuffer` processes with one event-driven window sharing a single Tokio runtime and `iroh::Endpoint`, enforcing strict ≤ 400-line module limits and layer isolation via `scripts/check_module_limits.sh`.
+
+**Global Frame Buffer Pool**:
+The bounded shared RGBA frame pool (`render/frame_pool.rs`, max 3 buffers) coupled with per-session `FreshnessSlot::push_returning_evicted` and `VideoTexturePresenter` that eliminates per-frame heap churn and pauses background tab video decoding (releasing GPU textures and CPU buffers until returning triggers `RequestKeyframe`).
+
+

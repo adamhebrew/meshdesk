@@ -24,6 +24,31 @@ pub struct MonitorInfo {
     pub is_primary: bool,
 }
 
+/// 将显示器逻辑边界换算为预期的物理采图像素尺寸。
+/// macOS 上 `xcap::Monitor::width()/height()` 返回逻辑点，而 `capture_image()` 返回物理像素；
+/// Windows / Linux 上 `Monitor::width()/height()` 已直接对应物理像素。
+pub fn physical_dimensions_for_bounds(bounds: MonitorBounds) -> (u16, u16) {
+    #[cfg(target_os = "macos")]
+    {
+        let scale = if bounds.scale_factor.is_finite() && bounds.scale_factor > 0.0 {
+            bounds.scale_factor.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let pw = ((bounds.width as f32) * scale)
+            .round()
+            .clamp(1.0, u16::MAX as f32) as u16;
+        let ph = ((bounds.height as f32) * scale)
+            .round()
+            .clamp(1.0, u16::MAX as f32) as u16;
+        (pw, ph)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (bounds.width.max(1), bounds.height.max(1))
+    }
+}
+
 impl MonitorInfo {
     pub fn bounds(&self) -> MonitorBounds {
         MonitorBounds {
@@ -37,6 +62,10 @@ impl MonitorInfo {
                 1.0
             },
         }
+    }
+
+    pub fn physical_dimensions(&self) -> (u16, u16) {
+        physical_dimensions_for_bounds(self.bounds())
     }
 }
 
@@ -120,6 +149,11 @@ impl ScreenCapturer {
         (self.bounds.width, self.bounds.height)
     }
 
+    /// 返回被控端实际物理采图像素尺寸（保留 `screen_dimensions` 供输入坐标映射）。
+    pub fn physical_dimensions(&self) -> (u16, u16) {
+        physical_dimensions_for_bounds(self.bounds)
+    }
+
     pub fn monitor_bounds(&self) -> MonitorBounds {
         self.bounds
     }
@@ -137,5 +171,26 @@ impl ScreenCapturer {
             height,
             rgba,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_dimensions_respects_platform_hidpi_semantics() {
+        let retina = MonitorBounds {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1512,
+            height: 982,
+            scale_factor: 2.0,
+        };
+        let (pw, ph) = physical_dimensions_for_bounds(retina);
+        #[cfg(target_os = "macos")]
+        assert_eq!((pw, ph), (3024, 1964));
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!((pw, ph), (1512, 982));
     }
 }

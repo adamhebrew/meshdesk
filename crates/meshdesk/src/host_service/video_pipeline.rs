@@ -6,19 +6,22 @@ use anyhow::{Result, bail};
 use bytes::Bytes;
 use iroh::endpoint::Connection;
 use meshdesk_media::{
-    abr::AdaptiveController,
+    abr::{AdaptiveController, recommended_bitrate_kbps},
     capture::ScreenCapturer,
     codec::H264Encoder,
-    convert::compute_target_dims,
+    convert::{ColorSpace, compute_target_dims},
     display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
     freshness::FreshnessSlot,
     input::MonitorBounds,
-    power::{DisplayAwakeGuard, is_input_desktop_accessible, wake_display_now},
+    power::{
+        DisplayAwakeGuard, attach_thread_to_active_input_desktop, is_input_desktop_accessible,
+        wake_display_now,
+    },
 };
 use meshdesk_proto::{
-    CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_KEYFRAME, HostDesktopState,
-    INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs, RemoteDisplayModeInfo, VideoFrameHeader,
-    write_video_frame,
+    CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_COLOR_BT709_FULL,
+    FLAG_KEYFRAME, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs,
+    RemoteDisplayModeInfo, VideoFrameHeader, write_video_frame,
 };
 use meshdesk_transport::config::default_data_dir;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -39,6 +42,7 @@ pub struct VideoPipelineParams {
     pub monitor_index: usize,
     pub default_monitor: usize,
     pub default_bitrate_kbps: u32,
+    pub color_bt709_full: bool,
 }
 
 /// 探测本机显示器后确定的初始推流元信息。
@@ -50,6 +54,9 @@ pub struct InitialStreamLayout {
     pub bitrate_kbps: u32,
     pub screen_width: u16,
     pub screen_height: u16,
+    pub capture_width: u16,
+    pub capture_height: u16,
+    pub color_space: ColorSpace,
     pub monitor_bounds: MonitorBounds,
     pub monitor_index: usize,
     pub monitor_count: usize,
@@ -208,11 +215,13 @@ fn emit_stream_info(
     ctrl_tx: &tokio_mpsc::Sender<ControlMessage>,
     input_tx: &Option<mpsc::SyncSender<InputCommand>>,
     capturer: &ScreenCapturer,
+    capture_dims: Option<(u16, u16)>,
     max_width: usize,
     fps: u8,
 ) {
     let (sw, sh) = capturer.screen_dimensions();
-    let (ew, eh) = compute_target_dims(sw as usize, sh as usize, max_width);
+    let (cap_w, cap_h) = capture_dims.unwrap_or_else(|| capturer.physical_dimensions());
+    let (ew, eh) = compute_target_dims(cap_w as usize, cap_h as usize, max_width);
     if let Some(tx) = input_tx {
         let _ = tx.try_send(InputCommand::UpdateBounds(capturer.monitor_bounds()));
     }
@@ -232,6 +241,8 @@ fn emit_stream_info(
         codec: "h264".to_string(),
         screen_width: sw,
         screen_height: sh,
+        capture_width: cap_w,
+        capture_height: cap_h,
         monitor_index: capturer.monitor_index(),
         monitor_count: capturer.monitor_count(),
         host_os: PlatformOs::current(),
@@ -266,6 +277,7 @@ pub struct VideoPipeline {
     wake_requested: Arc<AtomicBool>,
     abr: AdaptiveController,
     settings: Arc<Mutex<DynamicStreamSettings>>,
+    capture_dims: Arc<Mutex<(u16, u16)>>,
 }
 
 impl VideoPipeline {
@@ -276,16 +288,27 @@ impl VideoPipeline {
             bail!("no monitors detected on host");
         }
         let monitor_count = monitors.len();
-        let (monitor_index, fps, bitrate_kbps) =
+        let (monitor_index, fps, raw_bitrate_kbps) =
             resolve_initial_stream_params(params, monitor_count);
         let monitor_bounds = monitors[monitor_index].bounds();
         let screen_width = monitor_bounds.width;
         let screen_height = monitor_bounds.height;
+        let (capture_width, capture_height) = monitors[monitor_index].physical_dimensions();
         let (enc_w, enc_h) = compute_target_dims(
-            screen_width as usize,
-            screen_height as usize,
+            capture_width as usize,
+            capture_height as usize,
             params.max_width as usize,
         );
+        let bitrate_kbps = if raw_bitrate_kbps >= 4000 {
+            recommended_bitrate_kbps(enc_w, enc_h, fps, true).max(raw_bitrate_kbps.min(16_000))
+        } else {
+            raw_bitrate_kbps
+        };
+        let color_space = if params.color_bt709_full {
+            ColorSpace::Bt709Full
+        } else {
+            ColorSpace::Bt601Studio
+        };
         Ok(InitialStreamLayout {
             enc_width: enc_w as u16,
             enc_height: enc_h as u16,
@@ -293,6 +316,9 @@ impl VideoPipeline {
             bitrate_kbps,
             screen_width,
             screen_height,
+            capture_width,
+            capture_height,
+            color_space,
             monitor_bounds,
             monitor_index,
             monitor_count,
@@ -311,6 +337,7 @@ impl VideoPipeline {
         let force_idr = Arc::new(AtomicBool::new(false));
         let wake_requested = Arc::new(AtomicBool::new(false));
         let active_max_width = Arc::new(AtomicUsize::new(layout.max_width as usize));
+        let capture_dims = Arc::new(Mutex::new((layout.capture_width, layout.capture_height)));
         let settings = Arc::new(Mutex::new(DynamicStreamSettings {
             bitrate_kbps: layout.bitrate_kbps,
             fps: layout.fps,
@@ -333,6 +360,7 @@ impl VideoPipeline {
         let cap_wake = Arc::clone(&wake_requested);
         let cap_slot = Arc::clone(&slot);
         let cap_settings = Arc::clone(&settings);
+        let cap_dims_shared = Arc::clone(&capture_dims);
         let cap_ctrl_tx = ctrl_tx;
         let cap_input_tx = input_tx;
         let cap_max_w = Arc::clone(&active_max_width);
@@ -343,6 +371,7 @@ impl VideoPipeline {
                 // 活跃远控期间持有系统防息屏/防休眠断言与物理分辨率回滚守卫，并在启动时主动唤醒显示器
                 let _awake_guard = DisplayAwakeGuard::acquire();
                 let mut display_guard = DisplayModeGuard::new(default_data_dir());
+                let _ = attach_thread_to_active_input_desktop();
                 wake_display_now();
 
                 let mut capturer = match ScreenCapturer::by_index(layout.monitor_index) {
@@ -355,10 +384,11 @@ impl VideoPipeline {
                         return;
                     }
                 };
-                let mut encoder = match H264Encoder::with_settings(
+                let mut encoder = match H264Encoder::with_settings_and_color(
                     layout.max_width as usize,
                     layout.bitrate_kbps,
                     layout.fps,
+                    layout.color_space,
                 ) {
                     Ok(e) => e,
                     Err(err) => {
@@ -368,6 +398,11 @@ impl VideoPipeline {
                         });
                         return;
                     }
+                };
+                let color_flag = if layout.color_space == ColorSpace::Bt709Full {
+                    FLAG_COLOR_BT709_FULL
+                } else {
+                    0
                 };
 
                 let mut cur_fps = layout.fps;
@@ -391,10 +426,14 @@ impl VideoPipeline {
                                 cur_bounds = new_cap.monitor_bounds();
                                 last_frame_dims = None;
                                 capture_error_streak = 0;
+                                if let Ok(mut d) = cap_dims_shared.lock() {
+                                    *d = new_cap.physical_dimensions();
+                                }
                                 emit_stream_info(
                                     &cap_ctrl_tx,
                                     &cap_input_tx,
                                     &new_cap,
+                                    None,
                                     cap_max_w.load(Ordering::Relaxed),
                                     cur_fps,
                                 );
@@ -455,13 +494,24 @@ impl VideoPipeline {
                         match ScreenCapturer::by_index(target_mon) {
                             Ok(new_cap) => {
                                 let (sw, sh) = new_cap.screen_dimensions();
+                                let (cw, ch) = new_cap.physical_dimensions();
                                 let mw = cap_max_w.load(Ordering::Relaxed);
-                                let (ew, eh) = compute_target_dims(sw as usize, sh as usize, mw);
+                                let (ew, eh) = compute_target_dims(cw as usize, ch as usize, mw);
                                 info!(
                                     monitor = new_cap.monitor_index(),
-                                    sw, sh, ew, eh, "switched active monitor"
+                                    sw, sh, cw, ch, ew, eh, "switched active monitor"
                                 );
-                                emit_stream_info(&cap_ctrl_tx, &cap_input_tx, &new_cap, mw, cur_fps);
+                                if let Ok(mut d) = cap_dims_shared.lock() {
+                                    *d = (cw, ch);
+                                }
+                                emit_stream_info(
+                                    &cap_ctrl_tx,
+                                    &cap_input_tx,
+                                    &new_cap,
+                                    Some((cw, ch)),
+                                    mw,
+                                    cur_fps,
+                                );
                                 cur_mon = new_cap.monitor_index();
                                 cur_bounds = new_cap.monitor_bounds();
                                 last_frame_dims = None;
@@ -480,10 +530,14 @@ impl VideoPipeline {
                             cur_bounds = new_cap.monitor_bounds();
                             last_frame_dims = None;
                             capture_error_streak = 0;
+                            if let Ok(mut d) = cap_dims_shared.lock() {
+                                *d = new_cap.physical_dimensions();
+                            }
                             emit_stream_info(
                                 &cap_ctrl_tx,
                                 &cap_input_tx,
                                 &new_cap,
+                                None,
                                 cap_max_w.load(Ordering::Relaxed),
                                 cur_fps,
                             );
@@ -520,10 +574,14 @@ impl VideoPipeline {
                                 cur_bounds = new_cap.monitor_bounds();
                                 last_frame_dims = None;
                                 capture_error_streak = 0;
+                                if let Ok(mut d) = cap_dims_shared.lock() {
+                                    *d = new_cap.physical_dimensions();
+                                }
                                 emit_stream_info(
                                     &cap_ctrl_tx,
                                     &cap_input_tx,
                                     &new_cap,
+                                    None,
                                     cap_max_w.load(Ordering::Relaxed),
                                     cur_fps,
                                 );
@@ -537,7 +595,15 @@ impl VideoPipeline {
                         cap_max_w.store(target_max_w, Ordering::Relaxed);
                         if encoder.set_max_width(target_max_w) {
                             info!(max_width = target_max_w, "dynamic viewport updated encode max_width");
-                            emit_stream_info(&cap_ctrl_tx, &cap_input_tx, &capturer, target_max_w, cur_fps);
+                            let cur_cap = cap_dims_shared.lock().ok().map(|d| *d);
+                            emit_stream_info(
+                                &cap_ctrl_tx,
+                                &cap_input_tx,
+                                &capturer,
+                                cur_cap,
+                                target_max_w,
+                                cur_fps,
+                            );
                         }
                     }
 
@@ -574,10 +640,14 @@ impl VideoPipeline {
                                     cur_mon = new_cap.monitor_index();
                                     cur_bounds = new_cap.monitor_bounds();
                                     last_frame_dims = None;
+                                    if let Ok(mut d) = cap_dims_shared.lock() {
+                                        *d = new_cap.physical_dimensions();
+                                    }
                                     emit_stream_info(
                                         &cap_ctrl_tx,
                                         &cap_input_tx,
                                         &new_cap,
+                                        None,
                                         cap_max_w.load(Ordering::Relaxed),
                                         cur_fps,
                                     );
@@ -588,6 +658,8 @@ impl VideoPipeline {
                         }
                     }
 
+                    // Windows LocalSystem 服务模式下实时跟随活动输入桌面（Default / Winlogon / UAC）
+                    let _ = attach_thread_to_active_input_desktop();
                     let captured = match capturer.capture() {
                         Ok(f) => {
                             capture_error_streak = 0;
@@ -601,12 +673,34 @@ impl VideoPipeline {
                                 cap_idr.store(true, Ordering::Relaxed);
                             }
                             let dims = (f.width, f.height);
-                            if last_frame_dims.is_some_and(|prev| prev != dims) {
+                            let cap_u16 = (
+                                f.width.min(u16::MAX as usize) as u16,
+                                f.height.min(u16::MAX as usize) as u16,
+                            );
+                            if last_frame_dims.is_none() {
+                                let prev_reported = cap_dims_shared.lock().ok().map(|d| *d);
+                                if prev_reported != Some(cap_u16) {
+                                    if let Ok(mut d) = cap_dims_shared.lock() {
+                                        *d = cap_u16;
+                                    }
+                                    emit_stream_info(
+                                        &cap_ctrl_tx,
+                                        &cap_input_tx,
+                                        &capturer,
+                                        Some(cap_u16),
+                                        cap_max_w.load(Ordering::Relaxed),
+                                        cur_fps,
+                                    );
+                                }
+                            } else if last_frame_dims.is_some_and(|prev| prev != dims) {
                                 info!(
                                     old = ?last_frame_dims,
                                     new = ?dims,
                                     "captured frame dimensions changed; refreshing bounds and IDR"
                                 );
+                                if let Ok(mut d) = cap_dims_shared.lock() {
+                                    *d = cap_u16;
+                                }
                                 if let Ok(new_cap) = ScreenCapturer::by_index(cur_mon) {
                                     cur_mon = new_cap.monitor_index();
                                     cur_bounds = new_cap.monitor_bounds();
@@ -614,6 +708,7 @@ impl VideoPipeline {
                                         &cap_ctrl_tx,
                                         &cap_input_tx,
                                         &new_cap,
+                                        Some(cap_u16),
                                         cap_max_w.load(Ordering::Relaxed),
                                         cur_fps,
                                     );
@@ -651,14 +746,19 @@ impl VideoPipeline {
                                 });
                             }
                             if should_recreate_capturer(capture_error_streak) {
+                                let _ = attach_thread_to_active_input_desktop();
                                 warn!(monitor = cur_mon, "recreating screen capturer after consecutive errors");
                                 match ScreenCapturer::by_index(cur_mon) {
                                     Ok(new_cap) => {
                                         let (sw, sh) = new_cap.screen_dimensions();
+                                        if let Ok(mut d) = cap_dims_shared.lock() {
+                                            *d = new_cap.physical_dimensions();
+                                        }
                                         emit_stream_info(
                                             &cap_ctrl_tx,
                                             &cap_input_tx,
                                             &new_cap,
+                                            None,
                                             cap_max_w.load(Ordering::Relaxed),
                                             cur_fps,
                                         );
@@ -689,7 +789,7 @@ impl VideoPipeline {
                     ) {
                         Ok(Some(pkt)) if !pkt.data.is_empty() => {
                             static_streak = 0;
-                            let flags = if pkt.keyframe { FLAG_KEYFRAME } else { 0 };
+                            let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
                             let header = VideoFrameHeader {
                                 frame_id,
                                 pts_us: now_us(),
@@ -713,6 +813,38 @@ impl VideoPipeline {
                         }
                         Ok(None) => {
                             static_streak = static_streak.saturating_add(1);
+                            // 静止超过 250ms 后补发 1 帧高码率高清 IDR，消除运动编码残余模糊
+                            match encoder.encode_still_refinement_if_due(
+                                &captured.rgba,
+                                captured.width,
+                                captured.height,
+                                Instant::now(),
+                            ) {
+                                Ok(Some(pkt)) if !pkt.data.is_empty() => {
+                                    let flags =
+                                        (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
+                                    let header = VideoFrameHeader {
+                                        frame_id,
+                                        pts_us: now_us(),
+                                        width: pkt.width,
+                                        height: pkt.height,
+                                        codec: CODEC_H264,
+                                        flags,
+                                        payload_len: pkt.data.len() as u32,
+                                    };
+                                    if cap_slot.push_and_report_drop(OutgoingVideoFrame {
+                                        header,
+                                        payload: pkt.data,
+                                    }) {
+                                        cap_idr.store(true, Ordering::Relaxed);
+                                    }
+                                    frame_id += 1;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(%err, "still-frame refinement encode failed");
+                                }
+                            }
                         }
                         Err(err) => {
                             warn!(%err, "H.264 encode failed");
@@ -832,6 +964,7 @@ impl VideoPipeline {
             wake_requested,
             abr,
             settings,
+            capture_dims,
         }
     }
 
@@ -851,7 +984,7 @@ impl VideoPipeline {
     }
 
     pub fn apply_viewport(
-        &self,
+        &mut self,
         logical_width: u16,
         logical_height: u16,
         scale_factor_x100: u16,
@@ -866,6 +999,18 @@ impl VideoPipeline {
             encode_max_width,
             request_host_mode_match,
         );
+        let new_max_w = guard.max_width;
+        if guard.update_max_width {
+            let (cw, ch) = self
+                .capture_dims
+                .lock()
+                .map(|d| *d)
+                .unwrap_or((1920, 1080));
+            let (ew, eh) = compute_target_dims(cw as usize, ch as usize, new_max_w);
+            if let Some(decision) = self.abr.update_resolution(ew, eh) {
+                guard.apply_abr_decision(decision.bitrate_kbps, decision.fps);
+            }
+        }
         if guard.update_max_width || guard.update_host_mode {
             self.force_idr.store(true, Ordering::Relaxed);
         }
@@ -959,6 +1104,7 @@ mod tests {
             monitor_index: 0,
             default_monitor: 3,
             default_bitrate_kbps: 6000,
+            color_bt709_full: true,
         };
         let (mon, fps, br) = resolve_initial_stream_params(&params, 2);
         assert_eq!(mon, 1); // 3 % 2

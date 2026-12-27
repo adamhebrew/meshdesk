@@ -1,4 +1,6 @@
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
 use meshdesk_proto::constant_time_eq;
@@ -11,12 +13,22 @@ pub const MAX_CONCURRENT_VIDEO_SESSIONS: usize = 1;
 /// 严格限制同时进行的文件上传连接数（防止并发写盘打满 I/O 与内存）。
 pub const MAX_CONCURRENT_FILE_SESSIONS: usize = 2;
 
+/// 滑动时间窗内允许的最大连续口令错误次数（达到后触发临时锁定）。
+pub const MAX_FAILED_AUTH_ATTEMPTS: u32 = 5;
+/// 口令错误计数滑动窗口（60 秒）。
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// 触发防爆破锁定后的冷却时长（5 分钟）。
+const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(300);
+/// 失败追踪表最大容量（防止攻击者伪造海量随机 Ed25519 EndpointId 引发内存 DoS）。
+const MAX_TRACKED_AUTH_PEERS: usize = 4096;
+
 /// 被控端接入拒绝原因（用于区分连接层拒绝与协议层错误回包）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDenial {
     PeerNotAllowed,
     FeatureDisabled(&'static str),
     InvalidToken,
+    RateLimited,
     ConcurrencyLimitReached(&'static str),
 }
 
@@ -26,7 +38,84 @@ impl AccessDenial {
             Self::PeerNotAllowed => "peer not in allowlist",
             Self::FeatureDisabled(msg) => msg,
             Self::InvalidToken => "invalid or missing access token",
+            Self::RateLimited => "too many invalid access token attempts; temporarily locked out",
             Self::ConcurrencyLimitReached(msg) => msg,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AuthFailureRecord {
+    window_start: Instant,
+    last_seen: Instant,
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct AuthRateLimiter {
+    records: HashMap<EndpointId, AuthFailureRecord>,
+}
+
+impl AuthRateLimiter {
+    fn is_locked(&mut self, peer_id: EndpointId, now: Instant) -> bool {
+        if let Some(rec) = self.records.get(&peer_id)
+            && let Some(until) = rec.locked_until
+        {
+            if now < until {
+                return true;
+            }
+            self.records.remove(&peer_id);
+        }
+        false
+    }
+
+    fn record_failure(&mut self, peer_id: EndpointId, now: Instant) -> bool {
+        self.evict_if_full(peer_id, now);
+        let entry = self
+            .records
+            .entry(peer_id)
+            .or_insert_with(|| AuthFailureRecord {
+                window_start: now,
+                last_seen: now,
+                failures: 0,
+                locked_until: None,
+            });
+
+        if now.duration_since(entry.window_start) > AUTH_FAILURE_WINDOW {
+            entry.window_start = now;
+            entry.failures = 0;
+            entry.locked_until = None;
+        }
+        entry.last_seen = now;
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= MAX_FAILED_AUTH_ATTEMPTS {
+            entry.locked_until = Some(now + AUTH_LOCKOUT_DURATION);
+            return true;
+        }
+        false
+    }
+
+    fn record_success(&mut self, peer_id: EndpointId) {
+        self.records.remove(&peer_id);
+    }
+
+    fn evict_if_full(&mut self, incoming: EndpointId, now: Instant) {
+        if self.records.len() < MAX_TRACKED_AUTH_PEERS || self.records.contains_key(&incoming) {
+            return;
+        }
+        self.records.retain(|_, rec| {
+            let locked = rec.locked_until.is_some_and(|u| now < u);
+            let active_window = now.duration_since(rec.window_start) <= AUTH_FAILURE_WINDOW;
+            locked || active_window
+        });
+        if self.records.len() >= MAX_TRACKED_AUTH_PEERS
+            && let Some((&oldest_peer, _)) = self
+                .records
+                .iter()
+                .min_by_key(|(_, rec)| rec.last_seen)
+        {
+            self.records.remove(&oldest_peer);
         }
     }
 }
@@ -45,12 +134,13 @@ pub struct FileOpPermit {
     _upload_permit: Option<OwnedSemaphorePermit>,
 }
 
-/// 被控端统一访问控制与并发配额门禁（收敛白名单、访问口令、功能开关与并发槽位）。
+/// 被控端统一访问控制与并发配额门禁（收敛白名单、访问口令、防爆破锁定、功能开关与并发槽位）。
 #[derive(Debug, Clone)]
 pub struct AccessGate {
     cfg: Arc<RwLock<HostRuntimeConfig>>,
     video_sem: Arc<Semaphore>,
     file_upload_sem: Arc<Semaphore>,
+    auth_limiter: Arc<Mutex<AuthRateLimiter>>,
 }
 
 impl AccessGate {
@@ -59,6 +149,7 @@ impl AccessGate {
             cfg,
             video_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_VIDEO_SESSIONS)),
             file_upload_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_SESSIONS)),
+            auth_limiter: Arc::new(Mutex::new(AuthRateLimiter::default())),
         }
     }
 
@@ -75,6 +166,27 @@ impl AccessGate {
         Ok(snap)
     }
 
+    fn verify_token_with_rate_limit(
+        &self,
+        peer_id: EndpointId,
+        expected: Option<&str>,
+        provided: Option<&str>,
+    ) -> Result<(), AccessDenial> {
+        let now = Instant::now();
+        let mut limiter = self.auth_limiter.lock().unwrap_or_else(|e| e.into_inner());
+        if limiter.is_locked(peer_id, now) {
+            return Err(AccessDenial::RateLimited);
+        }
+        if verify_access_token(expected, provided) {
+            limiter.record_success(peer_id);
+            Ok(())
+        } else if limiter.record_failure(peer_id, now) {
+            Err(AccessDenial::RateLimited)
+        } else {
+            Err(AccessDenial::InvalidToken)
+        }
+    }
+
     /// 校验视频会话接入权限并占用 1 路并发视频槽位。
     pub fn authorize_video_session(
         &self,
@@ -82,12 +194,11 @@ impl AccessGate {
         provided_token: Option<&str>,
     ) -> Result<VideoSessionPermit, AccessDenial> {
         let snap = self.check_peer(peer_id)?;
-        if !verify_access_token(
+        self.verify_token_with_rate_limit(
+            peer_id,
             snap.access_token.as_deref().map(String::as_str),
             provided_token,
-        ) {
-            return Err(AccessDenial::InvalidToken);
-        }
+        )?;
         let permit = Arc::clone(&self.video_sem)
             .try_acquire_owned()
             .map_err(|_| {
@@ -114,12 +225,11 @@ impl AccessGate {
                 "file transfer is disabled on host",
             ));
         }
-        if !verify_access_token(
+        self.verify_token_with_rate_limit(
+            peer_id,
             snap.access_token.as_deref().map(String::as_str),
             provided_token,
-        ) {
-            return Err(AccessDenial::InvalidToken);
-        }
+        )?;
         let upload_permit = if is_push {
             Some(
                 Arc::clone(&self.file_upload_sem)
@@ -149,12 +259,11 @@ impl AccessGate {
                 "audio streaming is disabled on host",
             ));
         }
-        if !verify_access_token(
+        self.verify_token_with_rate_limit(
+            peer_id,
             snap.access_token.as_deref().map(String::as_str),
             provided_token,
-        ) {
-            return Err(AccessDenial::InvalidToken);
-        }
+        )?;
         Ok(snap)
     }
 }
@@ -170,117 +279,5 @@ fn verify_access_token(expected: Option<&str>, provided: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-    use std::path::PathBuf;
-
-    use iroh::SecretKey;
-
-    use super::*;
-
-    fn peer(seed: u8) -> EndpointId {
-        SecretKey::from_bytes(&[seed; 32]).public()
-    }
-
-    fn base_cfg() -> HostRuntimeConfig {
-        HostRuntimeConfig {
-            allow_peers: Arc::new(HashSet::new()),
-            access_token: Some(Arc::new("secret-pass".to_string())),
-            transfer_dir: Arc::new(PathBuf::from("/tmp/meshdesk-test-shared")),
-            enable_file_transfer: true,
-            max_upload_file_mb: 256,
-            max_transfer_dir_mb: 1024,
-            allow_input: true,
-            enable_clipboard: true,
-            enable_audio: true,
-            default_monitor: 0,
-            default_bitrate_kbps: 4000,
-        }
-    }
-
-    #[test]
-    fn allowlist_blocks_unknown_peer_and_permits_listed_peer() {
-        let allowed = peer(1);
-        let stranger = peer(2);
-        let mut cfg = base_cfg();
-        cfg.allow_peers = Arc::new(HashSet::from([allowed]));
-
-        let gate = AccessGate::new(Arc::new(RwLock::new(cfg)));
-        assert!(gate.check_peer(allowed).is_ok());
-        assert_eq!(gate.check_peer(stranger).unwrap_err(), AccessDenial::PeerNotAllowed);
-    }
-
-    #[test]
-    fn video_session_checks_token_and_enforces_single_concurrency_with_raii_release() {
-        let p = peer(3);
-        let gate = AccessGate::new(Arc::new(RwLock::new(base_cfg())));
-
-        assert_eq!(
-            gate.authorize_video_session(p, Some("wrong")).unwrap_err(),
-            AccessDenial::InvalidToken
-        );
-        assert_eq!(
-            gate.authorize_video_session(p, None).unwrap_err(),
-            AccessDenial::InvalidToken
-        );
-
-        let first = gate.authorize_video_session(p, Some("secret-pass")).unwrap();
-        assert!(matches!(
-            gate.authorize_video_session(p, Some("secret-pass")).unwrap_err(),
-            AccessDenial::ConcurrencyLimitReached(_)
-        ));
-
-        drop(first);
-        assert!(gate.authorize_video_session(p, Some("secret-pass")).is_ok());
-    }
-
-    #[test]
-    fn file_op_checks_feature_flag_token_and_upload_concurrency_limit() {
-        let p = peer(4);
-        let mut cfg = base_cfg();
-        cfg.enable_file_transfer = false;
-        let disabled_gate = AccessGate::new(Arc::new(RwLock::new(cfg)));
-        assert!(matches!(
-            disabled_gate.authorize_file_op(p, Some("secret-pass"), false).unwrap_err(),
-            AccessDenial::FeatureDisabled(_)
-        ));
-
-        let gate = AccessGate::new(Arc::new(RwLock::new(base_cfg())));
-        assert_eq!(
-            gate.authorize_file_op(p, Some("bad"), false).unwrap_err(),
-            AccessDenial::InvalidToken
-        );
-
-        let push1 = gate.authorize_file_op(p, Some("secret-pass"), true).unwrap();
-        let push2 = gate.authorize_file_op(p, Some("secret-pass"), true).unwrap();
-        assert!(matches!(
-            gate.authorize_file_op(p, Some("secret-pass"), true).unwrap_err(),
-            AccessDenial::ConcurrencyLimitReached(_)
-        ));
-        // Read-only list/pull does not consume upload slots
-        assert!(gate.authorize_file_op(p, Some("secret-pass"), false).is_ok());
-
-        drop(push1);
-        assert!(gate.authorize_file_op(p, Some("secret-pass"), true).is_ok());
-        drop(push2);
-    }
-
-    #[test]
-    fn audio_session_checks_feature_flag_and_token() {
-        let p = peer(5);
-        let mut cfg = base_cfg();
-        cfg.enable_audio = false;
-        let disabled_gate = AccessGate::new(Arc::new(RwLock::new(cfg)));
-        assert!(matches!(
-            disabled_gate.authorize_audio_session(p, Some("secret-pass")).unwrap_err(),
-            AccessDenial::FeatureDisabled(_)
-        ));
-
-        let gate = AccessGate::new(Arc::new(RwLock::new(base_cfg())));
-        assert_eq!(
-            gate.authorize_audio_session(p, Some("nope")).unwrap_err(),
-            AccessDenial::InvalidToken
-        );
-        assert!(gate.authorize_audio_session(p, Some("secret-pass")).is_ok());
-    }
-}
+#[path = "access_gate_test.rs"]
+mod tests;

@@ -1,0 +1,221 @@
+//! 远控会话与文件传输会话的无头状态模型（零 GUI / 零网络依赖）。
+
+/// 单进程多标签会话唯一标识。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionId(pub u64);
+
+/// 远控画质预设（直接映射到编码最大宽度与码率策略）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityPreset {
+    /// 原生 4K / Retina 直出（max_width = 0）
+    #[default]
+    Crisp,
+    /// 均衡 1080p 高清（max_width = 1920）
+    Balanced,
+    /// 低带宽 720p 流畅（max_width = 1280）
+    Smooth,
+}
+
+impl QualityPreset {
+    pub fn max_width(self) -> u16 {
+        match self {
+            Self::Crisp => 0,
+            Self::Balanced => 1920,
+            Self::Smooth => 1280,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Crisp => "超清原画",
+            Self::Balanced => "均衡高清",
+            Self::Smooth => "流畅省流",
+        }
+    }
+}
+
+/// 远控视口缩放模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewportScaleMode {
+    /// 自适应窗口（保持纵横比，GPU 硬件缩放）
+    #[default]
+    Adaptive,
+    /// 1:1 原始物理像素
+    Original,
+}
+
+/// 跨平台键位映射模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionKeymapMode {
+    #[default]
+    Smart,
+    Raw,
+}
+
+/// 顶部悬浮工具栏当前展开的二级菜单（互斥，同时最多展开一个）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarPopover {
+    Stats,
+    Display,
+    Actions,
+}
+
+/// 链路类型摘要。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkPathKind {
+    #[default]
+    Connecting,
+    DirectP2p,
+    Relay,
+}
+
+/// 远控会话实时遥测快照（由 `session/` 后台 Actor 推送给 `state/`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionTelemetry {
+    pub path: LinkPathKind,
+    pub rtt_ms: u32,
+    pub capture_width: u16,
+    pub capture_height: u16,
+    pub encode_width: u16,
+    pub encode_height: u16,
+    pub decoded_fps: u8,
+    pub bitrate_kbps: u32,
+    pub bt709_full: bool,
+    pub monitor_index: usize,
+    pub monitor_count: usize,
+}
+
+/// 会话内文字聊天条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatEntry {
+    pub from_remote: bool,
+    pub text: String,
+}
+
+/// 单个远控桌面标签页的完整无头状态。
+#[derive(Debug, Clone)]
+pub struct RemoteSessionState {
+    pub id: SessionId,
+    pub peer_id: String,
+    pub display_name: String,
+    pub view_only: bool,
+    pub muted: bool,
+    pub clipboard_sync: bool,
+    pub quality: QualityPreset,
+    pub scale_mode: ViewportScaleMode,
+    pub keymap_mode: SessionKeymapMode,
+    pub fullscreen: bool,
+    pub toolbar_pinned: bool,
+    pub toolbar_expanded: bool,
+    pub open_popover: Option<ToolbarPopover>,
+    pub host_locked: bool,
+    pub background_paused: bool,
+    pub status_banner: String,
+    pub telemetry: SessionTelemetry,
+    pub chat_open: bool,
+    pub chat_unread: usize,
+    pub chat_messages: Vec<ChatEntry>,
+}
+
+impl RemoteSessionState {
+    pub fn new(id: SessionId, peer_id: String, display_name: String, view_only: bool) -> Self {
+        Self {
+            id,
+            peer_id,
+            display_name,
+            view_only,
+            muted: false,
+            clipboard_sync: true,
+            quality: QualityPreset::Crisp,
+            scale_mode: ViewportScaleMode::Adaptive,
+            keymap_mode: SessionKeymapMode::Smart,
+            fullscreen: false,
+            toolbar_pinned: true,
+            toolbar_expanded: true,
+            open_popover: None,
+            host_locked: false,
+            background_paused: false,
+            status_banner: "正在建立 QUIC 连接...".to_string(),
+            telemetry: SessionTelemetry {
+                monitor_count: 1,
+                bt709_full: true,
+                ..SessionTelemetry::default()
+            },
+            chat_open: false,
+            chat_unread: 0,
+            chat_messages: Vec::new(),
+        }
+    }
+
+    /// 唯一权威的输入转发门控：仅观看、被控锁屏或处于后台暂停态时严禁下发键鼠。
+    pub fn can_forward_input(&self) -> bool {
+        !self.view_only && !self.host_locked && !self.background_paused
+    }
+
+    /// 切换悬浮栏二级弹窗（再次点击同一项则收起）。
+    pub fn toggle_popover(&mut self, menu: ToolbarPopover) {
+        if self.open_popover == Some(menu) {
+            self.open_popover = None;
+        } else {
+            self.toolbar_expanded = true;
+            self.open_popover = Some(menu);
+        }
+    }
+
+    /// 鼠标移出未固定悬浮栏时自动收起（存在打开的二级弹窗时不误收起）。
+    pub fn on_toolbar_pointer_leave(&mut self) {
+        if !self.toolbar_pinned && self.open_popover.is_none() {
+            self.toolbar_expanded = false;
+        }
+    }
+
+    /// 鼠标移入顶部热区时自动展开。
+    pub fn on_toolbar_pointer_enter(&mut self) {
+        if !self.toolbar_pinned {
+            self.toolbar_expanded = true;
+        }
+    }
+
+    /// 收到远端聊天消息。
+    pub fn push_chat(&mut self, from_remote: bool, text: String) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.chat_messages.push(ChatEntry {
+            from_remote,
+            text: trimmed.to_string(),
+        });
+        if self.chat_messages.len() > 200 {
+            let drain = self.chat_messages.len() - 200;
+            self.chat_messages.drain(0..drain);
+        }
+        if from_remote && !self.chat_open {
+            self.chat_unread = self.chat_unread.saturating_add(1);
+        }
+    }
+}
+
+/// 单个文件传输标签页的无头状态。
+#[derive(Debug, Clone)]
+pub struct FileSessionState {
+    pub id: SessionId,
+    pub peer_id: String,
+    pub display_name: String,
+    pub remote_dir: String,
+    pub busy: bool,
+    pub status_message: String,
+}
+
+impl FileSessionState {
+    pub fn new(id: SessionId, peer_id: String, display_name: String) -> Self {
+        Self {
+            id,
+            peer_id,
+            display_name,
+            remote_dir: String::new(),
+            busy: false,
+            status_message: "就绪".to_string(),
+        }
+    }
+}
