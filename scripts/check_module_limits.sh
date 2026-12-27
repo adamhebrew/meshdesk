@@ -60,6 +60,23 @@ for layer in app state session render ui; do
   check_dir_line_limits "$layer"
 done
 
+# 校验无界面 CLI 模式单文件同样遵守行数上限
+if [[ -f "$SRC_ROOT/cli_modes.rs" ]]; then
+  cli_lines="$(wc -l < "$SRC_ROOT/cli_modes.rs" | tr -d ' ')"
+  if (( cli_lines > MAX_LINES )); then
+    echo "[FAIL][LINE-LIMIT] crates/meshdesk/src/cli_modes.rs has ${cli_lines} lines (limit: ${MAX_LINES})"
+    violations=$((violations + 1))
+  fi
+fi
+
+# 禁止已拆除的历史单体上帝文件回流
+for legacy in desktop_ui.rs client_app.rs; do
+  if [[ -f "$SRC_ROOT/$legacy" ]]; then
+    echo "[FAIL][LEGACY-MONOLITH] crates/meshdesk/src/${legacy} must remain deleted"
+    violations=$((violations + 1))
+  fi
+done
+
 check_forbidden_imports "state" \
   '^\s*use\s+(eframe|egui|winit|softbuffer|iroh|meshdesk_transport|tokio)\b' \
   'state/ must remain headless & transport-agnostic'
@@ -74,4 +91,4 @@ if (( violations > 0 )); then
   exit 1
 fi
 
-echo "OK: all new architecture modules pass <= ${MAX_LINES}-line limit and layer isolation checks."
+echo "OK: all new architecture modules pass <= ${MAX_LINES}-line limit, legacy monoliths removed, and layer isolation checks pass."

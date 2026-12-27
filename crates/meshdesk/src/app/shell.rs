@@ -68,6 +68,15 @@ impl MeshDeskShell {
         }
     }
 
+    pub fn open_initial_session(&mut self, peer_id: String, view_only: bool) {
+        let effects = self.workspace.apply(UiAction::OpenRemoteSession {
+            display_name: peer_id.clone(),
+            peer_id,
+            view_only,
+        });
+        self.run_effects(effects);
+    }
+
     fn drain_background_events(&mut self) {
         let _ = self.tasks.drain();
         for ev in self.sessions.drain_events() {

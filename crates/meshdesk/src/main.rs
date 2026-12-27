@@ -1,17 +1,20 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-#[allow(dead_code)]
 mod app;
 mod autostart;
-mod client_app;
+mod cli_modes;
+#[allow(dead_code)]
 mod connect_diag;
+#[allow(dead_code)]
 mod console_state;
+#[allow(dead_code)]
 mod console_tasks;
-mod desktop_ui;
 mod host_service;
+#[allow(dead_code)]
 mod remote_client;
 #[allow(dead_code)]
 mod render;
+#[allow(dead_code)]
 mod runtime_config;
 #[allow(dead_code)]
 mod session;
@@ -36,10 +39,10 @@ use meshdesk_transport::{
 };
 use tracing::{info, warn};
 
-use crate::client_app::{run_diagnostic_mode, run_file_transfer_mode, run_remote_desktop_gui};
-use crate::desktop_ui::{DesktopUiInit, run_desktop_console};
+use crate::app::{DesktopUiInit, run_single_window_shell};
+use crate::cli_modes::{run_diagnostic_mode, run_file_transfer_mode};
 use crate::host_service::{print_host_banner, spawn_host_router};
-use crate::runtime_config::{CliOverrides, RemoteSessionSpec, resolve_runtime};
+use crate::runtime_config::{CliOverrides, resolve_runtime};
 
 /// meshdesk 统一原生 C/S 远控应用（Windows / macOS Apple Silicon）
 /// 同一个桌面程序可同时作为被控端与主控端运行（纯原生 C/S 架构，不依赖浏览器）：
@@ -49,9 +52,6 @@ use crate::runtime_config::{CliOverrides, RemoteSessionSpec, resolve_runtime};
 #[derive(Debug, Parser)]
 #[command(name = "meshdesk", version)]
 struct Args {
-    /// 内部参数：从标准输入读取序列化后的 RemoteSessionSpec JSON 并直接启动远控桌面窗口
-    #[arg(long, default_value_t = false, hide = true)]
-    session_stdin: bool,
 
     /// 可选配置文件路径（不传时默认读写系统应用数据目录中的 meshdesk.toml）
     #[arg(long)]
@@ -237,19 +237,6 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    if args.session_stdin {
-        let _ = std::fs::create_dir_all(default_data_dir());
-        let res = RemoteSessionSpec::read_from_stdin()
-            .and_then(|spec| run_remote_desktop_gui(spec, None));
-        if let Err(ref err) = res {
-            let diag = connect_diag::classify_error(
-                connect_diag::ConnectStage::EndpointInit,
-                &format!("{err:#}"),
-            );
-            eprintln!("{}", diag.to_stderr_line());
-        }
-        return res;
-    }
 
     if args.install_autostart {
         return autostart::install_autostart(args.config.as_ref());
@@ -359,62 +346,64 @@ fn main() -> Result<()> {
         });
     }
 
-    // 4) 默认原生 C/S 桌面客户端模式（未指定远端目标时：同时运行本机被控服务 + 原生桌面控制台）
-    if !resolved.session.has_target() {
-        let rt = build_bounded_runtime(2)?;
-        let key_path = resolved.key_path;
-        let relay_url = resolved.relay_url;
-        let host_cfg = resolved.host;
-        let enable_n0 = args.enable_n0_discovery;
+    // 4) 统一单窗口多标签原生 C/S 桌面客户端（共享唯一 Tokio 运行时与 iroh::Endpoint）
+    let rt = build_bounded_runtime(2)?;
+    let key_path = resolved.key_path;
+    let relay_url = resolved.relay_url;
+    let host_cfg = resolved.host;
+    let host_enabled = resolved.host_enabled;
+    let enable_n0 = args.enable_n0_discovery;
+    let initial_session = resolved
+        .session
+        .ticket
+        .or(resolved.session.peer_id)
+        .map(|target| (target, resolved.session.view_only));
 
-        let (endpoint, router, shared_host_cfg) = rt.block_on(async {
-            let transport_cfg = TransportConfig {
-                key_path: Some(key_path.clone()),
-                relay_url: relay_url.clone(),
-                enable_n0_discovery: enable_n0,
-                alpns: vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()],
-            };
-            let endpoint = bind_endpoint(&transport_cfg).await?;
-            if tokio::time::timeout(Duration::from_secs(6), endpoint.online())
-                .await
-                .is_err()
-            {
-                warn!("endpoint.online() timed out after 6s; opening desktop console anyway");
-            }
-            let shared_host_cfg = Arc::new(RwLock::new(host_cfg.clone()));
-            print_host_banner(&endpoint, relay_url.as_ref(), &host_cfg, "HOST+GUI");
-            let router = spawn_host_router(endpoint.clone(), Arc::clone(&shared_host_cfg));
-            anyhow::Ok((endpoint, router, shared_host_cfg))
-        })?;
-
-        let init = DesktopUiInit {
-            rt_handle: rt.handle().clone(),
-            endpoint,
-            host_cfg: shared_host_cfg,
-            app_cfg: file_cfg,
-            config_path,
-            explicit_config: args.config,
-            active_relay_url: relay_url,
-            active_key_path: key_path,
-        };
-        let use_new_shell = std::env::var("MESHDESK_NEW_SHELL")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let ui_res = if use_new_shell {
-            app::run_single_window_shell(init)
+    let (endpoint, router, shared_host_cfg) = rt.block_on(async {
+        let alpns = if host_enabled {
+            vec![ALPN.to_vec(), ALPN_FILE.to_vec(), ALPN_AUDIO.to_vec()]
         } else {
-            run_desktop_console(init)
+            vec![]
         };
+        let transport_cfg = TransportConfig {
+            key_path: Some(key_path.clone()),
+            relay_url: relay_url.clone(),
+            enable_n0_discovery: enable_n0,
+            alpns,
+        };
+        let endpoint = bind_endpoint(&transport_cfg).await?;
+        if tokio::time::timeout(Duration::from_secs(6), endpoint.online())
+            .await
+            .is_err()
+        {
+            warn!("endpoint.online() timed out after 6s; opening desktop shell anyway");
+        }
+        let shared_host_cfg = Arc::new(RwLock::new(host_cfg.clone()));
+        let router = if host_enabled {
+            print_host_banner(&endpoint, relay_url.as_ref(), &host_cfg, "HOST+GUI");
+            Some(spawn_host_router(endpoint.clone(), Arc::clone(&shared_host_cfg)))
+        } else {
+            None
+        };
+        anyhow::Ok((endpoint, router, shared_host_cfg))
+    })?;
 
-        info!("desktop console closed; shutting down local host service...");
+    let ui_res = run_single_window_shell(DesktopUiInit {
+        rt_handle: rt.handle().clone(),
+        endpoint,
+        host_cfg: shared_host_cfg,
+        app_cfg: file_cfg,
+        config_path,
+        active_relay_url: relay_url,
+        active_key_path: key_path,
+        initial_session,
+    });
+
+    if let Some(router) = router {
+        info!("desktop shell closed; shutting down local host service...");
         let _ = rt.block_on(router.shutdown());
-        return ui_res;
     }
-
-    // 5) 直接远控桌面窗口模式（传入 --peer-id / --ticket 或配置了 client.peer_id）
-    run_remote_desktop_gui(
-        resolved.session,
-        resolved.host_enabled.then_some(resolved.host),
-    )
+    ui_res
 }
 
 #[cfg(test)]

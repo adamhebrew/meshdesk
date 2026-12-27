@@ -3,17 +3,32 @@
 pub mod shell;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use eframe::egui;
-use meshdesk_transport::format_ticket;
+use iroh::{Endpoint, RelayUrl};
+use meshdesk_transport::{config::AppConfig, format_ticket};
+use tokio::runtime::Handle;
 use tracing::{info, warn};
 
 use crate::console_state::ConsoleState;
-use crate::desktop_ui::DesktopUiInit;
+use crate::host_service::HostRuntimeConfig;
 
 use self::shell::MeshDeskShell;
+
+/// 单窗口多标签原生桌面客户端启动上下文。
+pub struct DesktopUiInit {
+    pub rt_handle: Handle,
+    pub endpoint: Endpoint,
+    pub host_cfg: Arc<RwLock<HostRuntimeConfig>>,
+    pub app_cfg: AppConfig,
+    pub config_path: PathBuf,
+    pub active_relay_url: Option<RelayUrl>,
+    pub active_key_path: PathBuf,
+    /// 可选：启动后立即在单窗口内打开的远控标签（目标 PeerId/Ticket, view_only）。
+    pub initial_session: Option<(String, bool)>,
+}
 
 /// 以 RustDesk 风格单窗口多标签壳层启动 MeshDesk 主界面。
 pub fn run_single_window_shell(init: DesktopUiInit) -> Result<()> {
@@ -21,7 +36,7 @@ pub fn run_single_window_shell(init: DesktopUiInit) -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1240.0, 800.0])
             .with_min_inner_size([920.0, 620.0])
-            .with_title("MeshDesk · 单窗口多标签远控工作台"),
+            .with_title("MeshDesk · 跨平台远程桌面与虚拟组网"),
         ..Default::default()
     };
 
@@ -43,14 +58,18 @@ pub fn run_single_window_shell(init: DesktopUiInit) -> Result<()> {
             );
             console.refresh_local_storage_stats();
 
-            Ok(Box::new(MeshDeskShell::new(
+            let mut app = MeshDeskShell::new(
                 cc,
                 local_peer_id,
                 local_ticket,
                 console,
                 init.endpoint,
                 init.rt_handle,
-            )))
+            );
+            if let Some((target, view_only)) = init.initial_session {
+                app.open_initial_session(target, view_only);
+            }
+            Ok(Box::new(app))
         }),
     )
     .map_err(|err| anyhow::anyhow!("启动单窗口多标签壳层失败: {err}"))
@@ -77,9 +96,10 @@ fn load_system_cjk_font(ctx: &egui::Context) {
         let path = PathBuf::from(raw);
         if let Ok(bytes) = std::fs::read(&path) {
             let mut fonts = egui::FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("os_cjk".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                "os_cjk".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
