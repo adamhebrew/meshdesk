@@ -1,0 +1,386 @@
+//! MeshDesk 单窗口多标签 `eframe::App` 壳层（严格事件驱动，零无条件 `request_repaint`）。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui;
+use iroh::Endpoint;
+use meshdesk_proto::InputEvent;
+use tokio::runtime::Handle as TokioHandle;
+
+use crate::console_state::ConsoleState;
+use crate::console_tasks::{ConsoleTaskCoordinator, RepaintHook};
+use crate::remote_client::IrohRemoteClient;
+use crate::render::texture_presenter::VideoTexturePresenter;
+use crate::session::manager::{SessionEvent, SessionLaunchParams, SessionManager};
+use crate::state::actions::{StateEffect, UiAction};
+use crate::state::session::SessionId;
+use crate::state::tabs::TabId;
+use crate::state::WorkspaceState;
+use crate::ui::home_devices::{DeviceCardItem, HomeDeviceCommand, render_home_devices};
+use crate::ui::home_identity::{HomeIdentityView, render_home_identity};
+use crate::ui::modals::render_incoming_approval_modal;
+use crate::ui::palette::UiTheme;
+use crate::ui::session_toolbar::render_session_toolbar;
+use crate::ui::session_viewport::render_session_viewport;
+use crate::ui::settings_view::{SettingsCommand, render_settings_view};
+use crate::ui::tab_bar::render_tab_bar;
+
+/// 单窗口多标签客户端主应用壳层。
+pub struct MeshDeskShell {
+    local_peer_id: String,
+    local_ticket: String,
+    console: ConsoleState,
+    tasks: ConsoleTaskCoordinator,
+    workspace: WorkspaceState,
+    sessions: SessionManager,
+    presenters: HashMap<SessionId, VideoTexturePresenter>,
+    chat_drafts: HashMap<SessionId, String>,
+    repaint_hook: RepaintHook,
+}
+
+impl MeshDeskShell {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        local_peer_id: String,
+        local_ticket: String,
+        console: ConsoleState,
+        endpoint: Endpoint,
+        rt_handle: TokioHandle,
+    ) -> Self {
+        let repaint_ctx = cc.egui_ctx.clone();
+        let repaint_hook: RepaintHook = Arc::new(move || repaint_ctx.request_repaint());
+        let remote_client = Arc::new(IrohRemoteClient::new(endpoint.clone()));
+        let tasks = ConsoleTaskCoordinator::new(rt_handle.clone(), remote_client);
+        let sessions = SessionManager::new(endpoint, rt_handle, Arc::clone(&repaint_hook));
+
+        Self {
+            local_peer_id,
+            local_ticket,
+            console,
+            tasks,
+            workspace: WorkspaceState::new(),
+            sessions,
+            presenters: HashMap::new(),
+            chat_drafts: HashMap::new(),
+            repaint_hook,
+        }
+    }
+
+    fn drain_background_events(&mut self) {
+        let _ = self.tasks.drain();
+        for ev in self.sessions.drain_events() {
+            match ev {
+                SessionEvent::StatusBanner {
+                    session_id,
+                    message,
+                } => {
+                    if let Some(s) = self.workspace.remotes.get_mut(&session_id) {
+                        s.status_banner = message;
+                    }
+                }
+                SessionEvent::Telemetry {
+                    session_id,
+                    telemetry,
+                } => {
+                    let _ = self
+                        .workspace
+                        .apply(UiAction::UpdateSessionTelemetry(session_id, telemetry));
+                }
+                SessionEvent::HostLocked {
+                    session_id,
+                    locked,
+                    message,
+                } => {
+                    let effects = self
+                        .workspace
+                        .apply(UiAction::SetSessionHostLocked(session_id, locked, message));
+                    self.run_effects(effects);
+                }
+                SessionEvent::Disconnected { session_id, reason } => {
+                    if let Some(s) = self.workspace.remotes.get_mut(&session_id) {
+                        s.status_banner = reason.clone();
+                    }
+                    let _ = self.workspace.apply(UiAction::SetNotice {
+                        message: reason,
+                        is_error: true,
+                    });
+                }
+            }
+        }
+    }
+
+    fn run_effects(&mut self, effects: Vec<StateEffect>) {
+        for eff in effects {
+            match &eff {
+                StateEffect::StartRemoteSession {
+                    session_id,
+                    peer_id,
+                    view_only,
+                } => match self
+                    .console
+                    .resolve_peer_target(Some(peer_id), Some(Duration::from_secs(15)))
+                {
+                    Ok(target) => {
+                        let d = &self.console.draft;
+                        self.sessions.start_remote(
+                            *session_id,
+                            SessionLaunchParams {
+                                addr: target.addr,
+                                access_token: target.access_token,
+                                max_width: d.client_max_width,
+                                fps: d.client_fps,
+                                bitrate_kbps: d.client_bitrate_kbps,
+                                monitor_index: d.client_monitor,
+                                view_only: *view_only,
+                            },
+                        );
+                        self.presenters
+                            .insert(*session_id, VideoTexturePresenter::new());
+                    }
+                    Err(err) => {
+                        let _ = self.workspace.apply(UiAction::SetNotice {
+                            message: format!("无法解析远端目标：{err}"),
+                            is_error: true,
+                        });
+                    }
+                },
+                StateEffect::PauseSessionVideo(id) => {
+                    // 1A 策略：同步释放 GPU 纹理显存与 CPU 帧缓冲
+                    if let Some(p) = self.presenters.get_mut(id) {
+                        p.clear();
+                    }
+                    self.sessions.execute_effect(&eff);
+                }
+                StateEffect::CloseSession(id) => {
+                    self.presenters.remove(id);
+                    self.chat_drafts.remove(id);
+                    self.sessions.execute_effect(&eff);
+                }
+                _ => self.sessions.execute_effect(&eff),
+            }
+        }
+    }
+
+    fn handle_home_commands(&mut self, cmds: Vec<HomeDeviceCommand>) {
+        for cmd in cmds {
+            match cmd {
+                HomeDeviceCommand::PingTarget(target) => {
+                    match self
+                        .console
+                        .resolve_peer_target(Some(&target), Some(Duration::from_secs(10)))
+                    {
+                        Ok(pt) => self
+                            .tasks
+                            .start_ping_probe(pt, Arc::clone(&self.repaint_hook)),
+                        Err(err) => {
+                            let _ = self.workspace.apply(UiAction::SetNotice {
+                                message: err.to_string(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                }
+                HomeDeviceCommand::TogglePin(idx) => {
+                    let _ = self.console.toggle_device_pin(idx);
+                }
+            }
+        }
+    }
+
+    fn handle_settings_commands(&mut self, cmds: Vec<SettingsCommand>) {
+        for cmd in cmds {
+            match cmd {
+                SettingsCommand::Save => match self.console.save() {
+                    Ok(out) => {
+                        let _ = self.workspace.apply(UiAction::SetNotice {
+                            message: out.message,
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = self.workspace.apply(UiAction::SetNotice {
+                            message: err.to_string(),
+                            is_error: true,
+                        });
+                    }
+                },
+                SettingsCommand::Discard => self.console.discard_changes(),
+                SettingsCommand::ManualCleanup => {
+                    let out = self.console.run_manual_cleanup();
+                    let _ = self.workspace.apply(UiAction::SetNotice {
+                        message: out.message,
+                        is_error: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for MeshDeskShell {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_background_events();
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let eff = self.workspace.apply(UiAction::ExitFullscreenIfActive);
+            self.run_effects(eff);
+        }
+
+        let theme = UiTheme::for_dark(self.workspace.home.dark_mode);
+        let mut actions = Vec::new();
+        let mut home_cmds = Vec::new();
+        let mut settings_cmds = Vec::new();
+        let mut pending_inputs: Vec<(SessionId, InputEvent)> = Vec::new();
+
+        if !self.workspace.is_immersive_fullscreen() {
+            render_tab_bar(
+                ctx,
+                &self.workspace.tabs,
+                self.workspace.home.dark_mode,
+                theme,
+                &mut actions,
+            );
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme.bg_canvas))
+            .show(ctx, |ui| match self.workspace.tabs.active() {
+                TabId::Home => self.render_home_tab(ui, theme, &mut actions, &mut home_cmds),
+                TabId::Settings => {
+                    let dirty = self.console.dirty();
+                    render_settings_view(
+                        ui,
+                        self.workspace.home.settings_section,
+                        &mut self.console.draft,
+                        dirty,
+                        theme,
+                        &mut actions,
+                        &mut settings_cmds,
+                    );
+                }
+                TabId::Remote(sid) => {
+                    // 仅在有新帧时上传 GPU 纹理，并立刻归还旧帧到全局缓冲池
+                    if let Some(frame) = self.sessions.take_latest_frame(sid) {
+                        if let (Some(sess), Some(pres)) =
+                            (self.workspace.remotes.get(&sid), self.presenters.get_mut(&sid))
+                        {
+                            let tex_name = format!("meshdesk_remote_{}", sid.0);
+                            pres.present_if_newer(ctx, &tex_name, &frame, sess.scale_mode);
+                        }
+                        self.sessions.recycle_frame(frame);
+                    }
+                    if let (Some(sess), Some(pres)) =
+                        (self.workspace.remotes.get(&sid), self.presenters.get(&sid))
+                    {
+                        let draft = self.chat_drafts.entry(sid).or_default();
+                        let mut sess_inputs = Vec::new();
+                        render_session_viewport(
+                            ui,
+                            sess,
+                            pres,
+                            draft,
+                            theme,
+                            &mut actions,
+                            &mut sess_inputs,
+                        );
+                        for ev in sess_inputs {
+                            pending_inputs.push((sid, ev));
+                        }
+                        render_session_toolbar(ctx, sess, theme, &mut actions);
+                    }
+                }
+                TabId::Files(sid) => {
+                    if let Some(fs) = self.workspace.file_sessions.get(&sid) {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(format!(
+                                "文件传输会话：{}（{}）",
+                                fs.display_name, fs.status_message
+                            ));
+                        });
+                    }
+                }
+            });
+
+        if let Some(prompt) = self.workspace.home.incoming_prompt.as_mut() {
+            render_incoming_approval_modal(ctx, prompt, theme, &mut actions);
+        }
+
+        for (sid, ev) in pending_inputs {
+            self.sessions.send_input(sid, ev);
+        }
+        for act in actions {
+            let eff = self.workspace.apply(act);
+            self.run_effects(eff);
+        }
+        self.handle_home_commands(home_cmds);
+        self.handle_settings_commands(settings_cmds);
+        // 严格事件驱动：严禁在此处调用 ctx.request_repaint()
+    }
+}
+
+impl MeshDeskShell {
+    fn render_home_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: UiTheme,
+        actions: &mut Vec<UiAction>,
+        home_cmds: &mut Vec<HomeDeviceCommand>,
+    ) {
+        let d = &self.console.draft;
+        let relay = (!d.relay_url_str.trim().is_empty()).then_some(d.relay_url_str.as_str());
+        let id_view = HomeIdentityView {
+            local_peer_id: &self.local_peer_id,
+            local_ticket: &self.local_ticket,
+            host_enabled: d.host_enabled,
+            access_token: if !d.host_access_token.is_empty() {
+                &d.host_access_token
+            } else {
+                &d.access_token_str
+            },
+            reveal_token: self.workspace.home.reveal_access_token,
+            allowlist_count: self.console.allow_peers().len(),
+            relay_url: relay,
+            allow_input: d.host_allow_input,
+            allow_audio: d.host_audio,
+            allow_file_transfer: d.host_file_transfer,
+            allow_clipboard: d.host_clipboard,
+        };
+        let cards: Vec<DeviceCardItem<'_>> = self
+            .console
+            .devices()
+            .iter()
+            .enumerate()
+            .map(|(index, dev)| DeviceCardItem {
+                index,
+                name: &dev.name,
+                peer_id: &dev.peer_id,
+                group: &dev.group,
+                note: &dev.note,
+                pinned: dev.pinned,
+            })
+            .collect();
+
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(300.0);
+                render_home_identity(ui, &id_view, theme, actions);
+            });
+            ui.separator();
+            let mut target = self.console.draft.quick_target.clone();
+            render_home_devices(
+                ui,
+                &mut target,
+                &self.workspace.home,
+                &cards,
+                theme,
+                actions,
+                home_cmds,
+            );
+            if target != self.console.draft.quick_target {
+                self.console.draft.quick_target = target;
+            }
+        });
+    }
+}

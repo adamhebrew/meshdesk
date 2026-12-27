@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+#[allow(dead_code)]
+mod app;
 mod autostart;
 mod client_app;
 mod connect_diag;
@@ -8,7 +10,15 @@ mod console_tasks;
 mod desktop_ui;
 mod host_service;
 mod remote_client;
+#[allow(dead_code)]
+mod render;
 mod runtime_config;
+#[allow(dead_code)]
+mod session;
+#[allow(dead_code)]
+mod state;
+#[allow(dead_code)]
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -377,7 +387,7 @@ fn main() -> Result<()> {
             anyhow::Ok((endpoint, router, shared_host_cfg))
         })?;
 
-        let ui_res = run_desktop_console(DesktopUiInit {
+        let init = DesktopUiInit {
             rt_handle: rt.handle().clone(),
             endpoint,
             host_cfg: shared_host_cfg,
@@ -386,7 +396,14 @@ fn main() -> Result<()> {
             explicit_config: args.config,
             active_relay_url: relay_url,
             active_key_path: key_path,
-        });
+        };
+        let use_new_shell = std::env::var("MESHDESK_NEW_SHELL")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let ui_res = if use_new_shell {
+            app::run_single_window_shell(init)
+        } else {
+            run_desktop_console(init)
+        };
 
         info!("desktop console closed; shutting down local host service...");
         let _ = rt.block_on(router.shutdown());

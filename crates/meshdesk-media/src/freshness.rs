@@ -37,9 +37,14 @@ impl<T> FreshnessSlot<T> {
 
     /// 写入最新帧并返回是否覆盖了未消费的旧帧（供发送端检测编码帧被淘汰以触发 IDR 闭环）。
     pub fn push_and_report_drop(&self, item: T) -> bool {
+        self.push_returning_evicted(item).is_some()
+    }
+
+    /// 写入最新帧并返回被覆盖淘汰的旧帧（供解码端将旧帧缓冲确定性归还到全局帧池，避免堆释放抖动）。
+    pub fn push_returning_evicted(&self, item: T) -> Option<T> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let evicted = guard.replace(item).is_some();
-        if evicted {
+        let evicted = guard.replace(item);
+        if evicted.is_some() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         self.notify.notify_one();

@@ -1,0 +1,4 @@
+//! 同进程多标签会话管理层：共享单一 `iroh::Endpoint` 与全局有界 RGBA 帧缓冲池。
+
+pub mod manager;
+mod worker;

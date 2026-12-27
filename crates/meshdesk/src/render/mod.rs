@@ -1,0 +1,7 @@
+//! 零分配视频帧缓冲池与 GPU 纹理呈现模块（基于 `eframe/glow`）。
+
+pub mod frame_pool;
+pub mod texture_presenter;
+
+#[cfg(test)]
+mod frame_pool_test;
