@@ -44,3 +44,12 @@ audio = true
 auto_reconnect = true
 # 截图目录磁盘配额上限（MiB），范围 10..=4096（默认 100，超限时自动清理最旧截图）
 max_screenshots_mb = 100
+
+# ================= 端侧设备簿（可选，最多 128 台，由桌面控制台自动维护） =================
+# [[devices]]
+# name = "办公室 Windows 主机"
+# peer_id = "<REMOTE_ENDPOINT_ID>"
+# group = "常用"
+# note = "主开发机"
+# pinned = true
+# last_connected_unix = 0
