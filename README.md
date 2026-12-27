@@ -194,7 +194,7 @@ docker compose logs -f meshdesk-relay
 # 查看远端共享目录文件列表（含子目录）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --list-remote-files
 
-# 上传本地文件或整个目录到远端共享目录（中断后重跑自动断点续传）
+# 上传本地文件或整个目录到远端共享目录（可选 --remote-name 重命名，中断后重跑自动断点续传）
 /Applications/MeshDesk.app/Contents/MacOS/meshdesk --send-file ./report.zip
 
 # 从远端共享目录下载文件到本地（支持子目录相对路径与断点续传）
