@@ -244,6 +244,9 @@ impl VideoPipeline {
                     Ok(c) => c,
                     Err(err) => {
                         error!(%err, "failed to initialize screen capturer");
+                        let _ = cap_ctrl_tx.try_send(ControlMessage::AuthFailed {
+                            reason: format!("被控端屏幕采集启动失败：{err}"),
+                        });
                         return;
                     }
                 };
@@ -255,6 +258,9 @@ impl VideoPipeline {
                     Ok(e) => e,
                     Err(err) => {
                         error!(%err, "failed to create H.264 encoder");
+                        let _ = cap_ctrl_tx.try_send(ControlMessage::AuthFailed {
+                            reason: format!("被控端 H.264 编码器初始化失败：{err}"),
+                        });
                         return;
                     }
                 };

@@ -338,7 +338,8 @@ impl H264Encoder {
             .max_frame_rate(FrameRate::from_hz(hz))
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
-            .skip_frames(true)
+            // 由外层 FreshnessSlot + 静止帧指纹 + ABR 统一控流，禁止编码器静默丢弃首帧/IDR
+            .skip_frames(false)
             // 严格限制最多 2 个编码线程，避免软件编码打满宿主全部核心
             .num_threads(2);
 
@@ -382,7 +383,9 @@ impl H264Encoder {
             return Ok(None);
         }
         let pkt = self.encode_rgba_inner(rgba, src_w, src_h, need_idr)?;
-        self.last_fingerprint = Some(fp);
+        if !pkt.data.is_empty() {
+            self.last_fingerprint = Some(fp);
+        }
         Ok(Some(pkt))
     }
 
@@ -396,7 +399,9 @@ impl H264Encoder {
     ) -> Result<H264EncodedPacket> {
         let need_idr = force_idr || self.pending_force_idr;
         let pkt = self.encode_rgba_inner(rgba, src_w, src_h, need_idr)?;
-        self.last_fingerprint = Some(frame_fingerprint_rgba(rgba, src_w, src_h));
+        if !pkt.data.is_empty() {
+            self.last_fingerprint = Some(frame_fingerprint_rgba(rgba, src_w, src_h));
+        }
         Ok(pkt)
     }
 
@@ -431,8 +436,10 @@ impl H264Encoder {
             .encode(&yuv)
             .map_err(|e| anyhow!("openh264 encode failed: {e}"))?;
         let data = bitstream.to_vec();
-        self.pending_force_idr = false;
-        self.encoded_frames += 1;
+        if !data.is_empty() {
+            self.pending_force_idr = false;
+            self.encoded_frames += 1;
+        }
 
         Ok(H264EncodedPacket {
             width: dst_w as u16,

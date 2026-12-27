@@ -162,6 +162,20 @@ fn hotkey_modifier_label() -> &'static str {
     }
 }
 
+/// 窗口焦点检测：规避 minifb 0.29 在 macOS 上 `Window::is_active()` 返回值取反的上游缺陷（#414）。
+/// macOS 上 Cocoa 仅在窗口激活时投递点击/键盘事件，配合非拖拽期 `MouseMode::Discard` 即可隔离窗口外悬停。
+fn is_window_focused(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window.is_active()
+    }
+}
+
 #[derive(Default)]
 struct ClientInputState {
     mouse: MouseCoalescer,
@@ -1164,7 +1178,7 @@ pub fn run_remote_desktop_gui(
             .update_with_buffer(&framebuffer, width, height)
             .context("failed to present framebuffer")?;
 
-        let is_active = window.is_active();
+        let is_active = is_window_focused(&window);
         if was_active && !is_active {
             input_state.release_all(&prio_tx);
         }
@@ -1455,8 +1469,14 @@ fn forward_window_inputs(
     let (buf_w, buf_h) = buf_size;
     let mut sent = false;
 
-    // 1) 高频鼠标移动经 MouseCoalescer 节流合并后发往常规通道，避免拥塞控制流
-    if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
+    // 1) 高频鼠标移动经 MouseCoalescer 节流合并后发往常规通道，避免拥塞控制流；
+    // 仅在按住拖拽时使用 Clamp，平时使用 Discard 避免窗口外光标误触远端鼠标
+    let mouse_mode = if state.buttons.iter().any(|&pressed| pressed) {
+        MouseMode::Clamp
+    } else {
+        MouseMode::Discard
+    };
+    if let Some((mx, my)) = window.get_mouse_pos(mouse_mode) {
         let (nx, ny) = normalize_window_cursor(mx, my, buf_w, buf_h);
         if let Some((sx, sy)) = state.mouse.on_move(nx, ny, now) {
             let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
