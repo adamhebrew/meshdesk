@@ -155,7 +155,7 @@ impl RemoteSessionSpec {
         Self::from_json(&buf)
     }
 
-    /// 拉起独立远控桌面子进程（满足 macOS/Windows `minifb` 独占主线程要求），
+    /// 拉起独立远控桌面子进程（满足 macOS/Windows 原生窗口事件循环独占主线程要求），
     /// 通过 `stdin` 管道传递强类型 JSON，并捕获 `stderr` 以便桌面控制台回显结构化连接失败原因。
     pub fn spawn_child_window(&self) -> Result<std::process::Child> {
         let exe = std::env::current_exe().context("无法定位 meshdesk 可执行文件")?;

@@ -86,7 +86,33 @@ impl CrossPlatformKeyMapper {
     }
 }
 
-/// 视口内由 `ScaleMode::AspectRatioStretch` 等比居中渲染后的有效画面矩形（单位与主控窗口一致）。
+/// 远控视口画面缩放模式（纯客户端用户态渲染，不修改被控端系统分辨率）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewScaleMode {
+    /// 自适应模式：等比缩放并居中显示完整画面（窗口宽高比不一致时自动留黑边）。
+    #[default]
+    Adaptive,
+    /// 原始 1:1 模式：按远端帧原始物理像素居中显示（窗口小于远端帧时自动等比缩小以防裁切）。
+    Original1x,
+}
+
+impl ViewScaleMode {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Adaptive => Self::Original1x,
+            Self::Original1x => Self::Adaptive,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Adaptive => "自适应",
+            Self::Original1x => "原始1:1",
+        }
+    }
+}
+
+/// 视口内居中渲染后的有效画面矩形（与渲染缓冲及鼠标事件共享同一物理像素坐标系）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportRect {
     pub offset_x: f32,
@@ -95,11 +121,12 @@ pub struct ViewportRect {
     pub draw_h: f32,
 }
 
-/// 按 `ScaleMode::AspectRatioStretch` 计算远端帧缓冲在当前视口中的居中渲染区域。
+/// 按指定 `ViewScaleMode` 计算远端帧缓冲在当前视口中的居中渲染区域。
 /// 任一维度为 0 时返回 `None`。
-pub fn compute_aspect_ratio_viewport(
+pub fn compute_viewport_rect(
     view_size: (usize, usize),
     buf_size: (usize, usize),
+    mode: ViewScaleMode,
 ) -> Option<ViewportRect> {
     let (view_w, view_h) = view_size;
     let (buf_w, buf_h) = buf_size;
@@ -110,7 +137,11 @@ pub fn compute_aspect_ratio_viewport(
     let vh = view_h as f64;
     let bw = buf_w as f64;
     let bh = buf_h as f64;
-    let scale = (vw / bw).min(vh / bh);
+    let fit_scale = (vw / bw).min(vh / bh);
+    let scale = match mode {
+        ViewScaleMode::Adaptive => fit_scale,
+        ViewScaleMode::Original1x => fit_scale.min(1.0),
+    };
     let draw_w = bw * scale;
     let draw_h = bh * scale;
     let offset_x = (vw - draw_w) * 0.5;
@@ -123,20 +154,29 @@ pub fn compute_aspect_ratio_viewport(
     })
 }
 
-/// 将主控窗口原始视口坐标 `(mx, my)` 经 `AspectRatioStretch` 逆投影为远端画面归一化坐标 `[0.0, 1.0]`。
-/// - `clamp_letterbox = false`（非拖拽悬停）：光标位于窗口外或上下/左右黑边（letterbox/pillarbox）时返回 `None`，避免误触远端；
+/// 按自适应等比居中模式计算远端帧缓冲在当前视口中的渲染区域。
+pub fn compute_aspect_ratio_viewport(
+    view_size: (usize, usize),
+    buf_size: (usize, usize),
+) -> Option<ViewportRect> {
+    compute_viewport_rect(view_size, buf_size, ViewScaleMode::Adaptive)
+}
+
+/// 将主控窗口视口物理坐标 `(mx, my)` 按 `ViewScaleMode` 逆投影为远端画面归一化坐标 `[0.0, 1.0]`。
+/// - `clamp_letterbox = false`（非拖拽悬停）：光标位于窗口外或上下/左右黑边时返回 `None`，避免误触远端；
 /// - `clamp_letterbox = true`（按住拖拽中）：光标移入黑边或窗口外时钳制到 `0.0..=1.0` 最近边缘，保证拖选与拖窗顺滑不中断。
-pub fn map_viewport_cursor_to_normalized(
+pub fn map_viewport_cursor_to_normalized_with_mode(
     mx: f32,
     my: f32,
     view_size: (usize, usize),
     buf_size: (usize, usize),
+    mode: ViewScaleMode,
     clamp_letterbox: bool,
 ) -> Option<(f32, f32)> {
     if !mx.is_finite() || !my.is_finite() {
         return None;
     }
-    let vp = compute_aspect_ratio_viewport(view_size, buf_size)?;
+    let vp = compute_viewport_rect(view_size, buf_size, mode)?;
     let rel_x = mx - vp.offset_x;
     let rel_y = my - vp.offset_y;
     if !clamp_letterbox && (rel_x < 0.0 || rel_y < 0.0 || rel_x > vp.draw_w || rel_y > vp.draw_h) {
@@ -149,29 +189,95 @@ pub fn map_viewport_cursor_to_normalized(
     Some((nx, ny))
 }
 
-/// 将 macOS Cocoa `NSView` 本地坐标转换为左上角原点的视口逻辑坐标（与 `contentView.bounds.size` 同源），
-/// 彻底规避 `minifb` 内部缓存窗口高度滞后导致 `get_unscaled_mouse_pos()` Y 轴整体上移的上游缺陷。
-pub fn cocoa_view_point_to_top_left(
-    view_x: f64,
-    view_y: f64,
-    origin_x: f64,
-    origin_y: f64,
-    height: f64,
-    is_flipped: bool,
+/// 将主控窗口视口坐标 `(mx, my)` 按自适应模式逆投影为远端画面归一化坐标 `[0.0, 1.0]`。
+pub fn map_viewport_cursor_to_normalized(
+    mx: f32,
+    my: f32,
+    view_size: (usize, usize),
+    buf_size: (usize, usize),
+    clamp_letterbox: bool,
 ) -> Option<(f32, f32)> {
-    if !view_x.is_finite()
-        || !view_y.is_finite()
-        || !origin_x.is_finite()
-        || !origin_y.is_finite()
-        || !height.is_finite()
-        || height < 1.0
-    {
+    map_viewport_cursor_to_normalized_with_mode(
+        mx,
+        my,
+        view_size,
+        buf_size,
+        ViewScaleMode::Adaptive,
+        clamp_letterbox,
+    )
+}
+
+/// 视口黑边（letterbox / pillarbox）填充背景色（`0x00RRGGBB`）。
+pub const VIEWPORT_LETTERBOX_BG: u32 = 0x000E_1015;
+
+/// 将解码后的 `0x00RRGGBB` 帧缓冲按 `compute_viewport_rect` 精确 blit 到 `softbuffer` 目标像素缓冲，
+/// 与 `map_viewport_cursor_to_normalized_with_mode` 共享唯一几何不变量，保证像素显示与光标命中零漂移。
+pub fn blit_xrgb_to_surface(
+    src: &[u32],
+    src_size: (usize, usize),
+    dst: &mut [u32],
+    dst_size: (usize, usize),
+    mode: ViewScaleMode,
+) -> Option<ViewportRect> {
+    let (src_w, src_h) = src_size;
+    let (dst_w, dst_h) = dst_size;
+    let vp = compute_viewport_rect(dst_size, src_size, mode)?;
+    if src.len() < src_w.checked_mul(src_h)? || dst.len() < dst_w.checked_mul(dst_h)? {
         return None;
     }
-    let rel_x = view_x - origin_x;
-    let rel_y = view_y - origin_y;
-    let top_y = if is_flipped { rel_y } else { height - rel_y };
-    Some((rel_x as f32, top_y as f32))
+
+    let ox = (vp.offset_x.round().max(0.0) as usize).min(dst_w.saturating_sub(1));
+    let oy = (vp.offset_y.round().max(0.0) as usize).min(dst_h.saturating_sub(1));
+    let max_dw = dst_w.saturating_sub(ox);
+    let max_dh = dst_h.saturating_sub(oy);
+    let dw = (vp.draw_w.round().max(1.0) as usize).min(max_dw);
+    let dh = (vp.draw_h.round().max(1.0) as usize).min(max_dh);
+    if dw == 0 || dh == 0 {
+        return Some(vp);
+    }
+
+    // 仅填充黑边区域，避免对有效画面区域做无意义的二次清屏
+    if oy > 0 {
+        dst[..oy * dst_w].fill(VIEWPORT_LETTERBOX_BG);
+    }
+    if oy + dh < dst_h {
+        dst[(oy + dh) * dst_w..dst_h * dst_w].fill(VIEWPORT_LETTERBOX_BG);
+    }
+    if ox > 0 || ox + dw < dst_w {
+        for y in oy..(oy + dh) {
+            let row_start = y * dst_w;
+            if ox > 0 {
+                dst[row_start..row_start + ox].fill(VIEWPORT_LETTERBOX_BG);
+            }
+            if ox + dw < dst_w {
+                dst[row_start + ox + dw..row_start + dst_w].fill(VIEWPORT_LETTERBOX_BG);
+            }
+        }
+    }
+
+    if dw == src_w && dh == src_h {
+        // 1:1 零缩放快速路径：逐行 memcpy
+        for y in 0..dh {
+            let src_row = &src[y * src_w..(y + 1) * src_w];
+            let dst_off = (oy + y) * dst_w + ox;
+            dst[dst_off..dst_off + dw].copy_from_slice(src_row);
+        }
+    } else {
+        let x_map: Vec<usize> = (0..dw)
+            .map(|dx| (((dx as u64 * src_w as u64) / dw as u64) as usize).min(src_w - 1))
+            .collect();
+        for dy in 0..dh {
+            let sy = (((dy as u64 * src_h as u64) / dh as u64) as usize).min(src_h - 1);
+            let src_row = &src[sy * src_w..(sy + 1) * src_w];
+            let dst_off = (oy + dy) * dst_w + ox;
+            let dst_row = &mut dst[dst_off..dst_off + dw];
+            for (dst_px, &sx) in dst_row.iter_mut().zip(&x_map) {
+                *dst_px = src_row[sx];
+            }
+        }
+    }
+
+    Some(vp)
 }
 
 /// 将主控端 framebuffer 内的像素坐标精确归一化到 `[0.0, 1.0]`（覆盖 `[0, width-1]` 全范围并防御 NaN/Inf）。
@@ -276,7 +382,7 @@ impl MouseCoalescer {
 }
 
 /// 跨平台滚轮归一化器（小数残差累加 + 方向统一 + 防滚飞限幅）。
-/// - `minifb` 向上滚动返回正 `sy`，而 `enigo 0.6` 约定 `scroll(n, Axis::Vertical)` 负值向上、正值向下；
+/// - `winit` 向上滚动返回正 `dy`，而 `enigo 0.6` 约定 `scroll(n, Axis::Vertical)` 负值向上、正值向下；
 /// - macOS 触控板/鼠标高频率细粒度增量通过缩放与残差累加避免慢滚丢失或快滚飞页。
 #[derive(Debug, Clone)]
 pub struct ScrollNormalizer {
@@ -301,7 +407,7 @@ impl ScrollNormalizer {
         self.acc_y = 0.0;
     }
 
-    /// 将 `minifb::Window::get_scroll_wheel()` 原始增量转换为 `enigo::scroll` 整数步长。
+    /// 将窗口事件原始滚轮增量转换为 `enigo::scroll` 整数步长。
     pub fn normalize(
         &mut self,
         raw_dx: f32,
@@ -320,7 +426,7 @@ impl ScrollNormalizer {
             (PlatformOs::Windows | PlatformOs::Linux, PlatformOs::Macos) => 1.5,
             _ => 1.0,
         };
-        // minifb 向上为正、enigo 垂直向上为负，统一翻转 Y 轴符号
+        // winit 向上为正、enigo 垂直向上为负，统一翻转 Y 轴符号
         self.acc_x += raw_dx * scale;
         self.acc_y += -raw_dy * scale;
 
@@ -1092,48 +1198,121 @@ mod tests {
     }
 
     #[test]
-    fn cocoa_view_point_conversion_eliminates_fullscreen_stale_height_y_shift() {
-        // 复现 macOS 全屏实测场景：contentView.bounds = 1920×1108，远端流 2560×1440
-        // （offset_y = 14.0, draw_h = 1080.0）。
-        // 光标停在画面正中心时 Cocoa 非翻转坐标为 (960, 554)，转换后应精确回到顶部向下 554.0，
-        // 映射到 2560×1440 正中心误差 <= 1px（消除 minifb 旧高度导致的整体上移）。
-        let (mx, my) = cocoa_view_point_to_top_left(960.0, 554.0, 0.0, 0.0, 1108.0, false).unwrap();
-        assert_eq!((mx, my), (960.0, 554.0));
-        let (nx, ny) =
-            map_viewport_cursor_to_normalized(mx, my, (1920, 1108), (2560, 1440), false).unwrap();
-        let win = MonitorBounds {
-            origin_x: 0,
-            origin_y: 0,
-            width: 2560,
-            height: 1440,
-            scale_factor: 1.5,
-        };
-        let (ax, ay) = win.map_normalized_to_abs(nx, ny);
-        assert!((ax - 1280).abs() <= 1 && (ay - 720).abs() <= 1);
+    fn view_scale_mode_original_1x_centers_without_upscaling_and_fits_when_smaller() {
+        // 大视口（3024×1964 Retina 物理像素）观看 1920×1080 远端帧：Original1x 保持 1:1 居中不放大
+        let vp = compute_viewport_rect((3024, 1964), (1920, 1080), ViewScaleMode::Original1x)
+            .unwrap();
+        assert!((vp.draw_w - 1920.0).abs() < 1e-3);
+        assert!((vp.draw_h - 1080.0).abs() < 1e-3);
+        assert!((vp.offset_x - 552.0).abs() < 1e-3);
+        assert!((vp.offset_y - 442.0).abs() < 1e-3);
 
-        // 画面顶边 (Cocoa y = 1108 - 14 = 1094) 与底边 (Cocoa y = 14) 均可精确直达 0 与 1439
-        let (tx, ty) = cocoa_view_point_to_top_left(0.0, 1094.0, 0.0, 0.0, 1108.0, false).unwrap();
-        let (tnx, tny) =
-            map_viewport_cursor_to_normalized(tx, ty, (1920, 1108), (2560, 1440), false).unwrap();
-        assert_eq!(win.map_normalized_to_abs(tnx, tny), (0, 0));
-
-        let (bx, by) = cocoa_view_point_to_top_left(1919.0, 15.0, 0.0, 0.0, 1108.0, false).unwrap();
-        let (bnx, bny) =
-            map_viewport_cursor_to_normalized(bx, by, (1920, 1108), (2560, 1440), false).unwrap();
-        assert_eq!(win.map_normalized_to_abs(bnx, bny), (2559, 1439));
-
-        // 支持 flipped NSView、非零 origin 与非法值防御
+        // 黑边区域非拖拽返回 None，画幅四角精确命中 0.0 与 1.0
         assert_eq!(
-            cocoa_view_point_to_top_left(120.0, 45.0, 20.0, 5.0, 900.0, true),
-            Some((100.0, 40.0))
-        );
-        assert_eq!(
-            cocoa_view_point_to_top_left(f64::NAN, 10.0, 0.0, 0.0, 900.0, false),
+            map_viewport_cursor_to_normalized_with_mode(
+                100.0,
+                100.0,
+                (3024, 1964),
+                (1920, 1080),
+                ViewScaleMode::Original1x,
+                false,
+            ),
             None
         );
-        assert_eq!(
-            cocoa_view_point_to_top_left(10.0, 10.0, 0.0, 0.0, 0.0, false),
-            None
-        );
+        let (x0, y0) = map_viewport_cursor_to_normalized_with_mode(
+            552.0,
+            442.0,
+            (3024, 1964),
+            (1920, 1080),
+            ViewScaleMode::Original1x,
+            false,
+        )
+        .unwrap();
+        assert!(x0.abs() < 1e-4 && y0.abs() < 1e-4);
+
+        let (x1, y1) = map_viewport_cursor_to_normalized_with_mode(
+            552.0 + 1919.0,
+            442.0 + 1079.0,
+            (3024, 1964),
+            (1920, 1080),
+            ViewScaleMode::Original1x,
+            false,
+        )
+        .unwrap();
+        assert!((x1 - 1.0).abs() < 1e-4 && (y1 - 1.0).abs() < 1e-4);
+
+        // 窗口小于远端帧时，Original1x 自动等比缩小至窗口内，避免裁切导致四角不可达
+        let small = compute_viewport_rect((1280, 720), (2560, 1440), ViewScaleMode::Original1x)
+            .unwrap();
+        assert!((small.draw_w - 1280.0).abs() < 1e-3);
+        assert!((small.draw_h - 720.0).abs() < 1e-3);
+        assert!(small.offset_x.abs() < 1e-3);
+        assert!(small.offset_y.abs() < 1e-3);
+    }
+
+    #[test]
+    fn blit_xrgb_to_surface_and_cursor_mapping_share_exact_viewport_invariant() {
+        // 构造带唯一角标的 4×2 远端帧
+        let src: Vec<u32> = vec![
+            0x00FF_0000, 0x0011_1111, 0x0022_2222, 0x0000_FF00,
+            0x0000_00FF, 0x0033_3333, 0x0044_4444, 0x00FF_FF00,
+        ];
+
+        // 1) 自适应等比放大 + 上下黑边：视口 8×6 渲染 4×2 => scale=2 => draw=8×4, oy=1
+        let mut dst = vec![0u32; 8 * 6];
+        let vp = blit_xrgb_to_surface(&src, (4, 2), &mut dst, (8, 6), ViewScaleMode::Adaptive)
+            .unwrap();
+        assert!(vp.offset_x.abs() < 1e-3);
+        assert!((vp.offset_y - 1.0).abs() < 1e-3);
+        assert!((vp.draw_w - 8.0).abs() < 1e-3);
+        assert!((vp.draw_h - 4.0).abs() < 1e-3);
+        // 顶行与底行均为黑边背景色
+        assert!(dst[..8].iter().all(|&p| p == VIEWPORT_LETTERBOX_BG));
+        assert!(dst[5 * 8..6 * 8].iter().all(|&p| p == VIEWPORT_LETTERBOX_BG));
+        // 四角像素与光标归一化映射严格对齐
+        assert_eq!(dst[8], 0x00FF_0000);
+        assert_eq!(dst[8 + 7], 0x0000_FF00);
+        assert_eq!(dst[4 * 8], 0x0000_00FF);
+        assert_eq!(dst[4 * 8 + 7], 0x00FF_FF00);
+        let (ax0, ay0) = map_viewport_cursor_to_normalized_with_mode(
+            0.0,
+            1.0,
+            (8, 6),
+            (4, 2),
+            ViewScaleMode::Adaptive,
+            false,
+        )
+        .unwrap();
+        assert!(ax0.abs() < 1e-4 && ay0.abs() < 1e-4);
+
+        let (ax1, ay1) = map_viewport_cursor_to_normalized_with_mode(
+            7.0,
+            4.0,
+            (8, 6),
+            (4, 2),
+            ViewScaleMode::Adaptive,
+            false,
+        )
+        .unwrap();
+        assert!((ax1 - 1.0).abs() < 1e-4 && (ay1 - 1.0).abs() < 1e-4);
+
+        // 2) Original1x 1:1 居中路径：视口 8×6 渲染 4×2 => ox=2, oy=2, draw=4×2
+        let mut dst_1x = vec![0u32; 8 * 6];
+        let vp_1x = blit_xrgb_to_surface(
+            &src,
+            (4, 2),
+            &mut dst_1x,
+            (8, 6),
+            ViewScaleMode::Original1x,
+        )
+        .unwrap();
+        assert!((vp_1x.offset_x - 2.0).abs() < 1e-3);
+        assert!((vp_1x.offset_y - 2.0).abs() < 1e-3);
+        assert_eq!(dst_1x[2 * 8 + 2], 0x00FF_0000);
+        assert_eq!(dst_1x[2 * 8 + 5], 0x0000_FF00);
+        assert_eq!(dst_1x[3 * 8 + 2], 0x0000_00FF);
+        assert_eq!(dst_1x[3 * 8 + 5], 0x00FF_FF00);
+        assert_eq!(dst_1x[2 * 8 + 1], VIEWPORT_LETTERBOX_BG);
+        assert_eq!(dst_1x[2 * 8 + 6], VIEWPORT_LETTERBOX_BG);
     }
 }

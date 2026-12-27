@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -10,7 +11,7 @@ use arboard::Clipboard;
 use bytes::Bytes;
 use meshdesk_media::{
     abr::{AudioAutoMuteAction, AudioAutoMuteGuard},
-    audio::{decode_ima_adpcm_mono, spawn_audio_playback_thread},
+    audio::{AudioRingBuffer, decode_ima_adpcm_mono, spawn_audio_playback_thread},
     clipboard::ClipboardState,
     codec::{
         DecodedDisplayFrame, H264Decoder, RecoveryDecision, VideoRecoveryTracker, VideoWatchdog,
@@ -18,8 +19,8 @@ use meshdesk_media::{
     },
     freshness::FreshnessSlot,
     input::{
-        CrossPlatformKeyMapper, KeymapMode, MouseCoalescer, ScrollNormalizer,
-        map_viewport_cursor_to_normalized,
+        CrossPlatformKeyMapper, KeymapMode, MouseCoalescer, ScrollNormalizer, ViewScaleMode,
+        blit_xrgb_to_surface, map_viewport_cursor_to_normalized_with_mode,
     },
 };
 use meshdesk_proto::{
@@ -33,7 +34,13 @@ use meshdesk_transport::{
     resolve_target_addr,
     storage::{StorageGovernance, StoragePolicy},
 };
-use minifb::{Key, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
+use softbuffer::{Context as SoftbufferContext, Surface as SoftbufferSurface};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode as WinitKeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
@@ -140,14 +147,14 @@ fn save_screenshot_bmp(
 }
 
 /// 本地远控热键修饰键：macOS 使用右 Option（MacBook 无右 Ctrl），Windows/Linux 使用右 Ctrl。
-fn is_hotkey_modifier_down(window: &Window) -> bool {
+fn is_hotkey_modifier_key(code: WinitKeyCode) -> bool {
     #[cfg(target_os = "macos")]
     {
-        window.is_key_down(Key::RightAlt)
+        code == WinitKeyCode::AltRight
     }
     #[cfg(not(target_os = "macos"))]
     {
-        window.is_key_down(Key::RightCtrl)
+        code == WinitKeyCode::ControlRight
     }
 }
 
@@ -159,164 +166,6 @@ fn hotkey_modifier_label() -> &'static str {
     #[cfg(not(target_os = "macos"))]
     {
         "右Ctrl"
-    }
-}
-
-/// 窗口焦点检测：规避 minifb 0.29 在 macOS 上 `Window::is_active()` 返回值取反的上游缺陷（#414）。
-/// macOS 上 Cocoa 仅在窗口激活时投递点击/键盘事件，配合非拖拽期视口边界过滤即可隔离窗口外与黑边悬停。
-fn is_window_focused(window: &Window) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = window;
-        true
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        window.is_active()
-    }
-}
-
-/// 读取当前主控窗口内容区的实时逻辑尺寸与同源光标坐标（左上角原点）。
-/// 在 macOS 上直接从同一个 `NSWindow.contentView` 同步查询 `bounds`、`isFlipped` 与
-/// `mouseLocationOutsideOfEventStream` + `convertPoint:fromView:nil`，彻底消除 `minifb 0.29`
-/// 全屏/缩放后内部缓存高度陈旧导致 `get_unscaled_mouse_pos()` Y 轴整体上移的问题；
-/// 其他平台或查询失败时安全回退 `window.get_size()` 与 `window.get_unscaled_mouse_pos(MouseMode::Pass)`。
-struct LiveViewportCursor {
-    view_size: (usize, usize),
-    cursor: Option<(f32, f32)>,
-}
-
-fn live_viewport_and_cursor(window: &Window) -> LiveViewportCursor {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(res) = macos_live_viewport_and_cursor(window) {
-            return res;
-        }
-    }
-    LiveViewportCursor {
-        view_size: window.get_size(),
-        cursor: window.get_unscaled_mouse_pos(MouseMode::Pass),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_live_viewport_and_cursor(window: &Window) -> Option<LiveViewportCursor> {
-    use std::ffi::{c_char, c_void};
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSPoint {
-        x: f64,
-        y: f64,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSSize {
-        width: f64,
-        height: f64,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSRect {
-        origin: NSPoint,
-        size: NSSize,
-    }
-
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn sel_registerName(str: *const c_char) -> *const c_void;
-        fn objc_msgSend();
-        #[cfg(target_arch = "x86_64")]
-        fn objc_msgSend_stret();
-    }
-
-    let ns_window = window.get_window_handle();
-    if ns_window.is_null() {
-        return None;
-    }
-
-    // SAFETY: `get_window_handle()` 在 macOS 上返回有效的 `NSWindow*`；此处在主线程（窗口事件循环）
-    // 仅调用只读 AppKit 查询（`contentView` / `bounds` / `isFlipped` / `mouseLocationOutsideOfEventStream` /
-    // `convertPoint:fromView:`），`NSPoint` 为 16 字节双精度结构，在 aarch64 与 x86_64 上均走 `objc_msgSend`。
-    unsafe {
-        let sel_content_view = sel_registerName(c"contentView".as_ptr());
-        let sel_bounds = sel_registerName(c"bounds".as_ptr());
-        let sel_is_flipped = sel_registerName(c"isFlipped".as_ptr());
-        let sel_mouse_loc = sel_registerName(c"mouseLocationOutsideOfEventStream".as_ptr());
-        let sel_convert_pt = sel_registerName(c"convertPoint:fromView:".as_ptr());
-
-        let send_fn: unsafe extern "C" fn() = objc_msgSend;
-        let msg_send_ptr: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void,
-            >(send_fn);
-        let content_view = msg_send_ptr(ns_window, sel_content_view);
-        if content_view.is_null() {
-            return None;
-        }
-
-        #[cfg(target_arch = "x86_64")]
-        let send_rect_fn: unsafe extern "C" fn() = objc_msgSend_stret;
-        #[cfg(not(target_arch = "x86_64"))]
-        let send_rect_fn: unsafe extern "C" fn() = objc_msgSend;
-
-        let msg_send_rect: unsafe extern "C" fn(*mut c_void, *const c_void) -> NSRect =
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *const c_void) -> NSRect,
-            >(send_rect_fn);
-        let rect = msg_send_rect(content_view, sel_bounds);
-        if !rect.size.width.is_finite()
-            || !rect.size.height.is_finite()
-            || rect.size.width < 1.0
-            || rect.size.height < 1.0
-        {
-            return None;
-        }
-
-        let msg_send_bool: unsafe extern "C" fn(*mut c_void, *const c_void) -> i8 =
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *const c_void) -> i8,
-            >(send_fn);
-        let is_flipped = msg_send_bool(content_view, sel_is_flipped) != 0;
-
-        let msg_send_pt: unsafe extern "C" fn(*mut c_void, *const c_void) -> NSPoint =
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *const c_void) -> NSPoint,
-            >(send_fn);
-        let win_pt = msg_send_pt(ns_window, sel_mouse_loc);
-
-        let msg_send_convert: unsafe extern "C" fn(
-            *mut c_void,
-            *const c_void,
-            NSPoint,
-            *mut c_void,
-        ) -> NSPoint = std::mem::transmute::<
-            unsafe extern "C" fn(),
-            unsafe extern "C" fn(*mut c_void, *const c_void, NSPoint, *mut c_void) -> NSPoint,
-        >(send_fn);
-        let view_pt = msg_send_convert(content_view, sel_convert_pt, win_pt, std::ptr::null_mut());
-
-        let cursor = meshdesk_media::input::cocoa_view_point_to_top_left(
-            view_pt.x,
-            view_pt.y,
-            rect.origin.x,
-            rect.origin.y,
-            rect.size.height,
-            is_flipped,
-        );
-        Some(LiveViewportCursor {
-            view_size: (
-                rect.size.width.round() as usize,
-                rect.size.height.round() as usize,
-            ),
-            cursor,
-        })
     }
 }
 
@@ -1170,231 +1019,62 @@ pub fn run_remote_desktop_gui(
         })
         .context("failed to spawn network runtime thread")?;
 
-    let mut width = (cfg.max_width as usize).clamp(640, 1920);
-    let mut height = (width * 9 / 16).max(360);
-    let mut framebuffer = vec![0x0018_1A1Fu32; width * height];
+    let init_width = (cfg.max_width as usize).clamp(640, 1920);
+    let init_height = (init_width * 9 / 16).max(360);
+    let poll_interval = Duration::from_millis((500 / (cfg.fps as u64).clamp(15, 60)).clamp(4, 16));
 
-    let mut window = Window::new(
-        "MeshDesk 远控 - 正在连接...",
-        width,
-        height,
-        WindowOptions {
-            resize: true,
-            scale_mode: ScaleMode::AspectRatioStretch,
-            ..WindowOptions::default()
-        },
-    )
-    .context("failed to create native client window")?;
-    // 按远控目标帧率限制本地窗口刷新率，避免无意义 60Hz 空转消耗 CPU
-    window.set_target_fps((cfg.fps as usize).clamp(15, 60));
+    let event_loop = EventLoop::new().context("failed to create native viewer event loop")?;
+    let mut app = ViewerApp {
+        viewport: None,
+        init_error: None,
+        framebuffer: vec![0x0018_1A1Fu32; init_width * init_height],
+        frame_width: init_width,
+        frame_height: init_height,
+        needs_redraw: true,
+        poll_interval,
+        display_slot,
+        recycle_slot,
+        encoded_slot,
+        stop_flag: Arc::clone(&stop_flag),
+        manual_muted_flag,
+        auto_muted_flag,
+        effective_muted_flag,
+        audio_ring,
+        host_desktop_locked,
+        manual_reconnect_flag,
+        status_text,
+        remote_host_os,
+        shared_notice,
+        live_fps,
+        app_epoch,
+        last_user_input_ms,
+        prio_tx,
+        ctrl_tx,
+        dual_mode,
+        enable_audio: cfg.enable_audio,
+        max_screenshots_mb: cfg.max_screenshots_mb,
+        client_os: PlatformOs::current(),
+        last_host_os: PlatformOs::Unknown,
+        keymap_mode: KeymapMode::Smart,
+        view_scale_mode: ViewScaleMode::Adaptive,
+        view_only: cfg.view_only,
+        is_focused: true,
+        hotkey_mod_down: false,
+        last_cursor_pos: None,
+        input_state: ClientInputState::default(),
+        last_hotkey_time: Instant::now() - Duration::from_secs(1),
+        last_wake_hotkey: None,
+        flash_notice: None,
+        fps_frames: 0,
+        fps_timer: Instant::now(),
+    };
 
-    let client_os = PlatformOs::current();
-    let mut keymap_mode = KeymapMode::Smart;
-    let mut last_host_os = PlatformOs::Unknown;
-    let mut view_only = cfg.view_only;
-    let mut input_state = ClientInputState::default();
-    let mut was_active = true;
-    let mut last_hotkey_time = Instant::now() - Duration::from_secs(1);
-    let mut last_wake_hotkey: Option<Instant> = None;
-    let mut flash_notice: Option<(String, Instant)> = None;
-
-    let mut fps_frames = 0u32;
-    let mut fps_timer = Instant::now();
-
-    while window.is_open() && !stop_flag.load(Ordering::Relaxed) {
-        let host_os = remote_host_os
-            .lock()
-            .map(|os| *os)
-            .unwrap_or(PlatformOs::Unknown);
-        if host_os != last_host_os {
-            input_state.release_all(&prio_tx);
-            last_host_os = host_os;
-        }
-        let mapper = CrossPlatformKeyMapper::new(client_os, host_os, keymap_mode);
-
-        let hotkey_mod = is_hotkey_modifier_down(&window);
-        if hotkey_mod {
-            if window.is_key_down(Key::Escape) {
-                break;
-            }
-            if last_hotkey_time.elapsed() >= Duration::from_millis(350) {
-                let switch_mon = if window.is_key_down(Key::Key1) {
-                    Some(0)
-                } else if window.is_key_down(Key::Key2) {
-                    Some(1)
-                } else if window.is_key_down(Key::Key3) {
-                    Some(2)
-                } else if window.is_key_down(Key::Key4) {
-                    Some(3)
-                } else {
-                    None
-                };
-
-                if let Some(idx) = switch_mon {
-                    let _ = prio_tx.try_send(ControlMessage::SwitchMonitor { monitor_index: idx });
-                    input_state.mouse.reset();
-                    last_hotkey_time = Instant::now();
-                } else if window.is_key_down(Key::R) {
-                    let _ = prio_tx.try_send(ControlMessage::RequestKeyframe);
-                    flash_notice = Some(("已刷新关键帧".to_string(), Instant::now()));
-                    last_hotkey_time = Instant::now();
-                } else if window.is_key_down(Key::W) {
-                    let double_tap = last_wake_hotkey
-                        .is_some_and(|t| t.elapsed() < Duration::from_secs(4));
-                    if double_tap || prio_tx.try_send(ControlMessage::WakeHost).is_err() {
-                        manual_reconnect_flag.store(true, Ordering::Relaxed);
-                        last_wake_hotkey = None;
-                        flash_notice = Some(("正在窗口内强制重连唤醒...".to_string(), Instant::now()));
-                    } else {
-                        last_wake_hotkey = Some(Instant::now());
-                        flash_notice = Some(("已发送唤醒指令（4秒内再按强制重连）".to_string(), Instant::now()));
-                    }
-                    last_hotkey_time = Instant::now();
-                } else if window.is_key_down(Key::K) {
-                    input_state.release_all(&prio_tx);
-                    keymap_mode = keymap_mode.toggle();
-                    info!(?keymap_mode, ?client_os, ?host_os, "toggled keymap mode");
-                    flash_notice = Some((keymap_mode.label_zh().to_string(), Instant::now()));
-                    last_hotkey_time = Instant::now();
-                } else if window.is_key_down(Key::V) {
-                    view_only = !view_only;
-                    if view_only {
-                        input_state.release_all(&prio_tx);
-                    }
-                    info!(view_only, "toggled view-only mode");
-                    flash_notice = Some((
-                        if view_only { "仅观看" } else { "键鼠控制" }.to_string(),
-                        Instant::now(),
-                    ));
-                    last_hotkey_time = Instant::now();
-                } else if window.is_key_down(Key::S) {
-                    match save_screenshot_bmp(&framebuffer, width, height, cfg.max_screenshots_mb) {
-                        Ok(path) => {
-                            info!(path = %path.display(), "saved remote screenshot");
-                            println!("截图已保存：{}", path.display());
-                            flash_notice = Some(("截图已保存".to_string(), Instant::now()));
-                        }
-                        Err(err) => {
-                            warn!(%err, "failed to save screenshot");
-                        }
-                    }
-                    last_hotkey_time = Instant::now();
-                } else if window.is_key_down(Key::M) {
-                    let now_muted = !manual_muted_flag.load(Ordering::Relaxed);
-                    manual_muted_flag.store(now_muted, Ordering::Relaxed);
-                    let effective = now_muted || auto_muted_flag.load(Ordering::Relaxed);
-                    effective_muted_flag.store(effective, Ordering::Relaxed);
-                    if effective
-                        && let Some(ring) = &audio_ring
-                    {
-                        ring.clear();
-                    }
-                    info!(muted = now_muted, "toggled remote audio mute");
-                    flash_notice = Some((
-                        if now_muted { "已静音" } else { "音频开启" }.to_string(),
-                        Instant::now(),
-                    ));
-                    last_hotkey_time = Instant::now();
-                }
-            }
-        }
-
-        if let Some(frame) = display_slot.try_take() {
-            if frame.width != width || frame.height != height {
-                input_state.mouse.reset();
-            }
-            let old_buf = std::mem::replace(&mut framebuffer, frame.xrgb);
-            recycle_slot.push(old_buf);
-            width = frame.width;
-            height = frame.height;
-            fps_frames += 1;
-        }
-
-        if fps_timer.elapsed() >= Duration::from_secs(1) {
-            live_fps.store(fps_frames, Ordering::Relaxed);
-            let current_fps = fps_frames;
-            fps_frames = 0;
-            fps_timer = Instant::now();
-
-            let net_info = status_text
-                .lock()
-                .map(|s| s.clone())
-                .unwrap_or_default();
-            let dropped = encoded_slot.dropped_count() + display_slot.dropped_count();
-            let mut badges = String::new();
-            let host_tag = host_os.short_label();
-            if !host_tag.is_empty() {
-                badges.push_str(&format!(" [{host_tag}]"));
-            }
-            if mapper.is_cross_macos_pair() {
-                badges.push_str(&format!(" [{}]", keymap_mode.label_zh()));
-            }
-            if dual_mode {
-                badges.push_str(" [双端互控]");
-            }
-            if view_only {
-                badges.push_str(" [仅观看]");
-            }
-            if host_desktop_locked.load(Ordering::Relaxed) {
-                badges.push_str(" [已锁屏/安全桌面]");
-            }
-            if manual_muted_flag.load(Ordering::Relaxed) || !cfg.enable_audio {
-                badges.push_str(" [静音]");
-            } else if auto_muted_flag.load(Ordering::Relaxed) {
-                badges.push_str(" [高延迟静音]");
-            }
-            if let Ok(mut shared) = shared_notice.lock()
-                && let Some((msg, at)) = shared.take()
-            {
-                flash_notice = Some((msg, at));
-            }
-            let notice = match &flash_notice {
-                Some((msg, at)) if at.elapsed() < Duration::from_secs(3) => format!(" · [{msg}]"),
-                _ => {
-                    flash_notice = None;
-                    String::new()
-                }
-            };
-            let drop_tag = if dropped > 0 {
-                format!(" · 丢帧:{dropped}")
-            } else {
-                String::new()
-            };
-            let hk = hotkey_modifier_label();
-            window.set_title(&format!(
-                "MeshDesk · {width}×{height} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出"
-            ));
-        }
-
-        window
-            .update_with_buffer(&framebuffer, width, height)
-            .context("failed to present framebuffer")?;
-
-        let is_active = is_window_focused(&window);
-        if was_active && !is_active {
-            input_state.release_all(&prio_tx);
-        }
-        was_active = is_active;
-
-        if is_active && !view_only && !hotkey_mod {
-            let sent_input = forward_window_inputs(
-                &window,
-                (width, height),
-                &mut input_state,
-                mapper,
-                &ctrl_tx,
-                &prio_tx,
-            );
-            if sent_input {
-                last_user_input_ms.store(
-                    app_epoch.elapsed().as_millis() as u64 + 1,
-                    Ordering::Relaxed,
-                );
-            }
-        }
-    }
-
+    let run_res = event_loop.run_app(&mut app);
     stop_flag.store(true, Ordering::Relaxed);
+    if let Some(err) = app.init_error {
+        bail!("{err}");
+    }
+    run_res.context("native viewer event loop failed")?;
     Ok(())
 }
 
@@ -1649,208 +1329,754 @@ pub async fn run_diagnostic_mode(job: DiagnosticJob) -> Result<()> {
     outcome
 }
 
-fn forward_window_inputs(
-    window: &Window,
-    buf_size: (usize, usize),
-    state: &mut ClientInputState,
-    mapper: CrossPlatformKeyMapper,
-    ctrl_tx: &mpsc::Sender<ControlMessage>,
-    prio_tx: &mpsc::Sender<ControlMessage>,
-) -> bool {
-    let now = Instant::now();
-    let (buf_w, buf_h) = buf_size;
-    let LiveViewportCursor {
-        view_size,
-        cursor: raw_mouse,
-    } = live_viewport_and_cursor(window);
-    let dragging = state.buttons.iter().any(|&pressed| pressed);
-    let mut sent = false;
+/// 持有原生 `winit` 窗口与 `softbuffer` 像素渲染表面（字段声明顺序保证 `surface` 先于 `window` 释放）。
+struct ViewportSurface {
+    surface: SoftbufferSurface<Arc<Window>, Arc<Window>>,
+    _context: SoftbufferContext<Arc<Window>>,
+    window: Arc<Window>,
+    surface_size: (u32, u32),
+}
 
-    // 1) 使用与视图尺寸同源的实时视口坐标 + AspectRatioStretch 逆投影，彻底消除窗口与帧缓冲尺寸不一致、
-    // macOS 全屏后 minifb 内部高度陈旧以及上下/左右黑边导致的鼠标偏移；
-    // 非拖拽时移入黑边/窗口外自动忽略，按住拖拽时钳制到远端最近边界以保证拖选顺滑。
-    let cursor_in_viewport = raw_mouse
-        .and_then(|(mx, my)| map_viewport_cursor_to_normalized(mx, my, view_size, buf_size, false))
-        .is_some();
-    if let Some((mx, my)) = raw_mouse
-        && let Some((nx, ny)) =
-            map_viewport_cursor_to_normalized(mx, my, view_size, buf_size, dragging)
-        && let Some((sx, sy)) = state.mouse.on_move(nx, ny, now)
-    {
-        let (minifb_w, minifb_h) = window.get_size();
-        debug!(
-            mx,
-            my,
-            view_w = view_size.0,
-            view_h = view_size.1,
-            minifb_w,
-            minifb_h,
-            buf_w,
-            buf_h,
-            nx = sx,
-            ny = sy,
-            dragging,
-            "mapped viewport cursor to normalized coordinates"
-        );
-        let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
-            x: sx,
-            y: sy,
-        }));
-        sent = true;
+struct ViewerApp {
+    viewport: Option<ViewportSurface>,
+    init_error: Option<String>,
+    framebuffer: Vec<u32>,
+    frame_width: usize,
+    frame_height: usize,
+    needs_redraw: bool,
+    poll_interval: Duration,
+    display_slot: Arc<FreshnessSlot<DecodedDisplayFrame>>,
+    recycle_slot: Arc<FreshnessSlot<Vec<u32>>>,
+    encoded_slot: Arc<FreshnessSlot<RawEncodedVideo>>,
+    stop_flag: Arc<AtomicBool>,
+    manual_muted_flag: Arc<AtomicBool>,
+    auto_muted_flag: Arc<AtomicBool>,
+    effective_muted_flag: Arc<AtomicBool>,
+    audio_ring: Option<Arc<AudioRingBuffer>>,
+    host_desktop_locked: Arc<AtomicBool>,
+    manual_reconnect_flag: Arc<AtomicBool>,
+    status_text: Arc<Mutex<String>>,
+    remote_host_os: Arc<Mutex<PlatformOs>>,
+    shared_notice: Arc<Mutex<Option<(String, Instant)>>>,
+    live_fps: Arc<AtomicU32>,
+    app_epoch: Instant,
+    last_user_input_ms: Arc<AtomicU64>,
+    prio_tx: mpsc::Sender<ControlMessage>,
+    ctrl_tx: mpsc::Sender<ControlMessage>,
+    dual_mode: bool,
+    enable_audio: bool,
+    max_screenshots_mb: u64,
+    client_os: PlatformOs,
+    last_host_os: PlatformOs,
+    keymap_mode: KeymapMode,
+    view_scale_mode: ViewScaleMode,
+    view_only: bool,
+    is_focused: bool,
+    hotkey_mod_down: bool,
+    last_cursor_pos: Option<PhysicalPosition<f64>>,
+    input_state: ClientInputState,
+    last_hotkey_time: Instant,
+    last_wake_hotkey: Option<Instant>,
+    flash_notice: Option<(String, Instant)>,
+    fps_frames: u32,
+    fps_timer: Instant,
+}
+
+impl ViewerApp {
+    fn current_host_os(&mut self) -> PlatformOs {
+        let host_os = self
+            .remote_host_os
+            .lock()
+            .map(|os| *os)
+            .unwrap_or(PlatformOs::Unknown);
+        if host_os != self.last_host_os {
+            self.input_state.release_all(&self.prio_tx);
+            self.last_host_os = host_os;
+        }
+        host_os
     }
 
-    // 2) 离散点击/拖拽起止事件走高优先级 prio_tx，并在按键前强制 flush 挂起坐标确保点击零漂移；
-    // 黑边/窗口外不发起新按下事件，但松开事件始终透传防止远端卡键。
-    let buttons = [
-        (MouseButton::Left, MouseButtonKind::Left),
-        (MouseButton::Right, MouseButtonKind::Right),
-        (MouseButton::Middle, MouseButtonKind::Middle),
-    ];
-    for (idx, (mb, kind)) in buttons.iter().enumerate() {
-        let down = window.get_mouse_down(*mb);
-        if down != state.buttons[idx] {
-            if down && !cursor_in_viewport {
-                continue;
+    fn current_mapper(&mut self) -> CrossPlatformKeyMapper {
+        let host_os = self.current_host_os();
+        CrossPlatformKeyMapper::new(self.client_os, host_os, self.keymap_mode)
+    }
+
+    fn mark_user_input(&self) {
+        self.last_user_input_ms.store(
+            self.app_epoch.elapsed().as_millis() as u64 + 1,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn current_view_size(&self) -> Option<(usize, usize)> {
+        let size = self.viewport.as_ref()?.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            None
+        } else {
+            Some((size.width as usize, size.height as usize))
+        }
+    }
+
+    fn cursor_in_viewport(&self) -> bool {
+        let Some(pos) = self.last_cursor_pos else {
+            return false;
+        };
+        let Some(view_size) = self.current_view_size() else {
+            return false;
+        };
+        map_viewport_cursor_to_normalized_with_mode(
+            pos.x as f32,
+            pos.y as f32,
+            view_size,
+            (self.frame_width, self.frame_height),
+            self.view_scale_mode,
+            false,
+        )
+        .is_some()
+    }
+
+    fn present_frame(&mut self) {
+        let Some(vp) = self.viewport.as_mut() else {
+            return;
+        };
+        let inner = vp.window.inner_size();
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        if vp.surface_size != (inner.width, inner.height)
+            && let (Some(nw), Some(nh)) = (NonZeroU32::new(inner.width), NonZeroU32::new(inner.height))
+        {
+            if let Err(err) = vp.surface.resize(nw, nh) {
+                warn!(
+                    %err,
+                    width = inner.width,
+                    height = inner.height,
+                    "failed to resize softbuffer surface"
+                );
+                return;
             }
-            if let Some((sx, sy)) = state.mouse.flush_pending(now) {
-                let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
+            vp.surface_size = (inner.width, inner.height);
+        }
+        let mut buf = match vp.surface.buffer_mut() {
+            Ok(b) => b,
+            Err(err) => {
+                debug!(%err, "failed to acquire softbuffer pixel buffer");
+                return;
+            }
+        };
+        let _ = blit_xrgb_to_surface(
+            &self.framebuffer,
+            (self.frame_width, self.frame_height),
+            &mut buf,
+            (inner.width as usize, inner.height as usize),
+            self.view_scale_mode,
+        );
+        if let Err(err) = buf.present() {
+            debug!(%err, "failed to present softbuffer frame");
+        }
+    }
+
+    fn update_title(&mut self) {
+        self.live_fps.store(self.fps_frames, Ordering::Relaxed);
+        let current_fps = self.fps_frames;
+        self.fps_frames = 0;
+        self.fps_timer = Instant::now();
+
+        let mapper = self.current_mapper();
+        let host_os = mapper.host_os();
+        let net_info = self
+            .status_text
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let dropped = self.encoded_slot.dropped_count() + self.display_slot.dropped_count();
+        let mut badges = String::new();
+        let host_tag = host_os.short_label();
+        if !host_tag.is_empty() {
+            badges.push_str(&format!(" [{host_tag}]"));
+        }
+        if mapper.is_cross_macos_pair() {
+            badges.push_str(&format!(" [{}]", self.keymap_mode.label_zh()));
+        }
+        if self.view_scale_mode != ViewScaleMode::Adaptive {
+            badges.push_str(&format!(" [{}]", self.view_scale_mode.label_zh()));
+        }
+        if self.dual_mode {
+            badges.push_str(" [双端互控]");
+        }
+        if self.view_only {
+            badges.push_str(" [仅观看]");
+        }
+        if self.host_desktop_locked.load(Ordering::Relaxed) {
+            badges.push_str(" [已锁屏/安全桌面]");
+        }
+        if self.manual_muted_flag.load(Ordering::Relaxed) || !self.enable_audio {
+            badges.push_str(" [静音]");
+        } else if self.auto_muted_flag.load(Ordering::Relaxed) {
+            badges.push_str(" [高延迟静音]");
+        }
+        if let Ok(mut shared) = self.shared_notice.lock()
+            && let Some((msg, at)) = shared.take()
+        {
+            self.flash_notice = Some((msg, at));
+        }
+        let notice = match &self.flash_notice {
+            Some((msg, at)) if at.elapsed() < Duration::from_secs(3) => format!(" · [{msg}]"),
+            _ => {
+                self.flash_notice = None;
+                String::new()
+            }
+        };
+        let drop_tag = if dropped > 0 {
+            format!(" · 丢帧:{dropped}")
+        } else {
+            String::new()
+        };
+        let hk = hotkey_modifier_label();
+        if let Some(vp) = &self.viewport {
+            vp.window.set_title(&format!(
+                "MeshDesk · {}×{} · {net_info} · {current_fps}fps{drop_tag}{badges}{notice}  |  {hk}: 1-4切屏 Z缩放 S截图 V仅观看 M静音 R关键帧 W唤醒/重连 K键位 Esc退出",
+                self.frame_width, self.frame_height
+            ));
+        }
+    }
+
+    fn handle_hotkey(&mut self, code: WinitKeyCode, event_loop: &ActiveEventLoop) {
+        if code == WinitKeyCode::Escape {
+            self.input_state.release_all(&self.prio_tx);
+            self.stop_flag.store(true, Ordering::Relaxed);
+            event_loop.exit();
+            return;
+        }
+        if self.last_hotkey_time.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        match code {
+            WinitKeyCode::Digit1 => {
+                let _ = self
+                    .prio_tx
+                    .try_send(ControlMessage::SwitchMonitor { monitor_index: 0 });
+                self.input_state.mouse.reset();
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::Digit2 => {
+                let _ = self
+                    .prio_tx
+                    .try_send(ControlMessage::SwitchMonitor { monitor_index: 1 });
+                self.input_state.mouse.reset();
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::Digit3 => {
+                let _ = self
+                    .prio_tx
+                    .try_send(ControlMessage::SwitchMonitor { monitor_index: 2 });
+                self.input_state.mouse.reset();
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::Digit4 => {
+                let _ = self
+                    .prio_tx
+                    .try_send(ControlMessage::SwitchMonitor { monitor_index: 3 });
+                self.input_state.mouse.reset();
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyZ => {
+                self.view_scale_mode = self.view_scale_mode.toggle();
+                self.input_state.mouse.reset();
+                self.needs_redraw = true;
+                info!(mode = ?self.view_scale_mode, "toggled viewport scale mode");
+                self.flash_notice = Some((
+                    format!("缩放: {}", self.view_scale_mode.label_zh()),
+                    Instant::now(),
+                ));
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyR => {
+                let _ = self.prio_tx.try_send(ControlMessage::RequestKeyframe);
+                self.flash_notice = Some(("已刷新关键帧".to_string(), Instant::now()));
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyW => {
+                let double_tap = self
+                    .last_wake_hotkey
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+                if double_tap || self.prio_tx.try_send(ControlMessage::WakeHost).is_err() {
+                    self.manual_reconnect_flag.store(true, Ordering::Relaxed);
+                    self.last_wake_hotkey = None;
+                    self.flash_notice =
+                        Some(("正在窗口内强制重连唤醒...".to_string(), Instant::now()));
+                } else {
+                    self.last_wake_hotkey = Some(Instant::now());
+                    self.flash_notice = Some((
+                        "已发送唤醒指令（4秒内再按强制重连）".to_string(),
+                        Instant::now(),
+                    ));
+                }
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyK => {
+                self.input_state.release_all(&self.prio_tx);
+                self.keymap_mode = self.keymap_mode.toggle();
+                let host_os = self.current_host_os();
+                info!(
+                    keymap_mode = ?self.keymap_mode,
+                    client_os = ?self.client_os,
+                    ?host_os,
+                    "toggled keymap mode"
+                );
+                self.flash_notice = Some((self.keymap_mode.label_zh().to_string(), Instant::now()));
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyV => {
+                self.view_only = !self.view_only;
+                if self.view_only {
+                    self.input_state.release_all(&self.prio_tx);
+                }
+                info!(view_only = self.view_only, "toggled view-only mode");
+                self.flash_notice = Some((
+                    if self.view_only {
+                        "仅观看"
+                    } else {
+                        "键鼠控制"
+                    }
+                    .to_string(),
+                    Instant::now(),
+                ));
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyS => {
+                match save_screenshot_bmp(
+                    &self.framebuffer,
+                    self.frame_width,
+                    self.frame_height,
+                    self.max_screenshots_mb,
+                ) {
+                    Ok(path) => {
+                        info!(path = %path.display(), "saved remote screenshot");
+                        println!("截图已保存：{}", path.display());
+                        self.flash_notice = Some(("截图已保存".to_string(), Instant::now()));
+                    }
+                    Err(err) => {
+                        warn!(%err, "failed to save screenshot");
+                    }
+                }
+                self.last_hotkey_time = Instant::now();
+            }
+            WinitKeyCode::KeyM => {
+                let now_muted = !self.manual_muted_flag.load(Ordering::Relaxed);
+                self.manual_muted_flag.store(now_muted, Ordering::Relaxed);
+                let effective = now_muted || self.auto_muted_flag.load(Ordering::Relaxed);
+                self.effective_muted_flag.store(effective, Ordering::Relaxed);
+                if effective
+                    && let Some(ring) = &self.audio_ring
+                {
+                    ring.clear();
+                }
+                info!(muted = now_muted, "toggled remote audio mute");
+                self.flash_notice = Some((
+                    if now_muted {
+                        "已静音"
+                    } else {
+                        "音频开启"
+                    }
+                    .to_string(),
+                    Instant::now(),
+                ));
+                self.last_hotkey_time = Instant::now();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_cursor_moved(&mut self, position: PhysicalPosition<f64>) {
+        self.last_cursor_pos = Some(position);
+        if !self.is_focused || self.view_only || self.hotkey_mod_down {
+            return;
+        }
+        let Some(view_size) = self.current_view_size() else {
+            return;
+        };
+        let buf_size = (self.frame_width, self.frame_height);
+        let dragging = self.input_state.buttons.iter().any(|&pressed| pressed);
+        let now = Instant::now();
+        if let Some((nx, ny)) = map_viewport_cursor_to_normalized_with_mode(
+            position.x as f32,
+            position.y as f32,
+            view_size,
+            buf_size,
+            self.view_scale_mode,
+            dragging,
+        ) && let Some((sx, sy)) = self.input_state.mouse.on_move(nx, ny, now)
+        {
+            debug!(
+                mx = position.x,
+                my = position.y,
+                view_w = view_size.0,
+                view_h = view_size.1,
+                buf_w = buf_size.0,
+                buf_h = buf_size.1,
+                mode = ?self.view_scale_mode,
+                nx = sx,
+                ny = sy,
+                dragging,
+                "mapped viewport cursor to normalized coordinates"
+            );
+            let _ = self
+                .ctrl_tx
+                .try_send(ControlMessage::Input(InputEvent::MouseMove {
                     x: sx,
                     y: sy,
                 }));
+            self.mark_user_input();
+        }
+    }
+
+    fn handle_mouse_input(&mut self, state: ElementState, button: MouseButton) {
+        let (idx, kind) = match button {
+            MouseButton::Left => (0, MouseButtonKind::Left),
+            MouseButton::Right => (1, MouseButtonKind::Right),
+            MouseButton::Middle => (2, MouseButtonKind::Middle),
+            _ => return,
+        };
+        let pressed = state == ElementState::Pressed;
+        if pressed == self.input_state.buttons[idx] {
+            return;
+        }
+        // 非焦点/仅观看/热键态下拒绝发起新按下，但松开事件始终透传以防卡键
+        if pressed
+            && (!self.is_focused
+                || self.view_only
+                || self.hotkey_mod_down
+                || !self.cursor_in_viewport())
+        {
+            return;
+        }
+        let now = Instant::now();
+        if let Some((sx, sy)) = self.input_state.mouse.flush_pending(now) {
+            let _ = self
+                .prio_tx
+                .try_send(ControlMessage::Input(InputEvent::MouseMove {
+                    x: sx,
+                    y: sy,
+                }));
+        }
+        self.input_state.buttons[idx] = pressed;
+        let _ = self
+            .prio_tx
+            .try_send(ControlMessage::Input(InputEvent::MouseButton {
+                button: kind,
+                pressed,
+            }));
+        self.mark_user_input();
+    }
+
+    fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        if !self.is_focused
+            || self.view_only
+            || self.hotkey_mod_down
+            || !self.cursor_in_viewport()
+        {
+            return;
+        }
+        let scale_factor = self
+            .viewport
+            .as_ref()
+            .map(|vp| vp.window.scale_factor())
+            .unwrap_or(1.0);
+        let (raw_dx, raw_dy) = match delta {
+            MouseScrollDelta::LineDelta(x, y) => (x, y),
+            MouseScrollDelta::PixelDelta(pos) => {
+                let denom = (20.0 * scale_factor).max(1.0);
+                ((pos.x / denom) as f32, (pos.y / denom) as f32)
             }
-            state.buttons[idx] = down;
-            let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::MouseButton {
-                button: *kind,
-                pressed: down,
-            }));
-            sent = true;
-        }
-    }
-
-    // 3) 跨平台滚轮归一化（小数累加 + 方向统一 + 防滚飞限幅）
-    if cursor_in_viewport
-        && let Some((sx, sy)) = window.get_scroll_wheel()
-        && let Some((dx, dy)) =
-            state
+        };
+        let host_os = self.current_host_os();
+        if let Some((dx, dy)) =
+            self.input_state
                 .scroll
-                .normalize(sx, sy, mapper.client_os(), mapper.host_os())
-    {
-        if let Some((mx, my)) = state.mouse.flush_pending(now) {
-            let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseMove {
-                x: mx,
-                y: my,
-            }));
+                .normalize(raw_dx, raw_dy, self.client_os, host_os)
+        {
+            let now = Instant::now();
+            if let Some((mx, my)) = self.input_state.mouse.flush_pending(now) {
+                let _ = self
+                    .ctrl_tx
+                    .try_send(ControlMessage::Input(InputEvent::MouseMove {
+                        x: mx,
+                        y: my,
+                    }));
+            }
+            let _ = self
+                .ctrl_tx
+                .try_send(ControlMessage::Input(InputEvent::MouseWheel { dx, dy }));
+            self.mark_user_input();
         }
-        let _ = ctrl_tx.try_send(ControlMessage::Input(InputEvent::MouseWheel { dx, dy }));
-        sent = true;
     }
 
-    // 4) 跨平台键盘映射（追踪实际发给被控端的 KeyCode 集合，离散按键走高优先级 prio_tx 杜绝卡键）
-    let current_remote_keys: HashSet<KeyCode> = window
-        .get_keys()
-        .into_iter()
-        .filter_map(map_minifb_key)
-        .map(|code| mapper.map_key(code))
-        .collect();
-    for code in current_remote_keys.difference(&state.pressed_remote_keys) {
-        let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::Key {
-            key: *code,
-            pressed: true,
-        }));
-        sent = true;
+    fn handle_keyboard_input(
+        &mut self,
+        event: winit::event::KeyEvent,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let PhysicalKey::Code(phys) = event.physical_key else {
+            return;
+        };
+        let pressed = event.state == ElementState::Pressed;
+        if is_hotkey_modifier_key(phys) {
+            self.hotkey_mod_down = pressed;
+            return;
+        }
+        if self.hotkey_mod_down {
+            if pressed && !event.repeat {
+                self.handle_hotkey(phys, event_loop);
+            }
+            return;
+        }
+        let Some(base_code) = map_winit_key(phys) else {
+            return;
+        };
+        let mapper = self.current_mapper();
+        let remote_code = mapper.map_key(base_code);
+        if pressed {
+            if !self.is_focused || self.view_only || event.repeat {
+                return;
+            }
+            if self.input_state.pressed_remote_keys.insert(remote_code) {
+                let _ = self
+                    .prio_tx
+                    .try_send(ControlMessage::Input(InputEvent::Key {
+                        key: remote_code,
+                        pressed: true,
+                    }));
+                self.mark_user_input();
+            }
+        } else if self.input_state.pressed_remote_keys.remove(&remote_code) {
+            let _ = self
+                .prio_tx
+                .try_send(ControlMessage::Input(InputEvent::Key {
+                    key: remote_code,
+                    pressed: false,
+                }));
+            self.mark_user_input();
+        }
     }
-    for code in state.pressed_remote_keys.difference(&current_remote_keys) {
-        let _ = prio_tx.try_send(ControlMessage::Input(InputEvent::Key {
-            key: *code,
-            pressed: false,
-        }));
-        sent = true;
-    }
-    state.pressed_remote_keys = current_remote_keys;
-    sent
 }
 
-fn map_minifb_key(key: Key) -> Option<KeyCode> {
+impl ApplicationHandler for ViewerApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.viewport.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("MeshDesk 远控 - 正在连接...")
+            .with_inner_size(LogicalSize::new(
+                self.frame_width as u32,
+                self.frame_height as u32,
+            ))
+            .with_resizable(true);
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                self.init_error = Some(format!("failed to create native client window: {err}"));
+                self.stop_flag.store(true, Ordering::Relaxed);
+                event_loop.exit();
+                return;
+            }
+        };
+        window.set_ime_allowed(false);
+        let context = match SoftbufferContext::new(Arc::clone(&window)) {
+            Ok(c) => c,
+            Err(err) => {
+                self.init_error = Some(format!("failed to create softbuffer context: {err}"));
+                self.stop_flag.store(true, Ordering::Relaxed);
+                event_loop.exit();
+                return;
+            }
+        };
+        let surface = match SoftbufferSurface::new(&context, Arc::clone(&window)) {
+            Ok(s) => s,
+            Err(err) => {
+                self.init_error = Some(format!("failed to create softbuffer surface: {err}"));
+                self.stop_flag.store(true, Ordering::Relaxed);
+                event_loop.exit();
+                return;
+            }
+        };
+        window.request_redraw();
+        self.viewport = Some(ViewportSurface {
+            surface,
+            _context: context,
+            window,
+            surface_size: (0, 0),
+        });
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.input_state.release_all(&self.prio_tx);
+                self.stop_flag.store(true, Ordering::Relaxed);
+                event_loop.exit();
+            }
+            WindowEvent::RedrawRequested => {
+                self.present_frame();
+            }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.input_state.mouse.reset();
+                self.needs_redraw = true;
+            }
+            WindowEvent::Focused(focused) => {
+                self.is_focused = focused;
+                if !focused {
+                    self.hotkey_mod_down = false;
+                    self.input_state.release_all(&self.prio_tx);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.handle_cursor_moved(position);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.handle_mouse_input(state, button);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.handle_mouse_wheel(delta);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.handle_keyboard_input(event, event_loop);
+            }
+            WindowEvent::DroppedFile(path) => {
+                // Slice 3B 预留接缝：后续接入 ALPN_FILE 拖入远控窗口直接上传
+                debug!(
+                    path = %path.display(),
+                    "file dropped onto viewer window (reserved for Slice 3B)"
+                );
+                self.flash_notice = Some(("文件拖入传输将在后续版本启用".to_string(), Instant::now()));
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.stop_flag.load(Ordering::Relaxed) {
+            self.input_state.release_all(&self.prio_tx);
+            event_loop.exit();
+            return;
+        }
+
+        let _ = self.current_host_os();
+
+        if let Some(frame) = self.display_slot.try_take() {
+            if frame.width != self.frame_width || frame.height != self.frame_height {
+                self.input_state.mouse.reset();
+            }
+            let old_buf = std::mem::replace(&mut self.framebuffer, frame.xrgb);
+            self.recycle_slot.push(old_buf);
+            self.frame_width = frame.width;
+            self.frame_height = frame.height;
+            self.fps_frames += 1;
+            self.needs_redraw = true;
+        }
+
+        if self.fps_timer.elapsed() >= Duration::from_secs(1) {
+            self.update_title();
+        }
+
+        if self.needs_redraw
+            && let Some(vp) = &self.viewport
+        {
+            vp.window.request_redraw();
+            self.needs_redraw = false;
+        }
+
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + self.poll_interval));
+    }
+}
+
+fn map_winit_key(key: WinitKeyCode) -> Option<KeyCode> {
     Some(match key {
-        Key::A => KeyCode::Char('a'),
-        Key::B => KeyCode::Char('b'),
-        Key::C => KeyCode::Char('c'),
-        Key::D => KeyCode::Char('d'),
-        Key::E => KeyCode::Char('e'),
-        Key::F => KeyCode::Char('f'),
-        Key::G => KeyCode::Char('g'),
-        Key::H => KeyCode::Char('h'),
-        Key::I => KeyCode::Char('i'),
-        Key::J => KeyCode::Char('j'),
-        Key::K => KeyCode::Char('k'),
-        Key::L => KeyCode::Char('l'),
-        Key::M => KeyCode::Char('m'),
-        Key::N => KeyCode::Char('n'),
-        Key::O => KeyCode::Char('o'),
-        Key::P => KeyCode::Char('p'),
-        Key::Q => KeyCode::Char('q'),
-        Key::R => KeyCode::Char('r'),
-        Key::S => KeyCode::Char('s'),
-        Key::T => KeyCode::Char('t'),
-        Key::U => KeyCode::Char('u'),
-        Key::V => KeyCode::Char('v'),
-        Key::W => KeyCode::Char('w'),
-        Key::X => KeyCode::Char('x'),
-        Key::Y => KeyCode::Char('y'),
-        Key::Z => KeyCode::Char('z'),
-        Key::Key0 | Key::NumPad0 => KeyCode::Char('0'),
-        Key::Key1 | Key::NumPad1 => KeyCode::Char('1'),
-        Key::Key2 | Key::NumPad2 => KeyCode::Char('2'),
-        Key::Key3 | Key::NumPad3 => KeyCode::Char('3'),
-        Key::Key4 | Key::NumPad4 => KeyCode::Char('4'),
-        Key::Key5 | Key::NumPad5 => KeyCode::Char('5'),
-        Key::Key6 | Key::NumPad6 => KeyCode::Char('6'),
-        Key::Key7 | Key::NumPad7 => KeyCode::Char('7'),
-        Key::Key8 | Key::NumPad8 => KeyCode::Char('8'),
-        Key::Key9 | Key::NumPad9 => KeyCode::Char('9'),
-        Key::Minus | Key::NumPadMinus => KeyCode::Char('-'),
-        Key::Equal => KeyCode::Char('='),
-        Key::NumPadPlus => KeyCode::Char('+'),
-        Key::NumPadAsterisk => KeyCode::Char('*'),
-        Key::LeftBracket => KeyCode::Char('['),
-        Key::RightBracket => KeyCode::Char(']'),
-        Key::Backslash => KeyCode::Char('\\'),
-        Key::Semicolon => KeyCode::Char(';'),
-        Key::Apostrophe => KeyCode::Char('\''),
-        Key::Comma => KeyCode::Char(','),
-        Key::Period | Key::NumPadDot => KeyCode::Char('.'),
-        Key::Slash | Key::NumPadSlash => KeyCode::Char('/'),
-        Key::Backquote => KeyCode::Char('`'),
-        Key::Enter | Key::NumPadEnter => KeyCode::Enter,
-        Key::Tab => KeyCode::Tab,
-        Key::Backspace => KeyCode::Backspace,
-        Key::Escape => KeyCode::Escape,
-        Key::Space => KeyCode::Space,
-        Key::Left => KeyCode::Left,
-        Key::Right => KeyCode::Right,
-        Key::Up => KeyCode::Up,
-        Key::Down => KeyCode::Down,
-        Key::Home => KeyCode::Home,
-        Key::End => KeyCode::End,
-        Key::PageUp => KeyCode::PageUp,
-        Key::PageDown => KeyCode::PageDown,
-        Key::Delete => KeyCode::Delete,
-        Key::LeftShift | Key::RightShift => KeyCode::Shift,
-        Key::LeftCtrl | Key::RightCtrl => KeyCode::Control,
-        Key::LeftAlt | Key::RightAlt => KeyCode::Alt,
-        Key::LeftSuper | Key::RightSuper => KeyCode::Meta,
-        Key::F1 => KeyCode::F(1),
-        Key::F2 => KeyCode::F(2),
-        Key::F3 => KeyCode::F(3),
-        Key::F4 => KeyCode::F(4),
-        Key::F5 => KeyCode::F(5),
-        Key::F6 => KeyCode::F(6),
-        Key::F7 => KeyCode::F(7),
-        Key::F8 => KeyCode::F(8),
-        Key::F9 => KeyCode::F(9),
-        Key::F10 => KeyCode::F(10),
-        Key::F11 => KeyCode::F(11),
-        Key::F12 => KeyCode::F(12),
+        WinitKeyCode::KeyA => KeyCode::Char('a'),
+        WinitKeyCode::KeyB => KeyCode::Char('b'),
+        WinitKeyCode::KeyC => KeyCode::Char('c'),
+        WinitKeyCode::KeyD => KeyCode::Char('d'),
+        WinitKeyCode::KeyE => KeyCode::Char('e'),
+        WinitKeyCode::KeyF => KeyCode::Char('f'),
+        WinitKeyCode::KeyG => KeyCode::Char('g'),
+        WinitKeyCode::KeyH => KeyCode::Char('h'),
+        WinitKeyCode::KeyI => KeyCode::Char('i'),
+        WinitKeyCode::KeyJ => KeyCode::Char('j'),
+        WinitKeyCode::KeyK => KeyCode::Char('k'),
+        WinitKeyCode::KeyL => KeyCode::Char('l'),
+        WinitKeyCode::KeyM => KeyCode::Char('m'),
+        WinitKeyCode::KeyN => KeyCode::Char('n'),
+        WinitKeyCode::KeyO => KeyCode::Char('o'),
+        WinitKeyCode::KeyP => KeyCode::Char('p'),
+        WinitKeyCode::KeyQ => KeyCode::Char('q'),
+        WinitKeyCode::KeyR => KeyCode::Char('r'),
+        WinitKeyCode::KeyS => KeyCode::Char('s'),
+        WinitKeyCode::KeyT => KeyCode::Char('t'),
+        WinitKeyCode::KeyU => KeyCode::Char('u'),
+        WinitKeyCode::KeyV => KeyCode::Char('v'),
+        WinitKeyCode::KeyW => KeyCode::Char('w'),
+        WinitKeyCode::KeyX => KeyCode::Char('x'),
+        WinitKeyCode::KeyY => KeyCode::Char('y'),
+        WinitKeyCode::KeyZ => KeyCode::Char('z'),
+        WinitKeyCode::Digit0 | WinitKeyCode::Numpad0 => KeyCode::Char('0'),
+        WinitKeyCode::Digit1 | WinitKeyCode::Numpad1 => KeyCode::Char('1'),
+        WinitKeyCode::Digit2 | WinitKeyCode::Numpad2 => KeyCode::Char('2'),
+        WinitKeyCode::Digit3 | WinitKeyCode::Numpad3 => KeyCode::Char('3'),
+        WinitKeyCode::Digit4 | WinitKeyCode::Numpad4 => KeyCode::Char('4'),
+        WinitKeyCode::Digit5 | WinitKeyCode::Numpad5 => KeyCode::Char('5'),
+        WinitKeyCode::Digit6 | WinitKeyCode::Numpad6 => KeyCode::Char('6'),
+        WinitKeyCode::Digit7 | WinitKeyCode::Numpad7 => KeyCode::Char('7'),
+        WinitKeyCode::Digit8 | WinitKeyCode::Numpad8 => KeyCode::Char('8'),
+        WinitKeyCode::Digit9 | WinitKeyCode::Numpad9 => KeyCode::Char('9'),
+        WinitKeyCode::Minus | WinitKeyCode::NumpadSubtract => KeyCode::Char('-'),
+        WinitKeyCode::Equal => KeyCode::Char('='),
+        WinitKeyCode::NumpadAdd => KeyCode::Char('+'),
+        WinitKeyCode::NumpadMultiply => KeyCode::Char('*'),
+        WinitKeyCode::BracketLeft => KeyCode::Char('['),
+        WinitKeyCode::BracketRight => KeyCode::Char(']'),
+        WinitKeyCode::Backslash => KeyCode::Char('\\'),
+        WinitKeyCode::Semicolon => KeyCode::Char(';'),
+        WinitKeyCode::Quote => KeyCode::Char('\''),
+        WinitKeyCode::Comma => KeyCode::Char(','),
+        WinitKeyCode::Period | WinitKeyCode::NumpadDecimal => KeyCode::Char('.'),
+        WinitKeyCode::Slash | WinitKeyCode::NumpadDivide => KeyCode::Char('/'),
+        WinitKeyCode::Backquote => KeyCode::Char('`'),
+        WinitKeyCode::Enter | WinitKeyCode::NumpadEnter => KeyCode::Enter,
+        WinitKeyCode::Tab => KeyCode::Tab,
+        WinitKeyCode::Backspace => KeyCode::Backspace,
+        WinitKeyCode::Escape => KeyCode::Escape,
+        WinitKeyCode::Space => KeyCode::Space,
+        WinitKeyCode::ArrowLeft => KeyCode::Left,
+        WinitKeyCode::ArrowRight => KeyCode::Right,
+        WinitKeyCode::ArrowUp => KeyCode::Up,
+        WinitKeyCode::ArrowDown => KeyCode::Down,
+        WinitKeyCode::Home => KeyCode::Home,
+        WinitKeyCode::End => KeyCode::End,
+        WinitKeyCode::PageUp => KeyCode::PageUp,
+        WinitKeyCode::PageDown => KeyCode::PageDown,
+        WinitKeyCode::Delete => KeyCode::Delete,
+        WinitKeyCode::ShiftLeft | WinitKeyCode::ShiftRight => KeyCode::Shift,
+        WinitKeyCode::ControlLeft | WinitKeyCode::ControlRight => KeyCode::Control,
+        WinitKeyCode::AltLeft | WinitKeyCode::AltRight => KeyCode::Alt,
+        WinitKeyCode::SuperLeft | WinitKeyCode::SuperRight => KeyCode::Meta,
+        WinitKeyCode::F1 => KeyCode::F(1),
+        WinitKeyCode::F2 => KeyCode::F(2),
+        WinitKeyCode::F3 => KeyCode::F(3),
+        WinitKeyCode::F4 => KeyCode::F(4),
+        WinitKeyCode::F5 => KeyCode::F(5),
+        WinitKeyCode::F6 => KeyCode::F(6),
+        WinitKeyCode::F7 => KeyCode::F(7),
+        WinitKeyCode::F8 => KeyCode::F(8),
+        WinitKeyCode::F9 => KeyCode::F(9),
+        WinitKeyCode::F10 => KeyCode::F(10),
+        WinitKeyCode::F11 => KeyCode::F(11),
+        WinitKeyCode::F12 => KeyCode::F(12),
         _ => return None,
     })
 }

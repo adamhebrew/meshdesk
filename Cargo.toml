@@ -23,14 +23,15 @@ enigo = "0.6"
 iroh = "1"
 iroh-mdns-address-lookup = "0.6"
 iroh-tickets = "1"
-minifb = "0.29"
 openh264 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+softbuffer = "0.4"
 tokio = { version = "1", features = ["full"] }
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+winit = "0.30"
 xcap = "0.10"
 
 meshdesk-proto = { path = "crates/meshdesk-proto" }
