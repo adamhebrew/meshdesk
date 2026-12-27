@@ -238,11 +238,10 @@ jobs:
       - name: Package Linux relay deployment config
         run: |
           python3 deploy/relay/build_standalone_compose.py
-          mkdir -p dist/meshdesk-relay-deploy/admin_ui
+          mkdir -p dist/meshdesk-relay-deploy
           cp deploy/relay/Dockerfile dist/meshdesk-relay-deploy/
           cp deploy/relay/entrypoint.sh dist/meshdesk-relay-deploy/
-          cp deploy/relay/admin_server.py dist/meshdesk-relay-deploy/
-          cp deploy/relay/admin_ui/index.html dist/meshdesk-relay-deploy/admin_ui/
+          cp deploy/relay/Caddyfile dist/meshdesk-relay-deploy/
           cp deploy/relay/docker-compose.yml dist/meshdesk-relay-deploy/
           cp deploy/relay/.env.example dist/meshdesk-relay-deploy/
           cp deploy/relay/relay.toml.example dist/meshdesk-relay-deploy/
