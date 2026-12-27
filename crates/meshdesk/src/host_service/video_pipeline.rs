@@ -12,10 +12,11 @@ use meshdesk_media::{
     convert::compute_target_dims,
     freshness::FreshnessSlot,
     input::MonitorBounds,
+    power::{DisplayAwakeGuard, is_input_desktop_accessible, wake_display_now},
 };
 use meshdesk_proto::{
-    CODEC_H264, ControlMessage, FLAG_KEYFRAME, InputEvent, PlatformOs, VideoFrameHeader,
-    write_video_frame,
+    CODEC_H264, ControlMessage, FLAG_KEYFRAME, HostDesktopState, InputEvent, PlatformOs,
+    VideoFrameHeader, write_video_frame,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
@@ -108,6 +109,8 @@ const VIDEO_SEND_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_CONSECUTIVE_SEND_FAILURES: u32 = 8;
 /// 连续采图失败达到阈值自动重建 `ScreenCapturer`（兼容 Windows UAC/锁屏与 macOS 休眠唤醒）。
 const CAPTURE_RECREATE_THRESHOLD: u32 = 5;
+/// 周期性检测显示器分辨率 / DPI / 虚拟桌面原点变化的轮询间隔。
+const MONITOR_BOUNDS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendRecoveryAction {
@@ -151,6 +154,38 @@ pub(crate) fn should_recreate_capturer(error_streak: u32) -> bool {
     error_streak > 0 && error_streak.is_multiple_of(CAPTURE_RECREATE_THRESHOLD)
 }
 
+/// 采图连续失败时的退避间隔：从 50ms 指数退避至 1500ms，避免锁屏/息屏期间空转耗 CPU。
+pub(crate) fn compute_capture_error_backoff(error_streak: u32) -> Duration {
+    let shift = error_streak.saturating_sub(1).min(5);
+    let ms = 50u64.saturating_mul(1u64 << shift).min(1500);
+    Duration::from_millis(ms)
+}
+
+fn emit_stream_info(
+    ctrl_tx: &tokio_mpsc::Sender<ControlMessage>,
+    input_tx: &Option<mpsc::SyncSender<InputCommand>>,
+    capturer: &ScreenCapturer,
+    max_width: usize,
+    fps: u8,
+) {
+    let (sw, sh) = capturer.screen_dimensions();
+    let (ew, eh) = compute_target_dims(sw as usize, sh as usize, max_width);
+    if let Some(tx) = input_tx {
+        let _ = tx.try_send(InputCommand::UpdateBounds(capturer.monitor_bounds()));
+    }
+    let _ = ctrl_tx.try_send(ControlMessage::StreamInfo {
+        width: ew as u16,
+        height: eh as u16,
+        fps,
+        codec: "h264".to_string(),
+        screen_width: sw,
+        screen_height: sh,
+        monitor_index: capturer.monitor_index(),
+        monitor_count: capturer.monitor_count(),
+        host_os: PlatformOs::current(),
+    });
+}
+
 /// 根据目标帧率与连续静止帧计数计算采图间隔：静止超过 1 秒后平滑降频至 ≤6.6 FPS 以控制空闲 CPU。
 pub(crate) fn compute_capture_interval(cur_fps: u8, static_streak: u32) -> Duration {
     let base_interval = Duration::from_secs_f64(1.0 / cur_fps.max(1) as f64);
@@ -173,6 +208,7 @@ fn now_us() -> u64 {
 pub struct VideoPipeline {
     stop_flag: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
+    wake_requested: Arc<AtomicBool>,
     abr: AdaptiveController,
     settings: Arc<Mutex<DynamicStreamSettings>>,
 }
@@ -218,6 +254,7 @@ impl VideoPipeline {
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_idr = Arc::new(AtomicBool::new(false));
+        let wake_requested = Arc::new(AtomicBool::new(false));
         let active_max_width = Arc::new(AtomicUsize::new(layout.max_width as usize));
         let settings = Arc::new(Mutex::new(DynamicStreamSettings {
             bitrate_kbps: layout.bitrate_kbps,
@@ -231,6 +268,7 @@ impl VideoPipeline {
 
         let cap_stop = Arc::clone(&stop_flag);
         let cap_idr = Arc::clone(&force_idr);
+        let cap_wake = Arc::clone(&wake_requested);
         let cap_slot = Arc::clone(&slot);
         let cap_settings = Arc::clone(&settings);
         let cap_ctrl_tx = ctrl_tx;
@@ -240,6 +278,10 @@ impl VideoPipeline {
         std::thread::Builder::new()
             .name("meshdesk-capture-encode".to_string())
             .spawn(move || {
+                // 活跃远控期间持有系统防息屏/防休眠断言，并在启动时主动唤醒显示器
+                let _awake_guard = DisplayAwakeGuard::acquire();
+                wake_display_now();
+
                 let mut capturer = match ScreenCapturer::by_index(layout.monitor_index) {
                     Ok(c) => c,
                     Err(err) => {
@@ -267,12 +309,40 @@ impl VideoPipeline {
 
                 let mut cur_fps = layout.fps;
                 let mut cur_mon = layout.monitor_index;
+                let mut cur_bounds = capturer.monitor_bounds();
+                let mut last_bounds_poll = Instant::now();
+                let mut last_frame_dims: Option<(usize, usize)> = None;
+                let mut reported_host_state = HostDesktopState::Active;
                 let mut frame_id = 1u64;
                 let mut static_streak: u32 = 0;
                 let mut capture_error_streak: u32 = 0;
 
                 while !cap_stop.load(Ordering::Relaxed) {
                     let tick = Instant::now();
+
+                    if cap_wake.swap(false, Ordering::Relaxed) {
+                        wake_display_now();
+                        match ScreenCapturer::by_index(cur_mon) {
+                            Ok(new_cap) => {
+                                cur_mon = new_cap.monitor_index();
+                                cur_bounds = new_cap.monitor_bounds();
+                                last_frame_dims = None;
+                                capture_error_streak = 0;
+                                emit_stream_info(
+                                    &cap_ctrl_tx,
+                                    &cap_input_tx,
+                                    &new_cap,
+                                    cap_max_w.load(Ordering::Relaxed),
+                                    cur_fps,
+                                );
+                                capturer = new_cap;
+                                encoder.force_keyframe();
+                                info!(monitor = cur_mon, bounds = ?cur_bounds, "host wake refreshed capturer");
+                            }
+                            Err(err) => warn!(%err, "host wake failed to refresh capturer"),
+                        }
+                        cap_idr.store(true, Ordering::Relaxed);
+                    }
 
                     let (do_reconf, do_switch, target_br, target_fps, target_mon) = {
                         let mut guard = cap_settings.lock().unwrap_or_else(|e| e.into_inner());
@@ -299,21 +369,10 @@ impl VideoPipeline {
                                     monitor = new_cap.monitor_index(),
                                     sw, sh, ew, eh, "switched active monitor"
                                 );
-                                if let Some(tx) = &cap_input_tx {
-                                    let _ = tx.try_send(InputCommand::UpdateBounds(new_cap.monitor_bounds()));
-                                }
-                                let _ = cap_ctrl_tx.try_send(ControlMessage::StreamInfo {
-                                    width: ew as u16,
-                                    height: eh as u16,
-                                    fps: cur_fps,
-                                    codec: "h264".to_string(),
-                                    screen_width: sw,
-                                    screen_height: sh,
-                                    monitor_index: new_cap.monitor_index(),
-                                    monitor_count: new_cap.monitor_count(),
-                                    host_os: PlatformOs::current(),
-                                });
+                                emit_stream_info(&cap_ctrl_tx, &cap_input_tx, &new_cap, mw, cur_fps);
                                 cur_mon = new_cap.monitor_index();
+                                cur_bounds = new_cap.monitor_bounds();
+                                last_frame_dims = None;
                                 capturer = new_cap;
                                 capture_error_streak = 0;
                                 encoder.force_keyframe();
@@ -335,36 +394,117 @@ impl VideoPipeline {
                         }
                     }
 
+                    // 周期性检测运行期分辨率、DPI 缩放或虚拟桌面原点变化并热同步输入边界
+                    if last_bounds_poll.elapsed() >= MONITOR_BOUNDS_POLL_INTERVAL {
+                        last_bounds_poll = Instant::now();
+                        if let Ok(monitors) = ScreenCapturer::list_monitors()
+                            && !monitors.is_empty()
+                        {
+                            let safe_idx = cur_mon % monitors.len();
+                            let latest_bounds = monitors[safe_idx].bounds();
+                            if latest_bounds != cur_bounds
+                                || monitors.len() != capturer.monitor_count()
+                            {
+                                info!(
+                                    old = ?cur_bounds,
+                                    new = ?latest_bounds,
+                                    "detected runtime monitor bounds/DPI change; refreshing capturer"
+                                );
+                                if let Ok(new_cap) = ScreenCapturer::by_index(safe_idx) {
+                                    cur_mon = new_cap.monitor_index();
+                                    cur_bounds = new_cap.monitor_bounds();
+                                    last_frame_dims = None;
+                                    emit_stream_info(
+                                        &cap_ctrl_tx,
+                                        &cap_input_tx,
+                                        &new_cap,
+                                        cap_max_w.load(Ordering::Relaxed),
+                                        cur_fps,
+                                    );
+                                    capturer = new_cap;
+                                    encoder.force_keyframe();
+                                }
+                            }
+                        }
+                    }
+
                     let captured = match capturer.capture() {
                         Ok(f) => {
                             capture_error_streak = 0;
+                            if reported_host_state != HostDesktopState::Active {
+                                reported_host_state = HostDesktopState::Active;
+                                let _ = cap_ctrl_tx.try_send(ControlMessage::HostStatus {
+                                    state: HostDesktopState::Active,
+                                    message: "被控端桌面已恢复".to_string(),
+                                });
+                                last_bounds_poll = Instant::now() - MONITOR_BOUNDS_POLL_INTERVAL;
+                                cap_idr.store(true, Ordering::Relaxed);
+                            }
+                            let dims = (f.width, f.height);
+                            if last_frame_dims.is_some_and(|prev| prev != dims) {
+                                info!(
+                                    old = ?last_frame_dims,
+                                    new = ?dims,
+                                    "captured frame dimensions changed; refreshing bounds and IDR"
+                                );
+                                if let Ok(new_cap) = ScreenCapturer::by_index(cur_mon) {
+                                    cur_mon = new_cap.monitor_index();
+                                    cur_bounds = new_cap.monitor_bounds();
+                                    emit_stream_info(
+                                        &cap_ctrl_tx,
+                                        &cap_input_tx,
+                                        &new_cap,
+                                        cap_max_w.load(Ordering::Relaxed),
+                                        cur_fps,
+                                    );
+                                    capturer = new_cap;
+                                }
+                                encoder.force_keyframe();
+                            }
+                            last_frame_dims = Some(dims);
                             f
                         }
                         Err(err) => {
                             capture_error_streak = capture_error_streak.saturating_add(1);
                             warn!(%err, streak = capture_error_streak, "screen capture error");
+                            let next_state = if !is_input_desktop_accessible() {
+                                HostDesktopState::LockedOrSecureDesktop
+                            } else if capture_error_streak >= CAPTURE_RECREATE_THRESHOLD {
+                                HostDesktopState::CaptureUnavailable
+                            } else {
+                                reported_host_state
+                            };
+                            if next_state != reported_host_state {
+                                reported_host_state = next_state;
+                                let message = match next_state {
+                                    HostDesktopState::LockedOrSecureDesktop => {
+                                        "被控端已锁屏或处于安全桌面，解锁后将自动恢复".to_string()
+                                    }
+                                    HostDesktopState::CaptureUnavailable => {
+                                        "被控端屏幕采集暂时中断，正在自动恢复...".to_string()
+                                    }
+                                    HostDesktopState::Active => String::new(),
+                                };
+                                let _ = cap_ctrl_tx.try_send(ControlMessage::HostStatus {
+                                    state: next_state,
+                                    message,
+                                });
+                            }
                             if should_recreate_capturer(capture_error_streak) {
                                 warn!(monitor = cur_mon, "recreating screen capturer after consecutive errors");
                                 match ScreenCapturer::by_index(cur_mon) {
                                     Ok(new_cap) => {
                                         let (sw, sh) = new_cap.screen_dimensions();
-                                        let mw = cap_max_w.load(Ordering::Relaxed);
-                                        let (ew, eh) = compute_target_dims(sw as usize, sh as usize, mw);
-                                        if let Some(tx) = &cap_input_tx {
-                                            let _ = tx.try_send(InputCommand::UpdateBounds(new_cap.monitor_bounds()));
-                                        }
-                                        let _ = cap_ctrl_tx.try_send(ControlMessage::StreamInfo {
-                                            width: ew as u16,
-                                            height: eh as u16,
-                                            fps: cur_fps,
-                                            codec: "h264".to_string(),
-                                            screen_width: sw,
-                                            screen_height: sh,
-                                            monitor_index: new_cap.monitor_index(),
-                                            monitor_count: new_cap.monitor_count(),
-                                            host_os: PlatformOs::current(),
-                                        });
+                                        emit_stream_info(
+                                            &cap_ctrl_tx,
+                                            &cap_input_tx,
+                                            &new_cap,
+                                            cap_max_w.load(Ordering::Relaxed),
+                                            cur_fps,
+                                        );
                                         cur_mon = new_cap.monitor_index();
+                                        cur_bounds = new_cap.monitor_bounds();
+                                        last_frame_dims = None;
                                         capturer = new_cap;
                                         capture_error_streak = 0;
                                         encoder.force_keyframe();
@@ -375,7 +515,7 @@ impl VideoPipeline {
                                     }
                                 }
                             }
-                            std::thread::sleep(Duration::from_millis(50));
+                            std::thread::sleep(compute_capture_error_backoff(capture_error_streak));
                             continue;
                         }
                     };
@@ -519,11 +659,17 @@ impl VideoPipeline {
                     }
                 }
             }
+            // 若发送协程因连续失败非正常退出，立即联动终止采图线程并关闭 QUIC 连接，杜绝“控制流活着、视频流死了”的半死状态
+            if !tx_stop.swap(true, Ordering::Relaxed) {
+                warn!("video sender exited unexpectedly; closing connection to trigger clean reconnect");
+                tx_conn.close(2u32.into(), b"video pipeline stopped");
+            }
         });
 
         Self {
             stop_flag,
             force_idr,
+            wake_requested,
             abr,
             settings,
         }
@@ -545,6 +691,11 @@ impl VideoPipeline {
     }
 
     pub fn request_keyframe(&self) {
+        self.force_idr.store(true, Ordering::Relaxed);
+    }
+
+    pub fn request_wake(&self) {
+        self.wake_requested.store(true, Ordering::Relaxed);
         self.force_idr.store(true, Ordering::Relaxed);
     }
 
@@ -584,6 +735,17 @@ mod tests {
         assert!(should_recreate_capturer(5));
         assert!(!should_recreate_capturer(6));
         assert!(should_recreate_capturer(10));
+    }
+
+    #[test]
+    fn capture_error_backoff_scales_exponentially_and_caps() {
+        assert_eq!(compute_capture_error_backoff(1), Duration::from_millis(50));
+        assert_eq!(compute_capture_error_backoff(2), Duration::from_millis(100));
+        assert_eq!(compute_capture_error_backoff(3), Duration::from_millis(200));
+        assert_eq!(compute_capture_error_backoff(4), Duration::from_millis(400));
+        assert_eq!(compute_capture_error_backoff(5), Duration::from_millis(800));
+        assert_eq!(compute_capture_error_backoff(6), Duration::from_millis(1500));
+        assert_eq!(compute_capture_error_backoff(100), Duration::from_millis(1500));
     }
 
     #[test]

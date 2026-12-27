@@ -181,6 +181,16 @@ fn default_bitrate_kbps() -> u32 {
     4000
 }
 
+/// 被控端桌面当前可用状态（用于区分正常桌面、锁屏/UAC 安全桌面与采图异常）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostDesktopState {
+    #[default]
+    Active,
+    LockedOrSecureDesktop,
+    CaptureUnavailable,
+}
+
 /// 控制双向流上的消息类型。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -243,6 +253,14 @@ pub enum ControlMessage {
     SwitchMonitor { monitor_index: usize },
     /// 客户端请求立即发送关键帧（IDR），用于丢帧或重连快速恢复
     RequestKeyframe,
+    /// 客户端请求唤醒被控端显示器并重建采图管线/补发关键帧
+    WakeHost,
+    /// 被控端上报当前桌面可用性状态（锁屏/安全桌面/恢复正常）
+    HostStatus {
+        state: HostDesktopState,
+        #[serde(default)]
+        message: String,
+    },
     /// 双向剪贴板纯文本同步
     ClipboardText { text: String },
     /// 客户端发送键鼠输入事件
@@ -580,6 +598,28 @@ mod tests {
         let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");
         match parsed {
             ControlMessage::StreamInfo { host_os, .. } => assert_eq!(host_os, PlatformOs::Macos),
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wake_host_and_host_status_roundtrip() {
+        let wake = serde_json::to_vec(&ControlMessage::WakeHost).expect("serialize wake");
+        assert!(matches!(
+            serde_json::from_slice::<ControlMessage>(&wake).expect("parse wake"),
+            ControlMessage::WakeHost
+        ));
+
+        let status = ControlMessage::HostStatus {
+            state: HostDesktopState::LockedOrSecureDesktop,
+            message: "locked".to_string(),
+        };
+        let json = serde_json::to_vec(&status).expect("serialize status");
+        match serde_json::from_slice::<ControlMessage>(&json).expect("parse status") {
+            ControlMessage::HostStatus { state, message } => {
+                assert_eq!(state, HostDesktopState::LockedOrSecureDesktop);
+                assert_eq!(message, "locked");
+            }
             other => panic!("unexpected message: {other:?}"),
         }
     }

@@ -199,6 +199,9 @@ fn build_bounded_runtime(workers: usize) -> Result<tokio::runtime::Runtime> {
 }
 
 fn main() -> Result<()> {
+    // Windows 下尽早声明 Per-Monitor DPI Aware v2，统一采图与输入注入坐标系
+    meshdesk_media::power::init_process_dpi_awareness();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -465,6 +468,10 @@ mod doc_contract_tests {
         assert!(
             readme.contains("+ K"),
             "README.md 缺少 K 键位切换（智能键位/直通键位）快捷键说明"
+        );
+        assert!(
+            readme.contains("+ W"),
+            "README.md 缺少 W 唤醒被控端/强制重连快捷键说明"
         );
         assert!(
             !readme.contains("releases/download/v0.1.0/"),

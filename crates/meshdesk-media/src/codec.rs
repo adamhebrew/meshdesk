@@ -160,12 +160,16 @@ pub enum WatchdogAction {
 /// 客户端防画面卡死看门狗状态机：
 /// - 首帧超时：1.2s 触发关键帧重试，5.0s 仍无首帧则触发强制重连；
 /// - 丢帧/解码异常滞留：处于 `awaiting_idr` 时每 800ms 请求一次 IDR，超过 3.5s 未恢复则触发强制重连；
-/// - 静止桌面零误报：画面已同步且无用户交互时不触发误重连；若有键鼠交互后 1.5s 无新帧到达则温和触发一次 IDR 探测。
+/// - 静止桌面零误报：画面已同步且无用户交互时不触发误重连；
+/// - 操作无响应分级升级：有键鼠交互后 1.5s 无新帧触发 IDR 探测，3.5s 二次探测，6.0s 仍无帧则升级为强制重连；
+/// - 被控端主动上报锁屏/安全桌面（`host_paused == true`）时暂停误重连，等待解锁后自动恢复。
 #[derive(Debug, Clone)]
 pub struct VideoWatchdog {
     session_started_at: Instant,
     last_frame_at: Option<Instant>,
     last_input_at: Option<Instant>,
+    input_stall_since: Option<Instant>,
+    input_stall_retries: u8,
     awaiting_idr_since: Option<Instant>,
     last_idr_sent_at: Option<Instant>,
     idr_retries: u8,
@@ -177,12 +181,16 @@ impl VideoWatchdog {
     const AWAITING_IDR_RETRY_INTERVAL: Duration = Duration::from_millis(800);
     const AWAITING_IDR_RECONNECT_TIMEOUT: Duration = Duration::from_millis(3500);
     const INPUT_STALL_PROBE_DELAY: Duration = Duration::from_millis(1500);
+    const INPUT_STALL_RETRY_INTERVAL: Duration = Duration::from_millis(2000);
+    const INPUT_STALL_RECONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
     pub fn new(started_at: Instant) -> Self {
         Self {
             session_started_at: started_at,
             last_frame_at: None,
             last_input_at: None,
+            input_stall_since: None,
+            input_stall_retries: 0,
             awaiting_idr_since: None,
             last_idr_sent_at: None,
             idr_retries: 0,
@@ -191,13 +199,22 @@ impl VideoWatchdog {
 
     pub fn on_frame_received(&mut self, now: Instant) {
         self.last_frame_at = Some(now);
+        self.input_stall_since = None;
+        self.input_stall_retries = 0;
     }
 
     pub fn on_user_input(&mut self, now: Instant) {
         self.last_input_at = Some(now);
     }
 
-    pub fn tick(&mut self, now: Instant, awaiting_idr: bool) -> WatchdogAction {
+    pub fn tick(&mut self, now: Instant, awaiting_idr: bool, host_paused: bool) -> WatchdogAction {
+        if host_paused {
+            self.input_stall_since = None;
+            self.input_stall_retries = 0;
+            self.awaiting_idr_since = None;
+            return WatchdogAction::Healthy;
+        }
+
         // 1) 尚未收到任何首帧
         if self.last_frame_at.is_none() {
             let elapsed = now.saturating_duration_since(self.session_started_at);
@@ -243,22 +260,36 @@ impl VideoWatchdog {
             return WatchdogAction::Healthy;
         }
 
-        // 3) 已同步正常画面：清零恢复计数；仅当有新键鼠操作后 1.5s 无帧更新时温和补发一次 IDR
+        // 3) 已同步正常画面：清零恢复计数；有新键鼠交互后持续无帧则从 IDR 探测升级为强制重连
         self.awaiting_idr_since = None;
         self.idr_retries = 0;
 
         if let (Some(frame_at), Some(input_at)) = (self.last_frame_at, self.last_input_at)
             && input_at > frame_at
-            && now.saturating_duration_since(input_at) >= Self::INPUT_STALL_PROBE_DELAY
         {
-            let due = self.last_idr_sent_at.is_none_or(|prev| {
-                prev < input_at
-                    && now.saturating_duration_since(prev) >= Self::INPUT_STALL_PROBE_DELAY
-            });
-            if due {
-                self.last_idr_sent_at = Some(now);
-                return WatchdogAction::RequestKeyframe { attempt: 1 };
+            let stall_since = *self.input_stall_since.get_or_insert(input_at);
+            let stalled_for = now.saturating_duration_since(stall_since);
+            if stalled_for >= Self::INPUT_STALL_RECONNECT_TIMEOUT {
+                return WatchdogAction::ForceReconnect {
+                    reason: "操作后画面持续无响应，自动重连恢复",
+                };
             }
+            if stalled_for >= Self::INPUT_STALL_PROBE_DELAY {
+                let due = self.last_idr_sent_at.is_none_or(|prev| {
+                    prev < stall_since
+                        || now.saturating_duration_since(prev) >= Self::INPUT_STALL_RETRY_INTERVAL
+                });
+                if due {
+                    self.last_idr_sent_at = Some(now);
+                    self.input_stall_retries = self.input_stall_retries.saturating_add(1);
+                    return WatchdogAction::RequestKeyframe {
+                        attempt: self.input_stall_retries,
+                    };
+                }
+            }
+        } else {
+            self.input_stall_since = None;
+            self.input_stall_retries = 0;
         }
 
         WatchdogAction::Healthy
@@ -306,6 +337,7 @@ pub struct H264Encoder {
     bitrate_kbps: u32,
     fps: u8,
     encoded_frames: u64,
+    last_encoded_dims: Option<(usize, usize)>,
     yuv_scratch: Vec<u8>,
     last_fingerprint: Option<u64>,
     pending_force_idr: bool,
@@ -324,6 +356,7 @@ impl H264Encoder {
             bitrate_kbps,
             fps,
             encoded_frames: 0,
+            last_encoded_dims: None,
             yuv_scratch: Vec::new(),
             last_fingerprint: None,
             pending_force_idr: true,
@@ -355,6 +388,7 @@ impl H264Encoder {
         self.encoder = Self::build_encoder(bitrate_kbps, fps)?;
         self.bitrate_kbps = bitrate_kbps;
         self.fps = fps;
+        self.last_encoded_dims = None;
         self.last_fingerprint = None;
         self.pending_force_idr = true;
         self.encoder.force_intra_frame();
@@ -377,7 +411,11 @@ impl H264Encoder {
         src_h: usize,
         force_idr: bool,
     ) -> Result<Option<H264EncodedPacket>> {
-        let need_idr = force_idr || self.pending_force_idr;
+        let (dst_w, dst_h) = compute_target_dims(src_w, src_h, self.max_width);
+        let dims_changed = self
+            .last_encoded_dims
+            .is_some_and(|prev| prev != (dst_w, dst_h));
+        let need_idr = force_idr || self.pending_force_idr || dims_changed;
         let fp = frame_fingerprint_rgba(rgba, src_w, src_h);
         if !need_idr && self.last_fingerprint == Some(fp) {
             return Ok(None);
@@ -413,6 +451,15 @@ impl H264Encoder {
         force_idr: bool,
     ) -> Result<H264EncodedPacket> {
         let (dst_w, dst_h) = compute_target_dims(src_w, src_h, self.max_width);
+        let dims_changed = self
+            .last_encoded_dims
+            .is_some_and(|prev| prev != (dst_w, dst_h));
+        if dims_changed {
+            self.encoder = Self::build_encoder(self.bitrate_kbps, self.fps)?;
+            self.last_fingerprint = None;
+            self.pending_force_idr = true;
+        }
+
         rgba_to_i420_scaled_into(rgba, src_w, src_h, dst_w, dst_h, &mut self.yuv_scratch);
 
         let y_size = dst_w * dst_h;
@@ -426,7 +473,7 @@ impl H264Encoder {
         };
 
         let is_periodic_idr = self.encoded_frames.is_multiple_of(PERIODIC_IDR_INTERVAL_FRAMES);
-        let want_idr = force_idr || is_periodic_idr;
+        let want_idr = force_idr || dims_changed || is_periodic_idr;
         if want_idr {
             self.encoder.force_intra_frame();
         }
@@ -438,6 +485,7 @@ impl H264Encoder {
         let data = bitstream.to_vec();
         if !data.is_empty() {
             self.pending_force_idr = false;
+            self.last_encoded_dims = Some((dst_w, dst_h));
             self.encoded_frames += 1;
         }
 
@@ -552,17 +600,20 @@ mod tests {
         let t0 = Instant::now();
         let mut wd = VideoWatchdog::new(t0);
 
-        assert_eq!(wd.tick(t0 + Duration::from_millis(500), true), WatchdogAction::Healthy);
         assert_eq!(
-            wd.tick(t0 + Duration::from_millis(1300), true),
+            wd.tick(t0 + Duration::from_millis(500), true, false),
+            WatchdogAction::Healthy
+        );
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(1300), true, false),
             WatchdogAction::RequestKeyframe { attempt: 1 }
         );
         assert_eq!(
-            wd.tick(t0 + Duration::from_millis(2600), true),
+            wd.tick(t0 + Duration::from_millis(2600), true, false),
             WatchdogAction::RequestKeyframe { attempt: 2 }
         );
         assert!(matches!(
-            wd.tick(t0 + Duration::from_millis(5100), true),
+            wd.tick(t0 + Duration::from_millis(5100), true, false),
             WatchdogAction::ForceReconnect { .. }
         ));
     }
@@ -572,44 +623,81 @@ mod tests {
         let t0 = Instant::now();
         let mut wd = VideoWatchdog::new(t0);
         wd.on_frame_received(t0 + Duration::from_millis(100));
-        assert_eq!(wd.tick(t0 + Duration::from_millis(200), false), WatchdogAction::Healthy);
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(200), false, false),
+            WatchdogAction::Healthy
+        );
 
         // 进入 awaiting_idr 状态
-        assert_eq!(wd.tick(t0 + Duration::from_millis(1000), true), WatchdogAction::Healthy);
         assert_eq!(
-            wd.tick(t0 + Duration::from_millis(1900), true),
+            wd.tick(t0 + Duration::from_millis(1000), true, false),
+            WatchdogAction::Healthy
+        );
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(1900), true, false),
             WatchdogAction::RequestKeyframe { attempt: 1 }
         );
         assert_eq!(
-            wd.tick(t0 + Duration::from_millis(2800), true),
+            wd.tick(t0 + Duration::from_millis(2800), true, false),
             WatchdogAction::RequestKeyframe { attempt: 2 }
         );
         assert!(matches!(
-            wd.tick(t0 + Duration::from_millis(4600), true),
+            wd.tick(t0 + Duration::from_millis(4600), true, false),
             WatchdogAction::ForceReconnect { .. }
         ));
     }
 
     #[test]
-    fn watchdog_does_not_false_trigger_on_idle_static_desktop_but_probes_after_input() {
+    fn watchdog_escalates_input_stall_to_reconnect_and_respects_host_paused() {
         let t0 = Instant::now();
         let mut wd = VideoWatchdog::new(t0);
         wd.on_frame_received(t0 + Duration::from_millis(50));
 
         // 静止桌面 30 秒无交互，不应误报卡死
-        assert_eq!(wd.tick(t0 + Duration::from_secs(30), false), WatchdogAction::Healthy);
-
-        // 用户产生输入但 1.6s 后仍无新帧，触发一次温和 IDR 探测
-        wd.on_user_input(t0 + Duration::from_secs(31));
         assert_eq!(
-            wd.tick(t0 + Duration::from_millis(32_600), false),
-            WatchdogAction::RequestKeyframe { attempt: 1 }
-        );
-        // 同一轮输入不重复刷 IDR
-        assert_eq!(
-            wd.tick(t0 + Duration::from_millis(35_000), false),
+            wd.tick(t0 + Duration::from_secs(30), false, false),
             WatchdogAction::Healthy
         );
+
+        // 用户产生输入但持续无新帧：1.6s 发 IDR(1)，3.8s 发 IDR(2)，6.2s 升级 ForceReconnect
+        wd.on_user_input(t0 + Duration::from_secs(31));
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(32_600), false, false),
+            WatchdogAction::RequestKeyframe { attempt: 1 }
+        );
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(34_800), false, false),
+            WatchdogAction::RequestKeyframe { attempt: 2 }
+        );
+        assert!(matches!(
+            wd.tick(t0 + Duration::from_millis(37_200), false, false),
+            WatchdogAction::ForceReconnect { .. }
+        ));
+
+        // 若被控端已上报锁屏/安全桌面（host_paused=true），不反复触发误重连
+        assert_eq!(
+            wd.tick(t0 + Duration::from_millis(40_000), false, true),
+            WatchdogAction::Healthy
+        );
+    }
+
+    #[test]
+    fn h264_encoder_rebuilds_cleanly_on_runtime_resolution_change() {
+        let mut enc = H264Encoder::with_settings(640, 1500, 30).expect("init encoder");
+        let mut dec = H264Decoder::new().expect("init decoder");
+
+        let f1 = make_frame_rgba(320, 180, 1);
+        let p1 = enc.encode_rgba_if_changed(&f1, 320, 180, true).expect("enc 1").expect("pkt 1");
+        assert!(p1.keyframe);
+        let d1 = dec.decode_to_display(1, 1000, &p1.data).expect("dec 1").expect("disp 1");
+        assert_eq!((d1.width, d1.height), (320, 180));
+
+        // 运行期分辨率变化至 480x270（even 尺寸 480x270）：应自动重建编码器并输出 IDR
+        let f2 = make_frame_rgba(480, 270, 2);
+        let p2 = enc.encode_rgba_if_changed(&f2, 480, 270, false).expect("enc 2").expect("pkt 2");
+        assert!(p2.keyframe, "resolution change must emit IDR");
+        let d2 = dec.decode_to_display(2, 2000, &p2.data).expect("dec 2").expect("disp 2");
+        assert_eq!((d2.width, d2.height), (480, 270));
     }
 
     #[test]

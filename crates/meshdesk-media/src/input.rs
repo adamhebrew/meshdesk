@@ -2,8 +2,11 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(not(target_os = "windows"))]
+use enigo::Coordinate;
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use meshdesk_proto::{InputEvent, KeyCode, MouseButtonKind, PlatformOs};
+use tracing::debug;
 
 /// 跨平台键位映射模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -290,6 +293,104 @@ impl MonitorBounds {
     }
 }
 
+/// Windows 虚拟桌面矩形（`SM_X/Y/CX/CYVIRTUALSCREEN`，支持多屏及负原点坐标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDesktopRect {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// 将虚拟桌面绝对像素坐标映射为 Windows `SendInput` 所需的 `0..=65535` 归一化坐标
+///（配合 `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`）。
+pub fn map_abs_to_windows_virtual_desktop(
+    abs_x: i32,
+    abs_y: i32,
+    vd: VirtualDesktopRect,
+) -> (i32, i32) {
+    let span_x = (vd.width - 1).max(1) as i64;
+    let span_y = (vd.height - 1).max(1) as i64;
+    let rel_x = (abs_x as i64 - vd.origin_x as i64).clamp(0, span_x);
+    let rel_y = (abs_y as i64 - vd.origin_y as i64).clamp(0, span_y);
+    let dx = ((rel_x * 65535 + span_x / 2) / span_x) as i32;
+    let dy = ((rel_y * 65535 + span_y / 2) / span_y) as i32;
+    (dx, dy)
+}
+
+#[cfg(target_os = "windows")]
+mod win_mouse {
+    use super::{VirtualDesktopRect, map_abs_to_windows_virtual_desktop};
+    use anyhow::{Result, anyhow};
+
+    const INPUT_MOUSE: u32 = 0;
+    const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+    const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MouseInput {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    struct Input {
+        r#type: u32,
+        mi: MouseInput,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+    }
+
+    pub fn move_mouse_abs_virtual_desktop(abs_x: i32, abs_y: i32) -> Result<()> {
+        // SAFETY: Win32 只读系统指标查询与标准 SendInput 绝对坐标注入。
+        unsafe {
+            let vd = VirtualDesktopRect {
+                origin_x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                origin_y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            };
+            if vd.width <= 0 || vd.height <= 0 {
+                return Err(anyhow!("invalid Windows virtual desktop metrics"));
+            }
+            let (dx, dy) = map_abs_to_windows_virtual_desktop(abs_x, abs_y, vd);
+            let input = Input {
+                r#type: INPUT_MOUSE,
+                mi: MouseInput {
+                    dx,
+                    dy,
+                    mouse_data: 0,
+                    dw_flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            };
+            let sent = SendInput(1, &raw const input, std::mem::size_of::<Input>() as i32);
+            if sent != 1 {
+                return Err(anyhow!(
+                    "SendInput virtual-desktop mouse move blocked (UIPI/secure desktop?)"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// 追踪被控端当前处于按下状态的键鼠按键，用于异常断线时一键释放防止卡键。
 #[derive(Debug, Default)]
 pub struct PressedInputTracker {
@@ -387,9 +488,28 @@ impl InputInjector {
         match event {
             InputEvent::MouseMove { x, y } => {
                 let (abs_x, abs_y) = self.bounds.map_normalized_to_abs(x, y);
-                self.enigo
-                    .move_mouse(abs_x, abs_y, Coordinate::Abs)
-                    .map_err(|e| anyhow!("move_mouse failed: {e}"))?;
+                debug!(
+                    nx = x,
+                    ny = y,
+                    abs_x,
+                    abs_y,
+                    origin_x = self.bounds.origin_x,
+                    origin_y = self.bounds.origin_y,
+                    w = self.bounds.width,
+                    h = self.bounds.height,
+                    scale = self.bounds.scale_factor,
+                    "injecting absolute mouse move"
+                );
+                #[cfg(target_os = "windows")]
+                {
+                    win_mouse::move_mouse_abs_virtual_desktop(abs_x, abs_y)?;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    self.enigo
+                        .move_mouse(abs_x, abs_y, Coordinate::Abs)
+                        .map_err(|e| anyhow!("move_mouse failed: {e}"))?;
+                }
             }
             InputEvent::MouseButton { button, pressed } => {
                 self.pressed.record_button(button, pressed);
@@ -660,6 +780,35 @@ mod tests {
         assert_eq!(
             normalize_window_cursor(f32::NAN, -5.0, 1920, 1080),
             (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn windows_virtual_desktop_mapping_covers_hidpi_and_negative_origin_monitors() {
+        // 主屏 2560x1440 (0,0) + 左侧副屏 1920x1080 (-1920, 180) => 虚拟桌面宽 4480 高 1440
+        let vd = VirtualDesktopRect {
+            origin_x: -1920,
+            origin_y: 0,
+            width: 4480,
+            height: 1440,
+        };
+        // 左侧副屏左上角映射到 0
+        assert_eq!(map_abs_to_windows_virtual_desktop(-1920, 0, vd), (0, 0));
+        // 主屏右下角映射到 65535
+        assert_eq!(
+            map_abs_to_windows_virtual_desktop(2559, 1439, vd),
+            (65535, 65535)
+        );
+        // 主屏左上角 (0, 0) 位于虚拟桌面 x=1920/4479 处
+        let (dx, dy) = map_abs_to_windows_virtual_desktop(0, 0, vd);
+        assert!((dx - 28093).abs() <= 1, "unexpected dx={dx}");
+        assert_eq!(dy, 0);
+
+        // 越界坐标自动钳制到合法范围
+        assert_eq!(map_abs_to_windows_virtual_desktop(-5000, -100, vd), (0, 0));
+        assert_eq!(
+            map_abs_to_windows_virtual_desktop(99999, 99999, vd),
+            (65535, 65535)
         );
     }
 }
