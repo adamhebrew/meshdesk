@@ -29,6 +29,8 @@ class PureRelaySecurityBaselineTests(unittest.TestCase):
         self.assertNotIn("admin_server", script)
         self.assertNotIn("python3", script)
         self.assertIn("RELAY_ALLOWLIST", script)
+        # 默认动态配置写入 tmpfs /tmp/relay.toml，避免宿主机 ./data 绑定挂载权限冲突
+        self.assertIn('CONFIG_PATH="/tmp/relay.toml"', script)
 
     def test_caddyfile_stealth_and_ws_only_routing(self) -> None:
         caddyfile = (RELAY_DIR / "Caddyfile").read_text(encoding="utf-8")

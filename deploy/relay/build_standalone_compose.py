@@ -99,10 +99,10 @@ services:
     environment:
       RELAY_ALLOWLIST: ${{RELAY_ALLOWLIST:-}}
       TOKIO_WORKER_THREADS: ${{TOKIO_WORKER_THREADS:-2}}
-    volumes:
-      - ./data:/app/data
-      # 如需以只读方式完全接管静态配置，可取消下面注释：
-      # - ./relay.toml:/app/relay.toml:ro
+    # 默认无状态运行（动态配置写入容器内 tmpfs /tmp/relay.toml，避免宿主机 bind-mount 权限冲突）。
+    # 如需以只读方式完全接管静态配置，可取消下面注释：
+    # volumes:
+    #   - ./relay.toml:/app/relay.toml:ro
     networks:
       - relay-internal
     build:

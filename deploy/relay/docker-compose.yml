@@ -46,10 +46,10 @@ services:
     environment:
       RELAY_ALLOWLIST: ${RELAY_ALLOWLIST:-}
       TOKIO_WORKER_THREADS: ${TOKIO_WORKER_THREADS:-2}
-    volumes:
-      - ./data:/app/data
-      # 如需以只读方式完全接管静态配置，可取消下面注释：
-      # - ./relay.toml:/app/relay.toml:ro
+    # 默认无状态运行（动态配置写入容器内 tmpfs /tmp/relay.toml，避免宿主机 bind-mount 权限冲突）。
+    # 如需以只读方式完全接管静态配置，可取消下面注释：
+    # volumes:
+    #   - ./relay.toml:/app/relay.toml:ro
     networks:
       - relay-internal
     build:
@@ -75,22 +75,25 @@ services:
         COPY --from=builder /out/bin/iroh-relay /usr/local/bin/iroh-relay
 
         RUN printf '%s' \
-          'H4sIAAAAAAAC/+2V327TSBTGe+2nOJigtBJOnLShS6BI1dJCpWhT0UirVRpZE3tCRuvY3pkxtNrl' \
-          'Bm2h/FnBBdIWLkArQFRItNJewEJbeJnaCVe8AmMnTRNHhRuEtNL8IsXjM985nu/MxPEZzdquiexs' \
-          'nThZ7HC66rnE4RnWHPtW6ILpQiG+CpLXfKFw6mDcjecKei4/BvrYd8BnHFHxeOq6/Eu6r83/Tzl+' \
-          'LN541lQY5qBhX1GOQ/vd9v5/r9o7L8LNf4Ldex/X/mrvbXXebAfv/+y8eBo+vv9p95GQ5TIQbrwX' \
-          'gvDuzWDrEVyaK83+YvxY/ml+4YKxOFu5COHfr/d3N4K19f29D+0HmyInn4HOnediHK6/CW/dCW5v' \
-          'hnevd/b29t/dgCzyvCzFNlrNcLdlQ7D+MLj3srO9E/7by57MwMedjc7Ws87NlyK1/eBJuH4/ePs6' \
-          'uPEwWHveLWAhjgaqKKQBVdAcUFO/jyywqF1ToXYGeBM7CggG5mbU1IheVbDdrdcYWe2RZRLCqAbD' \
-          'R8gSi1eVBlGU7jJmS6Xyz6WFpcpM30k/FPnoyS5WKovGYvnSgKwfKmqTk1O6kHabciyyoaYG/Q25' \
-          'aP1qEQqaJzTjYuSgFk7IJ9RYaCIO55KVzp6dK8+LPVv0KQbGMbJ5Ewh1m1rsD0zXaZDLPkWcuA6M' \
-          '13GTOBZMTU1CpbQEFF/BlGHwqLuyOqFgB9VtbHQzZ4BTHx/EfvOJaSDLooZFmOmKtEjRQFGTm5x7' \
-          'hjjfViwQYVXPxJ/iSG9EV3oFW5hTYrJ+EaVqkxbhLGPaRLwgM3SlptRXOWaGh6nBsDBiCXFOn/qh' \
-          'MH1KV1poxaj7lHEjVompvH56OlfI60rUkbhjh4cysZPDOxDhUfE6bkB62aki08SM1ZYdZNvuVZsw' \
-          'LopXl500nEu2v59eLp03FuaXxGkQ34fhKJQ+me7fN1wKxALiQHJFZ8By+7II0Z1WC1szqfGDpZ1g' \
-          'afF4Yqnwh5gFzYJ0tcg8ZOJiLT0xlHxovFdm1HDSeDRWTzD1ZGR0IO9oz7Eh0r+1XAcPGVdTva6o' \
-          'I12uHd1NUTH6NeIVbELWH/rfHDjWmtY92JqHxHlPlBmTSCQSiUQikUgkEolEIpFIJBKJRCKRSCQS' \
-          'iUQi+eZ8BrR8YWUAKAAA' \
+          'H4sIAAAAAAAC/+2Wb0/bRhzHeexX8aubKiA1iUPI2NKmElqhRYoaBJmmCZBl7MtizbE936UDjUlj' \
+          'bUK6gmBS1wFrN6GpKkIrSN1GKYTyZnJOeMRb2DmhIXFG92SaNO0+kWL77nvfu9/3Ln8K2IkYlqoY' \
+          'kRndjCCTOHO2pZskjHM9/xQSYzAeb1wZ/mssFm31NdujcUka6AGp51+ggInisOkdyyLv0v1d/3+U' \
+          'y5caG49zAkYEQqggCJehdrBb3X9RO3zubm3SyspJcbl2tFN/tUvf3K8//8X9afW0ssFk0TC4a2+Y' \
+          'wF1apDsbMD6cGvpE/jB9Z2T0ljw2lLkN7g971coaLZarR8e1R1unlbL7eLF6uFfdX6Yv1uiTLSao' \
+          'L27Tb7dqj352y8z3AfPtD0P94TOmd8uv3AcPWa+79E396Kh6UIKIYtsRBxnKXJhYeQPc8uNmm6YQ' \
+          'pb2DltfpynZ999B96U3NbGNhoMW96tG6e69IS3+4uyvur5t0dZf5e1N8vUBL67T4jO68putbtFQE' \
+          'krezGCLs0mZ8WlliXoyThWNaXKY7x9X9Q/fJAYQbS4Da4Xcsi+aCaxv3wTs3Ce8N3Kf3TtZXaell' \
+          'bXuBudDXe7XNnerxUwgj8y6wwM8CHEql0h+nRicyQFfW3B9/P1lc9la5/JuX0fdlYeijTFq+NXxn' \
+          'eHwoM3wzKQl6FiYhZIIY+LJrCxKhr0SYvgYkh0zBW3ZbX1IMdOlFARlNv2xX1hfa+IRdHv69ebeR' \
+          'T+25YfQX2s59ERsKXzZRIasLgi/WZCunVpOX0pnsdiYzJo+lx9tkraZEKBYbkJi0GbkY6JxOhCSI' \
+          'URY3zM+z7kte/WKgPdyOyvOfaboDIZtpetmdqeSRT97XLEpVCNzwO12/PpweYSdxrOAgwAQpBsmB' \
+          '7li5UCMTUC0zq39acBSiWyb0zqCcbmowMBCDTGoCHHQXORiB7Vizc30CMpUZA8nNkUkgTgG9bfu8' \
+          'oKuyommOrOlYtdgwT5FVvD3JEWLL7OtDawi86qVw45Xoio6FdmaYR8TRVdwyESYNPa8THFYNnf3+' \
+          'hJ3ZaWFmjiAs28iRMWKFaEwclQbejw++Jwl5ZVaeKTiYyA0V6+qXPhiMxvslwUukkdj5J8K30Z07' \
+          '4GE77NcuC8Epc1JRVYTx9JSpGIb1haFjwswnp8wg3PDH3xqeTt2UR0cm2GFh7+fNXlPwarD1nLUc' \
+          '0DXQTfCv6BpoVkvmwdLJ55GWDPS+XdoVHGTT65oI86wXQhoEJxPYVlSUmA72dQw+L/zMprtgf+He' \
+          'vXgFi1e9QtvGXVxzoyC99ahZJuooXAycpSJ2pTx9cZrM0fuwolmkQqTQ8bek7ViHQs2DHbIVdt59' \
+          'Nj0cDofD4XA4HA6Hw+FwOBwOh8PhcDgcDofD4fw/+RMew+moACgAAA==' \
           | base64 -d | tar -xz -C / \
           && chmod +x /usr/local/bin/entrypoint.sh
 
