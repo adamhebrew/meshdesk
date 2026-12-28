@@ -399,6 +399,7 @@ pub fn delete_access_token(config_path: &Path, scope: &str) {
 
 /// 一键卸载清理：移除系统密钥库中与当前配置/数据目录关联的私钥与全部口令条目，返回清理数量。
 pub fn purge_keystore_for_uninstall(config_path: &Path, data_dir: &Path) -> usize {
+    #[allow(unused_mut)]
     let mut removed = 0usize;
     let key_candidates: Vec<PathBuf> = vec![data_dir.join("meshdesk.key")];
     #[cfg(target_os = "macos")]
