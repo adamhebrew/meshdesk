@@ -72,7 +72,7 @@ fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for chunk in s.as_bytes().chunks_exact(2) {
+    for chunk in s.as_bytes().as_chunks::<2>().0 {
         let pair = std::str::from_utf8(chunk).ok()?;
         let val = u8::from_str_radix(pair, 16).ok()?;
         out.push(val);
@@ -290,7 +290,7 @@ pub fn store_secret_key(key_path: &Path, key_bytes: &[u8; 32]) -> bool {
     #[cfg(target_os = "macos")]
     {
         let account = format!("identity:{}", path_scope_hash(key_path));
-        return macos_keychain::write_secret(&account, key_bytes);
+        macos_keychain::write_secret(&account, key_bytes)
     }
     #[cfg(target_os = "windows")]
     {
@@ -303,7 +303,7 @@ pub fn store_secret_key(key_path: &Path, key_bytes: &[u8; 32]) -> bool {
         {
             let _ = std::fs::create_dir_all(parent);
         }
-        return std::fs::write(&dst, blob).is_ok();
+        std::fs::write(&dst, blob).is_ok()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -321,14 +321,14 @@ pub fn load_secret_key(key_path: &Path) -> Option<[u8; 32]> {
     {
         let account = format!("identity:{}", path_scope_hash(key_path));
         let bytes = macos_keychain::read_secret(&account)?;
-        return bytes.try_into().ok();
+        bytes.try_into().ok()
     }
     #[cfg(target_os = "windows")]
     {
         let src = win_dpapi::key_dpapi_path(key_path);
         let wrapped = std::fs::read(&src).ok()?;
         let plain = win_dpapi::unprotect(&wrapped)?;
-        return plain.try_into().ok();
+        plain.try_into().ok()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -345,7 +345,7 @@ pub fn store_access_token(config_path: &Path, scope: &str, token: &str) -> bool 
     #[cfg(target_os = "macos")]
     {
         let account = format!("token:{scope}:{}", path_scope_hash(config_path));
-        return macos_keychain::write_secret(&account, token.as_bytes());
+        macos_keychain::write_secret(&account, token.as_bytes())
     }
     #[cfg(target_os = "windows")]
     {
@@ -358,7 +358,7 @@ pub fn store_access_token(config_path: &Path, scope: &str, token: &str) -> bool 
         {
             let _ = std::fs::create_dir_all(parent);
         }
-        return std::fs::write(&dst, blob).is_ok();
+        std::fs::write(&dst, blob).is_ok()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -376,14 +376,14 @@ pub fn load_access_token(config_path: &Path, scope: &str) -> Option<String> {
     {
         let account = format!("token:{scope}:{}", path_scope_hash(config_path));
         let bytes = macos_keychain::read_secret(&account)?;
-        return String::from_utf8(bytes).ok();
+        String::from_utf8(bytes).ok()
     }
     #[cfg(target_os = "windows")]
     {
         let src = win_dpapi::token_dpapi_path(config_path, scope);
         let wrapped = std::fs::read(&src).ok()?;
         let plain = win_dpapi::unprotect(&wrapped)?;
-        return String::from_utf8(plain).ok();
+        String::from_utf8(plain).ok()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {

@@ -290,18 +290,17 @@ fn hydrate_token_field(config_path: &Path, scope: &str, slot: &mut Option<String
         *slot = crate::keystore::load_access_token(config_path, scope);
         return false;
     }
-    if !val.trim().is_empty() && crate::keystore::store_access_token(config_path, scope, val) {
-        return true;
-    }
-    false
+    !val.trim().is_empty() && crate::keystore::store_access_token(config_path, scope, val)
 }
 
 fn offload_token_field(config_path: &Path, scope: &str, slot: &mut Option<String>) {
     match slot.as_deref() {
-        Some(val) if !val.trim().is_empty() && val != crate::keystore::KEYSTORE_TOKEN_SENTINEL => {
-            if crate::keystore::store_access_token(config_path, scope, val) {
-                *slot = Some(crate::keystore::KEYSTORE_TOKEN_SENTINEL.to_string());
-            }
+        Some(val)
+            if !val.trim().is_empty()
+                && val != crate::keystore::KEYSTORE_TOKEN_SENTINEL
+                && crate::keystore::store_access_token(config_path, scope, val) =>
+        {
+            *slot = Some(crate::keystore::KEYSTORE_TOKEN_SENTINEL.to_string());
         }
         None => {
             crate::keystore::delete_access_token(config_path, scope);
