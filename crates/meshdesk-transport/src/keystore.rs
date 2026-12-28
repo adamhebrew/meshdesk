@@ -23,14 +23,30 @@ fn keystore_disabled() -> bool {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-/// 计算路径的确定性短哈希，确保不同配置目录或测试临时目录在系统密钥库中互不冲突。
+/// 计算路径的确定性短哈希，确保不同配置目录或测试临时目录在系统密钥库中互不冲突；
+/// 当目标文件或父目录尚未创建时逐级向上规范化最近已存在祖先目录，避免 macOS `/var` 与 `/private/var` 前后哈希漂移。
 #[cfg(any(target_os = "macos", test))]
 fn path_scope_hash(path: &Path) -> String {
-    let normalized = path
-        .canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_ascii_lowercase();
+    let resolved = path.canonicalize().unwrap_or_else(|_| {
+        let mut tail = Vec::new();
+        let mut cursor = path;
+        while let Some(parent) = cursor.parent() {
+            if let Some(name) = cursor.file_name() {
+                tail.push(name.to_os_string());
+            }
+            if !parent.as_os_str().is_empty()
+                && let Ok(mut canon) = parent.canonicalize()
+            {
+                for part in tail.into_iter().rev() {
+                    canon.push(part);
+                }
+                return canon;
+            }
+            cursor = parent;
+        }
+        path.to_path_buf()
+    });
+    let normalized = resolved.to_string_lossy().to_ascii_lowercase();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in normalized.as_bytes() {
         h ^= u64::from(*b);
@@ -454,6 +470,21 @@ mod tests {
         let h3 = path_scope_hash(Path::new("/tmp/meshdesk-b"));
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
+
+        let base = std::env::temp_dir().join(format!(
+            "meshdesk-scope-hash-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let nested = base.join("sub").join("meshdesk.toml");
+        let before = path_scope_hash(&nested);
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        std::fs::write(&nested, "# test\n").unwrap();
+        let after = path_scope_hash(&nested);
+        assert_eq!(before, after);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(target_os = "windows")]

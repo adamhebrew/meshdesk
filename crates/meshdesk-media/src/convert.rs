@@ -716,14 +716,14 @@ pub fn i420_to_rgba8_with_color_into(
                 let urow = &u_plane[uy * u_stride..];
                 let vrow = &v_plane[uy * v_stride..];
                 let orow = &mut out[dy * row_bytes..(dy + 1) * row_bytes];
-                for dx in 0..width {
+                for (dx, &y) in yrow.iter().enumerate() {
                     let ux = (dx / 2).min(uv_w.saturating_sub(1));
                     let d = (urow[ux] as i32) - 128;
                     let e = (vrow[ux] as i32) - 128;
                     let off = dx * 4;
                     write_yuv_rgba_bt601(
                         &mut orow[off..off + 4],
-                        yrow[dx],
+                        y,
                         409 * e,
                         100 * d + 208 * e,
                         516 * d,
@@ -767,14 +767,14 @@ pub fn i420_to_rgba8_with_color_into(
                 let urow = &u_plane[uy * u_stride..];
                 let vrow = &v_plane[uy * v_stride..];
                 let orow = &mut out[dy * row_bytes..(dy + 1) * row_bytes];
-                for dx in 0..width {
+                for (dx, &y) in yrow.iter().enumerate() {
                     let ux = (dx / 2).min(uv_w.saturating_sub(1));
                     let d = (urow[ux] as i32) - 128;
                     let e = (vrow[ux] as i32) - 128;
                     let off = dx * 4;
                     write_yuv_rgba_bt709_full(
                         &mut orow[off..off + 4],
-                        yrow[dx],
+                        y,
                         403 * e,
                         48 * d + 120 * e,
                         475 * d,

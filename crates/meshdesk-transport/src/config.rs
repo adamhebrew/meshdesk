@@ -340,6 +340,13 @@ pub fn load_app_config(explicit_path: Option<&Path>) -> Result<AppConfig> {
 
 /// 将统一配置序列化为可读 TOML 并持久化写入目标路径（口令优先托管至系统密钥库，落盘仅写哨兵）。
 pub fn save_app_config(path: &Path, cfg: &AppConfig) -> Result<String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+    }
+
     let mut persisted = cfg.clone();
     offload_token_field(path, "global", &mut persisted.access_token);
     offload_token_field(path, "host", &mut persisted.host.access_token);
@@ -350,12 +357,6 @@ pub fn save_app_config(path: &Path, cfg: &AppConfig) -> Result<String> {
     let rendered = format!(
         "# meshdesk 统一配置文件（由桌面控制台或手动维护，命令行参数优先级高于本文件）\n\n{body}"
     );
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create config dir {}", parent.display()))?;
-    }
     std::fs::write(path, &rendered)
         .with_context(|| format!("failed to write config file {}", path.display()))?;
     #[cfg(unix)]
