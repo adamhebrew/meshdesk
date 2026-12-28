@@ -63,6 +63,7 @@ pub struct ConfigDraft {
 
     // common
     pub relay_url_str: String,
+    pub relay_ca_cert_str: String,
     pub key_path_str: String,
     pub access_token_str: String,
 
@@ -102,6 +103,7 @@ impl Default for ConfigDraft {
         Self {
             quick_target: String::new(),
             relay_url_str: String::new(),
+            relay_ca_cert_str: String::new(),
             key_path_str: DEFAULT_KEY_FILE.to_string(),
             access_token_str: String::new(),
             host_enabled: true,
@@ -139,6 +141,7 @@ impl ConfigDraft {
     /// 用于自动检测草稿是否有未保存修改（避免 UI 漏调 `mark_dirty()` 导致保存按钮永不出现）。
     pub fn settings_eq(&self, other: &Self) -> bool {
         self.relay_url_str == other.relay_url_str
+            && self.relay_ca_cert_str == other.relay_ca_cert_str
             && self.key_path_str == other.key_path_str
             && self.access_token_str == other.access_token_str
             && self.host_enabled == other.host_enabled

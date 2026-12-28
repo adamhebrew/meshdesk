@@ -42,9 +42,11 @@ pub struct AutostartView<'a> {
 pub struct SettingsViewContext<'a> {
     pub allow_peers: &'a [String],
     pub allow_peer_input: &'a mut String,
+    pub ca_pem_input: &'a mut String,
     pub relay_probe: RelayProbeView<'a>,
     pub autostart: AutostartView<'a>,
     pub active_relay_url: Option<&'a str>,
+    pub active_relay_ca_cert: Option<&'a str>,
 }
 
 /// 设置页向宿主壳层发出的持久化/维护指令。
@@ -53,7 +55,11 @@ pub enum SettingsCommand {
     Save,
     Discard,
     ManualCleanup,
-    TestRelay(String),
+    TestRelay {
+        url: String,
+        ca_cert: Option<String>,
+    },
+    ImportRelayCaPem(String),
     AddAllowPeers(String),
     RemoveAllowPeer(usize),
     InstallAutostart,
@@ -135,6 +141,7 @@ pub fn render_settings_view(
                                 metrics.test_relay_button_rect = render_network_section(
                                     ui,
                                     draft,
+                                    ctx.ca_pem_input,
                                     &ctx.relay_probe,
                                     theme,
                                     commands,
@@ -155,7 +162,9 @@ pub fn render_settings_view(
                 ui.set_width((ui.available_width() - 4.0).max(200.0));
                 ui.horizontal(|ui| {
                     let relay_pending_restart = draft.relay_url_str.trim()
-                        != ctx.active_relay_url.unwrap_or_default().trim();
+                        != ctx.active_relay_url.unwrap_or_default().trim()
+                        || draft.relay_ca_cert_str.trim()
+                            != ctx.active_relay_ca_cert.unwrap_or_default().trim();
                     if dirty {
                         status_pill(
                             ui,
@@ -165,7 +174,7 @@ pub fn render_settings_view(
                         );
                         if relay_pending_restart {
                             ui.label(
-                                egui::RichText::new("中继地址保存后需重启生效")
+                                egui::RichText::new("中继或私有 CA 变更保存后需重启生效")
                                     .size(11.5)
                                     .color(theme.text_muted),
                             );

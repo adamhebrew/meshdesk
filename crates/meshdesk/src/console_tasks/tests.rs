@@ -348,10 +348,10 @@ async fn relay_probe_rejects_empty_and_invalid_urls_synchronously() {
     );
     let (repaint, _) = counting_repaint();
 
-    coord.start_relay_probe("   ".to_string(), Arc::clone(&repaint));
+    coord.start_relay_probe("   ".to_string(), None, Arc::clone(&repaint));
     assert!(matches!(coord.relay_probe(), RelayProbeState::Err { .. }));
 
-    coord.start_relay_probe("not a valid url".to_string(), repaint);
+    coord.start_relay_probe("not a valid url".to_string(), None, repaint);
     match coord.relay_probe() {
         RelayProbeState::Err { detail, .. } => {
             assert!(detail.contains("中继地址格式无效"));

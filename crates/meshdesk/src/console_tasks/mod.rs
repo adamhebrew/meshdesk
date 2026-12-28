@@ -3,13 +3,14 @@ mod tests;
 mod transfers;
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use iroh::RelayUrl;
 use meshdesk_media::capture::ScreenCapturer;
-use meshdesk_transport::relay_probe::probe_relay_connectivity;
+use meshdesk_transport::config::resolve_data_path;
+use meshdesk_transport::relay_probe::probe_relay_connectivity_with_ca;
 use tokio::runtime::Handle;
 
 use crate::autostart::{
@@ -218,14 +219,19 @@ impl ConsoleTaskCoordinator {
         });
     }
 
-    pub fn start_relay_probe(&mut self, raw_url: String, repaint: RepaintHook) {
+    pub fn start_relay_probe(
+        &mut self,
+        raw_url: String,
+        raw_ca_cert: Option<String>,
+        repaint: RepaintHook,
+    ) {
         self.relay_probe_gen = self.relay_probe_gen.wrapping_add(1);
         let gen_id = self.relay_probe_gen;
         let trimmed = raw_url.trim().to_string();
         if trimmed.is_empty() {
             self.relay_probe = RelayProbeState::Err {
                 url: trimmed,
-                detail: "请先填写私有中继地址（如 https://sync.example.com 或 http://IP:3340）".to_string(),
+                detail: "请先填写私有中继地址（如 https://sync.example.com、https://IP:8443 或 http://IP:3340）".to_string(),
             };
             return;
         }
@@ -239,10 +245,20 @@ impl ConsoleTaskCoordinator {
                 return;
             }
         };
+        let ca_path = raw_ca_cert
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| resolve_data_path(Path::new(s)));
         self.relay_probe = RelayProbeState::Probing { url: trimmed };
         let tx = self.ev_tx.clone();
         self.rt_handle.spawn(async move {
-            let res = probe_relay_connectivity(&parsed, Duration::from_secs(6)).await;
+            let res = probe_relay_connectivity_with_ca(
+                &parsed,
+                ca_path.as_deref(),
+                Duration::from_secs(6),
+            )
+            .await;
             let state = if res.reachable {
                 RelayProbeState::Ok {
                     url: res.relay_url,

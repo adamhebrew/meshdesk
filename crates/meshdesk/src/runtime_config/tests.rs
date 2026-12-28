@@ -79,6 +79,7 @@ fn session_spec_json_roundtrip_preserves_secret_and_clamps_bounds() {
         ticket: None,
         peer_id: Some(sample_peer_id(7)),
         relay_url: Some(local_relay_str(3342)),
+        relay_ca_cert: None,
         key_path: PathBuf::from("/tmp/meshdesk.key"),
         access_token: Some("super-secret-token!@#".to_string()),
         enable_n0_discovery: true,

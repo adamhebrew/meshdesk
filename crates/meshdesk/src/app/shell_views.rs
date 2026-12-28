@@ -63,6 +63,10 @@ impl MeshDeskShell {
     ) {
         let dirty = self.console.dirty();
         let active_relay = self.console.active_relay_url().map(|u| u.to_string());
+        let active_ca = self
+            .console
+            .active_relay_ca_cert()
+            .map(|p| p.display().to_string());
         let allow_peers = self.console.allow_peers().to_vec();
         let relay_probe = match self.tasks.relay_probe() {
             RelayProbeState::Idle => RelayProbeView {
@@ -94,6 +98,7 @@ impl MeshDeskShell {
         let mut sctx = SettingsViewContext {
             allow_peers: &allow_peers,
             allow_peer_input: &mut self.allow_peer_input,
+            ca_pem_input: &mut self.ca_pem_input,
             relay_probe,
             autostart: AutostartView {
                 supported: auto.supported,
@@ -104,6 +109,7 @@ impl MeshDeskShell {
                 detail: &auto.detail,
             },
             active_relay_url: active_relay.as_deref(),
+            active_relay_ca_cert: active_ca.as_deref(),
         };
         let _ = render_settings_view(
             ui,

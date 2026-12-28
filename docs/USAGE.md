@@ -78,6 +78,7 @@
 | `--config <路径>` | — | 通用 | 指定配置文件路径（默认读取应用数据目录下 `meshdesk.toml`） |
 | `--host-only` / `--no-host` | — | 通用 | 仅静默后台被控（无窗口）/ 仅作主控端 |
 | `--relay-url <URL>` | `MESHDESK_RELAY_URL` | 通用 | 自建中继地址 |
+| `--relay-ca-cert <路径>` | `MESHDESK_RELAY_CA_CERT` | 通用 | 可选：无域名私有 CA 模式下的自建根 CA 证书（PEM `.crt`/`.pem`）路径 |
 | `--key-path <路径>` | `MESHDESK_KEY_PATH` | 通用 | 持久化私钥路径（默认 `meshdesk.key`，迁移入系统密钥库后自动清理明文） |
 | `--access-token <口令>` | `MESHDESK_ACCESS_TOKEN` | 通用 | 会话访问口令 |
 | `--enable-n0-discovery` | — | 通用 | 指定自建中继时仍同时启用 n0 公共发现服务 |

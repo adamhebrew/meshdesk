@@ -143,6 +143,7 @@ pub(super) fn render_security_section(
 pub(super) fn render_network_section(
     ui: &mut egui::Ui,
     draft: &mut ConfigDraft,
+    ca_pem_input: &mut String,
     relay_probe: &RelayProbeView<'_>,
     theme: UiTheme,
     commands: &mut Vec<SettingsCommand>,
@@ -151,7 +152,7 @@ pub(super) fn render_network_section(
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new(
-            "支持 443 HTTPS 隐蔽反代（https://sync.example.com）或裸 IP 直连（http://IP:3340）；留空使用公共中继。",
+            "支持域名 HTTPS（https://sync.example.com）、公网 IP 短周期证书（https://IP）或私有 CA 裸 IP（https://IP:8443）；留空使用公共中继。",
         )
         .size(11.5)
         .color(theme.text_muted),
@@ -167,7 +168,7 @@ pub(super) fn render_network_section(
         ui.add_sized(
             [input_w, 28.0],
             egui::TextEdit::singleline(&mut draft.relay_url_str)
-                .hint_text("https://sync.example.com 或 http://IP:3340"),
+                .hint_text("https://sync.example.com 或 https://IP:8443"),
         );
         let probing = relay_probe.kind == RelayProbeUiKind::Probing;
         let label = if probing { "测试中..." } else { "测试中继连接" };
@@ -177,7 +178,12 @@ pub(super) fn render_network_section(
         );
         test_btn_rect = Some(resp.rect);
         if resp.clicked() {
-            commands.push(SettingsCommand::TestRelay(draft.relay_url_str.clone()));
+            let ca = (!draft.relay_ca_cert_str.trim().is_empty())
+                .then(|| draft.relay_ca_cert_str.trim().to_string());
+            commands.push(SettingsCommand::TestRelay {
+                url: draft.relay_url_str.clone(),
+                ca_cert: ca,
+            });
         }
     });
 
@@ -238,6 +244,60 @@ pub(super) fn render_network_section(
             .color(theme.warn),
         );
     }
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new("私有中继根 CA 证书（无域名私有 CA 模式可选）")
+            .size(13.5)
+            .strong(),
+    );
+    ui.label(
+        egui::RichText::new(
+            "使用 Let's Encrypt 公网 IP 证书或域名时请留空；使用自建私有 CA 时可填本地 .crt/.pem 路径或直接粘贴 PEM 导入。",
+        )
+        .size(11.5)
+        .color(theme.text_muted),
+    );
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let clear_w = if draft.relay_ca_cert_str.trim().is_empty() {
+            0.0
+        } else {
+            58.0 + spacing
+        };
+        let path_w = (ui.available_width() - clear_w - 4.0).max(160.0);
+        ui.add_sized(
+            [path_w, 26.0],
+            egui::TextEdit::singleline(&mut draft.relay_ca_cert_str)
+                .hint_text("可选：本地 ca.crt / relay-ca.crt 文件路径"),
+        );
+        if !draft.relay_ca_cert_str.trim().is_empty()
+            && ui.add_sized([54.0, 26.0], egui::Button::new("清空")).clicked()
+        {
+            draft.relay_ca_cert_str.clear();
+        }
+    });
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new("粘贴私有 CA PEM 证书并导入")
+        .id_salt("relay_ca_pem_import")
+        .show(ui, |ui| {
+            ui.add_sized(
+                [(ui.available_width() - 4.0).max(180.0), 86.0],
+                egui::TextEdit::multiline(ca_pem_input)
+                    .code_editor()
+                    .hint_text("-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"),
+            );
+            ui.add_space(4.0);
+            let has_pem = !ca_pem_input.trim().is_empty();
+            if ui
+                .add_enabled(has_pem, egui::Button::new("验证并保存为本地 CA"))
+                .clicked()
+            {
+                commands.push(SettingsCommand::ImportRelayCaPem(ca_pem_input.clone()));
+            }
+        });
 
     ui.add_space(8.0);
     ui.checkbox(&mut draft.client_auto_reconnect, "断线时自动重连");

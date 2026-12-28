@@ -37,6 +37,7 @@ pub struct MeshDeskShell {
     presenters: HashMap<SessionId, VideoTexturePresenter>,
     chat_drafts: HashMap<SessionId, String>,
     pub(super) allow_peer_input: String,
+    pub(super) ca_pem_input: String,
     repaint_hook: RepaintHook,
 }
 
@@ -66,6 +67,7 @@ impl MeshDeskShell {
             presenters: HashMap::new(),
             chat_drafts: HashMap::new(),
             allow_peer_input: String::new(),
+            ca_pem_input: String::new(),
             repaint_hook,
         }
     }
@@ -233,10 +235,28 @@ impl MeshDeskShell {
                         is_error: false,
                     });
                 }
-                SettingsCommand::TestRelay(url) => {
+                SettingsCommand::TestRelay { url, ca_cert } => {
                     self.tasks
-                        .start_relay_probe(url, Arc::clone(&self.repaint_hook));
+                        .start_relay_probe(url, ca_cert, Arc::clone(&self.repaint_hook));
                 }
+                SettingsCommand::ImportRelayCaPem(pem) => match self.console.import_relay_ca_pem(&pem) {
+                    Ok(saved) => {
+                        self.ca_pem_input.clear();
+                        let _ = self.workspace.apply(UiAction::SetNotice {
+                            message: format!(
+                                "私有 CA 已导入至 {}（可先点「测试中继连接」，再点底部「保存并应用」）",
+                                saved.display()
+                            ),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = self.workspace.apply(UiAction::SetNotice {
+                            message: format!("导入私有 CA 失败：{err}"),
+                            is_error: true,
+                        });
+                    }
+                },
                 SettingsCommand::AddAllowPeers(raw) => {
                     let added = self.console.add_allow_peers_raw(&raw);
                     let msg = if added > 0 {

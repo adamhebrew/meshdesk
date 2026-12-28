@@ -41,7 +41,7 @@ use meshdesk_transport::{
 use tracing::{info, warn};
 
 use crate::app::{DesktopUiInit, run_single_window_shell};
-use crate::cli_modes::{run_check_relay_mode, run_diagnostic_mode, run_file_transfer_mode};
+use crate::cli_modes::{run_check_relay_from_config, run_diagnostic_mode, run_file_transfer_mode};
 use crate::host_service::{print_host_banner, spawn_host_router};
 use crate::runtime_config::{CliOverrides, resolve_runtime};
 
@@ -97,6 +97,10 @@ struct Args {
     /// 自建 iroh-relay URL（同时作用于本机被控服务与主控连接）
     #[arg(long, env = "MESHDESK_RELAY_URL")]
     relay_url: Option<RelayUrl>,
+
+    /// 可选：私有中继自建根 CA 证书路径（PEM 格式 .crt/.pem，用于无域名裸 IP 私有 CA 场景）
+    #[arg(long, env = "MESHDESK_RELAY_CA_CERT")]
+    relay_ca_cert: Option<PathBuf>,
 
     /// 节点持久化私钥路径（固定本机唯一 EndpointId，默认 meshdesk.key）
     #[arg(long, env = "MESHDESK_KEY_PATH")]
@@ -290,20 +294,8 @@ fn main() -> Result<()> {
     let config_path = resolve_config_path(args.config.as_deref());
     let mut file_cfg = load_app_config(args.config.as_deref())?;
     if args.check_relay {
-        let relay_url = match args.relay_url {
-            Some(url) => Some(url),
-            None => match file_cfg
-                .relay_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(raw) => Some(raw.parse::<RelayUrl>()?),
-                None => None,
-            },
-        };
         let rt = build_bounded_runtime(1)?;
-        return rt.block_on(run_check_relay_mode(relay_url));
+        return rt.block_on(run_check_relay_from_config(args.relay_url, args.relay_ca_cert, &file_cfg));
     }
 
     let is_one_shot_cli = args.list_remote_files
@@ -327,6 +319,7 @@ fn main() -> Result<()> {
     }
     let cli_overrides = CliOverrides {
         relay_url: args.relay_url,
+        relay_ca_cert: args.relay_ca_cert,
         key_path: args.key_path,
         access_token: args.access_token,
         enable_n0_discovery: args.enable_n0_discovery,
@@ -375,12 +368,14 @@ fn main() -> Result<()> {
         let rt = build_bounded_runtime(2)?;
         let key_path = resolved.key_path;
         let relay_url = resolved.relay_url;
+        let relay_ca_cert = resolved.relay_ca_cert;
         let host_cfg = resolved.host;
         let enable_n0 = args.enable_n0_discovery;
         return rt.block_on(async move {
             let transport_cfg = TransportConfig {
                 key_path: Some(key_path),
                 relay_url: relay_url.clone(),
+                relay_ca_cert,
                 enable_n0_discovery: enable_n0,
                 alpns: host_alpns(),
             };
@@ -402,6 +397,7 @@ fn main() -> Result<()> {
     let rt = build_bounded_runtime(2)?;
     let key_path = resolved.key_path;
     let relay_url = resolved.relay_url;
+    let relay_ca_cert = resolved.relay_ca_cert;
     let host_cfg = resolved.host;
     let host_enabled = resolved.host_enabled;
     let enable_n0 = args.enable_n0_discovery;
@@ -416,6 +412,7 @@ fn main() -> Result<()> {
         let transport_cfg = TransportConfig {
             key_path: Some(key_path.clone()),
             relay_url: relay_url.clone(),
+            relay_ca_cert: relay_ca_cert.clone(),
             enable_n0_discovery: enable_n0,
             alpns,
         };
@@ -443,6 +440,7 @@ fn main() -> Result<()> {
         app_cfg: file_cfg,
         config_path,
         active_relay_url: relay_url,
+        active_relay_ca_cert: relay_ca_cert,
         active_key_path: key_path,
         initial_session,
     });

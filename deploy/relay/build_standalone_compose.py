@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""生成单文件自包含的 deploy/relay/docker-compose.yml（纯中继 + 443 隐蔽伪装反代）。
+"""生成单文件自包含的 deploy/relay/docker-compose.yml（纯中继 + TLS 1.3 隐蔽反代）。
 
 特性：
 - 彻底去除 Web 管理后台、Python 运行时、8080/3340/7842-udp 暴露面
-- 对外仅暴露 TCP 80（ACME）与 TCP 443（TLS 1.3 + 普通静态站点伪装）
+- 支持三种标准 TLS 模式（RELAY_TLS_MODE）：
+  1. domain（默认）：域名自动 ACME TLS 1.3 证书
+  2. ip-acme：无域名公网 IP Let's Encrypt 6 天短周期 IP SAN 证书（Caddy 2.11+）
+  3. private-ca：无域名私有 Root CA + IP SAN 证书，支持自定义 RELAY_TLS_PORT（如 8443）
 - 仅将带 `Upgrade: websocket` 的 `/relay` 透传至容器内网 `meshdesk-relay:3340`（公网关闭 `/ping` 与 `/generate_204`）
 """
 
@@ -51,19 +54,19 @@ def render_compose(relay_b64: str, proxy_b64: str) -> str:
     assert "$" not in relay_b64 and "$" not in proxy_b64
     relay_chunks = format_b64_chunks(relay_b64)
     proxy_chunks = format_b64_chunks(proxy_b64)
-    return f"""# MeshDesk Linux 纯中继服务器 · 443 隐蔽反代单文件部署配置
+    return f"""# MeshDesk Linux 纯中继服务器 · TLS 1.3 反代单文件部署配置
 #
-# 安全与抗企业 DPI 设计：
+# 安全与多模式 TLS 设计：
 #   - 零 Web 管理台、零 Python 运行时、零 8080/3340/7842-udp 暴露面
-#   - 对外仅开放 TCP 80（ACME 证书校验）与 TCP 443（TLS 1.3）
+#   - 支持 RELAY_TLS_MODE=domain（域名 ACME）/ ip-acme（公网 IP 6 天短周期 ACME）/ private-ca（私有 CA + 可选 RELAY_TLS_PORT=8443）
 #   - 根路径 / 与非 WebSocket 探测请求返回中性静态页并剥离 Server 头
 #   - 仅透传合法 WebSocket Upgrade (/relay) 至内网纯中继（公网关闭 /ping 与 /generate_204 探针暴露）
 #
 # 使用方式（Linux 服务器只需下载本文件）：
-#   1. 在同目录创建 .env，填入中性域名 RELAY_DOMAIN（如 sync.example.com）与 RELAY_EMAIL
+#   1. 在同目录创建 .env（参考 .env.example），选择 RELAY_TLS_MODE
 #   2. 一键构建并后台启动：
 #        docker compose up -d --build
-#   3. 端侧在 MeshDesk「设置 -> 网络与安全」填写 https://<你的域名>
+#   3. 端侧在 MeshDesk「设置 -> 网络与中继」填写中继地址（private-ca 模式同时导入 ca.crt）
 
 services:
   meshdesk-relay:
@@ -163,23 +166,27 @@ services:
       - path: .env
         required: false
     environment:
+      RELAY_TLS_MODE: ${{RELAY_TLS_MODE:-domain}}
       RELAY_DOMAIN: ${{RELAY_DOMAIN:-:443}}
       RELAY_EMAIL: ${{RELAY_EMAIL:-admin@localhost}}
     ports:
-      - "80:80"
-      - "443:443"
+      - "${{RELAY_HTTP_PORT:-80}}:80"
+      - "${{RELAY_TLS_PORT:-443}}:443"
     volumes:
       - ./caddy_data:/data
       - ./caddy_config:/config
+      - ./certs:/etc/caddy/certs:ro
     networks:
       - relay-internal
     build:
       context: .
       dockerfile_inline: |
-        FROM caddy:2.9-alpine
+        FROM caddy:2.11-alpine
         RUN printf '%s' \\
 {proxy_chunks}
-          | base64 -d | tar -xz -C /
+          | base64 -d | tar -xz -C / \\
+          && chmod +x /usr/local/bin/proxy-entrypoint.sh
+        ENTRYPOINT ["/usr/local/bin/proxy-entrypoint.sh"]
 
 networks:
   relay-internal:
@@ -189,7 +196,14 @@ networks:
 
 def main() -> None:
     relay_b64 = build_tar_b64([("entrypoint.sh", "usr/local/bin/entrypoint.sh", 0o755)])
-    proxy_b64 = build_tar_b64([("Caddyfile", "etc/caddy/Caddyfile", 0o644)])
+    proxy_b64 = build_tar_b64(
+        [
+            ("Caddyfile", "etc/caddy/Caddyfile", 0o644),
+            ("Caddyfile.ip-acme", "etc/caddy/Caddyfile.ip-acme", 0o644),
+            ("Caddyfile.private-ca", "etc/caddy/Caddyfile.private-ca", 0o644),
+            ("proxy-entrypoint.sh", "usr/local/bin/proxy-entrypoint.sh", 0o755),
+        ]
+    )
     content = render_compose(relay_b64, proxy_b64)
     OUTPUT_PATH.write_text(content, encoding="utf-8")
     print(

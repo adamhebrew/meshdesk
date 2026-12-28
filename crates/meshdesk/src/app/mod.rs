@@ -26,6 +26,7 @@ pub struct DesktopUiInit {
     pub app_cfg: AppConfig,
     pub config_path: PathBuf,
     pub active_relay_url: Option<RelayUrl>,
+    pub active_relay_ca_cert: Option<PathBuf>,
     pub active_key_path: PathBuf,
     /// 可选：启动后立即在单窗口内打开的远控标签（目标 PeerId/Ticket, view_only）。
     pub initial_session: Option<(String, bool)>,
@@ -55,6 +56,7 @@ pub fn run_single_window_shell(init: DesktopUiInit) -> Result<()> {
                 init.host_cfg,
                 init.config_path,
                 init.active_relay_url,
+                init.active_relay_ca_cert,
                 init.active_key_path,
             );
             console.refresh_local_storage_stats();

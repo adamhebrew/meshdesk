@@ -125,6 +125,7 @@ fn settings_view_always_renders_save_button_inside_min_viewport_and_relay_probe_
     for section in sections {
         let mut draft = ConfigDraft::default();
         let mut allow_input = String::new();
+        let mut ca_pem_input = String::new();
         let mut actions = Vec::new();
         let mut cmds = Vec::new();
 
@@ -132,6 +133,7 @@ fn settings_view_always_renders_save_button_inside_min_viewport_and_relay_probe_
             let mut sctx = SettingsViewContext {
                 allow_peers: &[],
                 allow_peer_input: &mut allow_input,
+                ca_pem_input: &mut ca_pem_input,
                 relay_probe: RelayProbeView {
                     kind: RelayProbeUiKind::Idle,
                     tested_url: "",
@@ -146,6 +148,7 @@ fn settings_view_always_renders_save_button_inside_min_viewport_and_relay_probe_
                     detail: "",
                 },
                 active_relay_url: None,
+                active_relay_ca_cert: None,
             };
             render_settings_view(
                 ui,

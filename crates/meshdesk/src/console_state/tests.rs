@@ -50,6 +50,7 @@ impl TestEnv {
             Arc::clone(&host_cfg),
             config_path,
             None,
+            None,
             key_path,
         );
         Self {
@@ -134,6 +135,20 @@ fn save_rejects_invalid_relay_or_allowlist_without_corrupting_state() {
     let err = env.state.save().expect_err("invalid allowlist must fail");
     assert!(err.to_string().contains("被控端配置校验失败"));
     assert!(!env.state.config_path().exists());
+}
+
+#[test]
+fn import_relay_ca_pem_persists_valid_cert_and_marks_restart_required() {
+    let mut env = TestEnv::new(AppConfig::default());
+    assert!(env.state.import_relay_ca_pem("not a pem").is_err());
+
+    let sample_pem = "-----BEGIN CERTIFICATE-----\nMAYCAQECAQIA\n-----END CERTIFICATE-----\n";
+    let saved = env.state.import_relay_ca_pem(sample_pem).unwrap();
+    assert!(saved.exists());
+    assert!(env.state.dirty());
+    let outcome = env.state.save().expect("valid imported CA must save");
+    assert!(outcome.restart_required);
+    assert!(!env.state.dirty());
 }
 
 #[test]

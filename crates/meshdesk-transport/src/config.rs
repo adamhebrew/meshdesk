@@ -42,6 +42,8 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ca_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,

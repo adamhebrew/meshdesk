@@ -1,0 +1,37 @@
+# Caddy 无域名私有 CA IP SAN 证书配置（支持自定义宿主机端口 RELAY_TLS_PORT，如 8443）
+# 使用方式：运行 gen_ip_ca_cert.sh 生成 ./certs/server.{crt,key}，并在 .env 设置 RELAY_TLS_MODE=private-ca
+
+{
+	admin off
+	auto_https off
+}
+
+:443 {
+	tls /etc/caddy/certs/server.crt /etc/caddy/certs/server.key
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	@relay_ws {
+		path /relay
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+
+	handle @relay_ws {
+		reverse_proxy meshdesk-relay:3340 {
+			flush_interval -1
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		header Content-Type "text/html; charset=utf-8"
+		respond "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Edge Gateway</title></head><body><h1>Service Online</h1><p>Status: operational.</p></body></html>" 200
+	}
+}
