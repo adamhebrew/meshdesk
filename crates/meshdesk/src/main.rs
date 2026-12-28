@@ -293,7 +293,6 @@ fn main() -> Result<()> {
         let relay_url = match args.relay_url {
             Some(url) => Some(url),
             None => match file_cfg
-                .common
                 .relay_url
                 .as_deref()
                 .map(str::trim)

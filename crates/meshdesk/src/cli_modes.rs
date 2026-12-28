@@ -303,7 +303,7 @@ pub async fn run_diagnostic_mode(job: DiagnosticJob) -> Result<()> {
 pub async fn run_check_relay_mode(relay_url: Option<iroh::RelayUrl>) -> Result<()> {
     let Some(url) = relay_url else {
         anyhow::bail!(
-            "请通过 --relay-url <URL> 或在 meshdesk.toml 的 [common].relay_url 中指定要检测的自建中继地址"
+            "请通过 --relay-url <URL> 或在 meshdesk.toml 的 relay_url 中指定要检测的自建中继地址"
         );
     };
     println!("Checking relay connectivity via WebSocket /relay: {url} ...");

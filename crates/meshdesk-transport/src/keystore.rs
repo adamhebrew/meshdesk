@@ -24,7 +24,7 @@ fn keystore_disabled() -> bool {
 }
 
 /// 计算路径的确定性短哈希，确保不同配置目录或测试临时目录在系统密钥库中互不冲突。
-#[cfg(any(target_os = "macos", target_os = "windows", test))]
+#[cfg(any(target_os = "macos", test))]
 fn path_scope_hash(path: &Path) -> String {
     let normalized = path
         .canonicalize()
