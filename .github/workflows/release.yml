@@ -253,7 +253,11 @@ jobs:
           mkdir -p dist/meshdesk-relay-deploy
           cp deploy/relay/Dockerfile dist/meshdesk-relay-deploy/
           cp deploy/relay/entrypoint.sh dist/meshdesk-relay-deploy/
+          cp deploy/relay/proxy-entrypoint.sh dist/meshdesk-relay-deploy/
+          cp deploy/relay/gen_ip_ca_cert.sh dist/meshdesk-relay-deploy/
           cp deploy/relay/Caddyfile dist/meshdesk-relay-deploy/
+          cp deploy/relay/Caddyfile.ip-acme dist/meshdesk-relay-deploy/
+          cp deploy/relay/Caddyfile.private-ca dist/meshdesk-relay-deploy/
           cp deploy/relay/docker-compose.yml dist/meshdesk-relay-deploy/
           cp deploy/relay/.env.example dist/meshdesk-relay-deploy/
           cp deploy/relay/relay.toml.example dist/meshdesk-relay-deploy/
