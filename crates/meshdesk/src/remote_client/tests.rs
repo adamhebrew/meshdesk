@@ -272,6 +272,7 @@ async fn loopback_allowlist_denial_surfaces_structured_reason() -> Result<()> {
     assert!(
         msg.contains("peer not in allowlist")
             || msg.contains("read frame length")
+            || msg.contains("read v2 control header")
             || msg.contains("closed")
             || msg.contains("reset")
             || msg.contains("PermissionDenied"),

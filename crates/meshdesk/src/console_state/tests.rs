@@ -85,7 +85,15 @@ fn config_save_hot_reloads_host_and_tracks_restart_requirement() {
     assert!(!outcome.restart_required);
     assert!(!env.state.dirty());
     assert!(env.state.config_path().exists());
-    assert!(outcome.rendered_toml.contains("mesh-secret"));
+    assert!(
+        outcome
+            .rendered_toml
+            .contains(meshdesk_transport::keystore::KEYSTORE_TOKEN_SENTINEL)
+            || outcome.rendered_toml.contains("mesh-secret")
+    );
+    let reloaded = meshdesk_transport::config::load_app_config(Some(env.state.config_path()))
+        .expect("reloaded config must hydrate token from keystore");
+    assert_eq!(reloaded.access_token.as_deref(), Some("mesh-secret"));
 
     // HostRuntimeConfig should be hot-reloaded in place
     let guard = env.host_cfg.read().unwrap();
