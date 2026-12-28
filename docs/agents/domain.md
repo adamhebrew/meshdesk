@@ -5,7 +5,7 @@ How the engineering skills should consume this repo's domain documentation when 
 ## Before exploring, read these
 
 - **`GLOSSARY.md`** at the repo root.
-- **`docs/adr/`**: read ADRs that touch the area you're about to work in (currently `docs/adr/0001-remote-client-seam.md`).
+- **`docs/adr/`**: read ADRs that touch the area you're about to work in (`0001-remote-client-seam.md`, `0002-desktop-console-deep-modules.md`).
 
 If any of these files don't exist, **proceed silently**. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) updates them lazily when terms or decisions actually get resolved.
 
@@ -17,7 +17,8 @@ Single-context repo:
 /
 ├── GLOSSARY.md
 ├── docs/adr/
-│   └── 0001-remote-client-seam.md
+│   ├── 0001-remote-client-seam.md
+│   └── 0002-desktop-console-deep-modules.md
 └── crates/
 ```
 

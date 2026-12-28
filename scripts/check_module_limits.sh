@@ -1,94 +1,126 @@
 #!/usr/bin/env bash
-# MeshDesk 架构边界与单文件行数溢出门禁脚本（CI / 本地通用）
+# MeshDesk 架构边界与生产代码行数门禁脚本（CI / 本地通用）
 # 规则：
-#   1. 新架构目录 (app/ state/ session/ render/ ui/) 下的生产 .rs 文件不得超过 MAX_LINES 行（默认 400 行）；
-#      测试文件 (*_test.rs, tests.rs, tests/) 不受此上限限制。
-#   2. 层级依赖隔离：
-#      - state/ 为纯无头状态机，禁止依赖 eframe/egui/winit/softbuffer/iroh/meshdesk_transport/tokio
-#      - ui/    为纯视图展示层，禁止直接依赖 iroh/meshdesk_transport/tokio
+#   1. 生产代码行数统计自动剥离内联 `#[cfg(test)] mod ...` 测试块与独立测试文件；
+#   2. 默认全仓任意生产 .rs 文件不得超过 MAX_LINES 行（默认 400 行）；
+#      历史遗留超限大文件纳入棘轮基线（RATCHET_LIMITS）：只许减不许增；
+#   3. 禁止历史单体上帝文件（desktop_ui.rs / client_app.rs / connect_diag.rs）回流；
+#   4. 严格层级依赖隔离（覆盖 use / pub use / 多行分组 use { ... } / crate:: 全限定路径）：
+#      - state/ 为纯无头状态机，禁止引用 eframe/egui/winit/softbuffer/iroh/meshdesk_transport/tokio
+#      - ui/    为纯视图展示层，禁止直接引用 iroh/meshdesk_transport/tokio
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC_ROOT="$ROOT_DIR/crates/meshdesk/src"
 MAX_LINES="${MESHDESK_MAX_LINES:-400}"
 
-violations=0
+python3 - "$ROOT_DIR" "$MAX_LINES" << 'PY'
+import pathlib
+import re
+import sys
 
-check_dir_line_limits() {
-  local rel_dir="$1"
-  local abs_dir="$SRC_ROOT/$rel_dir"
-  [[ -d "$abs_dir" ]] || return 0
+root = pathlib.Path(sys.argv[1])
+max_lines = int(sys.argv[2])
+crates_dir = root / "crates"
+meshdesk_src = crates_dir / "meshdesk" / "src"
 
-  while IFS= read -r -d '' file; do
-    local base
-    base="$(basename "$file")"
-    # 跳过纯测试文件
-    if [[ "$base" == "tests.rs" || "$base" == *_test.rs || "$file" == *"/tests/"* ]]; then
-      continue
-    fi
-    local lines
-    lines="$(wc -l < "$file" | tr -d ' ')"
-    if (( lines > MAX_LINES )); then
-      echo "[FAIL][LINE-LIMIT] ${file#"$ROOT_DIR/"} has ${lines} lines (limit: ${MAX_LINES})"
-      violations=$((violations + 1))
-    fi
-  done < <(find "$abs_dir" -type f -name '*.rs' -print0)
+# 历史超限生产文件棘轮基线（仅计 #[cfg(test)] 之前的生产代码行；只许减不许增）
+RATCHET_LIMITS = {
+    "crates/meshdesk/src/host_service/mod.rs": 1211,
+    "crates/meshdesk/src/host_service/video_pipeline.rs": 1048,
+    "crates/meshdesk/src/main.rs": 455,
+    "crates/meshdesk-media/src/audio.rs": 744,
+    "crates/meshdesk-media/src/codec.rs": 776,
+    "crates/meshdesk-media/src/convert.rs": 799,
+    "crates/meshdesk-media/src/display_mode.rs": 1007,
+    "crates/meshdesk-media/src/input.rs": 1526,
+    "crates/meshdesk-media/src/power.rs": 492,
+    "crates/meshdesk-proto/src/lib.rs": 722,
+    "crates/meshdesk-transport/src/keystore.rs": 454,
 }
 
-check_forbidden_imports() {
-  local rel_dir="$1"
-  local pattern="$2"
-  local reason="$3"
-  local abs_dir="$SRC_ROOT/$rel_dir"
-  [[ -d "$abs_dir" ]] || return 0
+LEGACY_MONOLITHS = ("desktop_ui.rs", "client_app.rs", "connect_diag.rs")
 
-  while IFS= read -r -d '' file; do
-    local base
-    base="$(basename "$file")"
-    if [[ "$base" == "tests.rs" || "$base" == *_test.rs || "$file" == *"/tests/"* ]]; then
-      continue
-    fi
-    if grep -nE "$pattern" "$file" >/dev/null 2>&1; then
-      echo "[FAIL][LAYER-BOUNDARY] ${file#"$ROOT_DIR/"} violates rule: ${reason}"
-      grep -nE "$pattern" "$file" | sed 's/^/    /'
-      violations=$((violations + 1))
-    fi
-  done < <(find "$abs_dir" -type f -name '*.rs' -print0)
+LAYER_FORBIDDEN = {
+    "state": (
+        ("eframe", "egui", "winit", "softbuffer", "iroh", "meshdesk_transport", "tokio"),
+        "state/ must remain headless & transport-agnostic",
+    ),
+    "ui": (
+        ("iroh", "meshdesk_transport", "tokio"),
+        "ui/ must not reference network/transport/runtime crates directly",
+    ),
 }
 
-for layer in app state session render ui autostart console_state console_tasks remote_client runtime_config; do
-  check_dir_line_limits "$layer"
-done
+CFG_TEST_RE = re.compile(r"^\s*#\[cfg\(test\)\]\s*\n\s*mod\s+", re.M)
+BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 
-# 校验无界面 CLI 模式单文件同样遵守行数上限
-if [[ -f "$SRC_ROOT/cli_modes.rs" ]]; then
-  cli_lines="$(wc -l < "$SRC_ROOT/cli_modes.rs" | tr -d ' ')"
-  if (( cli_lines > MAX_LINES )); then
-    echo "[FAIL][LINE-LIMIT] crates/meshdesk/src/cli_modes.rs has ${cli_lines} lines (limit: ${MAX_LINES})"
-    violations=$((violations + 1))
-  fi
-fi
 
-# 禁止已拆除的历史单体上帝文件及废弃过渡文件回流
-for legacy in desktop_ui.rs client_app.rs connect_diag.rs; do
-  if [[ -f "$SRC_ROOT/$legacy" ]]; then
-    echo "[FAIL][LEGACY-MONOLITH] crates/meshdesk/src/${legacy} must remain deleted"
-    violations=$((violations + 1))
-  fi
-done
+def is_test_file(path: pathlib.Path, rel: str) -> bool:
+    return path.name == "tests.rs" or path.name.endswith("_test.rs") or "/tests/" in rel
 
-check_forbidden_imports "state" \
-  '^\s*use\s+(eframe|egui|winit|softbuffer|iroh|meshdesk_transport|tokio)\b' \
-  'state/ must remain headless & transport-agnostic'
 
-check_forbidden_imports "ui" \
-  '^\s*use\s+(iroh|meshdesk_transport|tokio)\b' \
-  'ui/ must not import network/transport/runtime crates directly'
+def strip_cfg_test(text: str) -> str:
+    m = CFG_TEST_RE.search(text)
+    return text[: m.start()] if m else text
 
-if (( violations > 0 )); then
-  echo ""
-  echo "Module limit & architecture boundary check FAILED with ${violations} violation(s)."
-  exit 1
-fi
 
-echo "OK: all new architecture modules pass <= ${MAX_LINES}-line limit, legacy monoliths removed, and layer isolation checks pass."
+def strip_comments(text: str) -> str:
+    text = BLOCK_COMMENT_RE.sub("", text)
+    return LINE_COMMENT_RE.sub("", text)
+
+
+violations = 0
+
+# 1. 全仓生产文件行数上限 + 棘轮基线
+if crates_dir.is_dir():
+    for rs in sorted(crates_dir.rglob("*.rs")):
+        rel = rs.relative_to(root).as_posix()
+        if is_test_file(rs, rel):
+            continue
+        prod_text = strip_cfg_test(rs.read_text(encoding="utf-8"))
+        lines = len(prod_text.splitlines())
+        limit = max(max_lines, RATCHET_LIMITS.get(rel, max_lines))
+        if lines > limit:
+            tag = "RATCHET-LIMIT" if rel in RATCHET_LIMITS else "LINE-LIMIT"
+            print(f"[FAIL][{tag}] {rel} has {lines} prod lines (limit: {limit})")
+            violations += 1
+
+# 2. 禁止历史单体上帝文件回流
+for legacy in LEGACY_MONOLITHS:
+    if (meshdesk_src / legacy).is_file():
+        print(f"[FAIL][LEGACY-MONOLITH] crates/meshdesk/src/{legacy} must remain deleted")
+        violations += 1
+
+# 3. 严格层级隔离（检测任意非注释生产代码中的 crate_name:: 或 use 树引用）
+for layer, (forbidden_crates, reason) in LAYER_FORBIDDEN.items():
+    layer_dir = meshdesk_src / layer
+    if not layer_dir.is_dir():
+        continue
+    crate_alt = "|".join(re.escape(c) for c in forbidden_crates)
+    # 捕获: (a) 任意 crate:: 路径 (含 use/pub use/多行 use { ... }/内联全限定调用)
+    #       (b) 裸 `use crate;` 或 `pub use crate;`
+    pat = re.compile(rf"\b(?:{crate_alt})\s*::|\b(?:pub(?:\([^)]*\))?\s+)?use\s+(?:{crate_alt})\b")
+    for rs in sorted(layer_dir.rglob("*.rs")):
+        rel = rs.relative_to(root).as_posix()
+        if is_test_file(rs, rel):
+            continue
+        prod_no_comments = strip_comments(strip_cfg_test(rs.read_text(encoding="utf-8")))
+        matches = list(pat.finditer(prod_no_comments))
+        if matches:
+            print(f"[FAIL][LAYER-BOUNDARY] {rel} violates rule: {reason}")
+            for m in matches[:5]:
+                line_no = prod_no_comments[: m.start()].count("\n") + 1
+                line_txt = prod_no_comments.splitlines()[line_no - 1].strip()
+                print(f"    line {line_no}: {line_txt}")
+            violations += 1
+
+if violations > 0:
+    print(f"\nModule limit & architecture boundary check FAILED with {violations} violation(s).")
+    sys.exit(1)
+
+print(
+    f"OK: all workspace production modules pass <= {max_lines}-line limit (with ratchet baseline), "
+    "legacy monoliths removed, and strict layer isolation checks pass."
+)
+PY

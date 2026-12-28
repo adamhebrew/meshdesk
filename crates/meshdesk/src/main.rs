@@ -463,10 +463,17 @@ mod doc_contract_tests {
     use super::Args;
 
     #[test]
-    fn readme_documents_all_public_cli_flags() {
-        let readme = include_str!("../../../README.md");
+    fn usage_doc_cli_table_documents_all_public_flags_and_env_vars() {
+        let usage = include_str!("../../../docs/USAGE.md");
+        let cli_section = usage
+            .split("## 配置文件与命令行参数")
+            .nth(1)
+            .and_then(|rest| rest.split("## 桌面端资源占用硬限制").next())
+            .expect("docs/USAGE.md 缺少 `## 配置文件与命令行参数` 章节");
+
         let cmd = Args::command();
-        let mut missing = Vec::new();
+        let mut missing_flags = Vec::new();
+        let mut missing_envs = Vec::new();
 
         for arg in cmd.get_arguments() {
             if arg.is_hide_set() {
@@ -477,20 +484,30 @@ mod doc_contract_tests {
                     continue;
                 }
                 let flag = format!("--{long}");
-                if !readme.contains(&flag) {
-                    missing.push(flag);
+                if !cli_section.contains(&flag) {
+                    missing_flags.push(flag);
+                }
+            }
+            if let Some(env_name) = arg.get_env() {
+                let env_str = env_name.to_string_lossy();
+                if env_str.starts_with("MESHDESK_") && !cli_section.contains(env_str.as_ref()) {
+                    missing_envs.push(env_str.into_owned());
                 }
             }
         }
 
         assert!(
-            missing.is_empty(),
-            "公开 CLI 参数未同步写入 README.md: {missing:?}"
+            missing_flags.is_empty(),
+            "公开 CLI 参数未同步写入 docs/USAGE.md 参数总表: {missing_flags:?}"
+        );
+        assert!(
+            missing_envs.is_empty(),
+            "公开 CLI 环境变量未同步写入 docs/USAGE.md 参数总表: {missing_envs:?}"
         );
     }
 
     #[test]
-    fn example_toml_parses_and_documents_devices() {
+    fn example_toml_parses_and_documents_devices_and_keystore() {
         let raw = include_str!("../../../meshdesk.toml.example");
         let parsed: Result<meshdesk_transport::config::AppConfig, _> = toml::from_str(raw);
         assert!(
@@ -501,10 +518,14 @@ mod doc_contract_tests {
             raw.contains("[[devices]]"),
             "meshdesk.toml.example 缺少 [[devices]] 设备簿配置示例"
         );
+        assert!(
+            raw.contains("__KEYSTORE__"),
+            "meshdesk.toml.example 缺少系统密钥库 __KEYSTORE__ 托管说明"
+        );
     }
 
     #[test]
-    fn readme_indexes_all_adrs_and_docs_policy() {
+    fn readme_indexes_all_adrs_and_core_docs_without_stale_terms() {
         let readme = include_str!("../../../README.md");
         let adr_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/adr");
         let mut missing = Vec::new();
@@ -521,34 +542,52 @@ mod doc_contract_tests {
             missing.is_empty(),
             "docs/adr 下存在未在 README.md 中索引的 ADR: {missing:?}"
         );
-        assert!(
-            readme.contains("docs/DOCS_POLICY.md"),
-            "README.md 缺少 docs/DOCS_POLICY.md 规范入口链接"
-        );
+        for required in [
+            "docs/USAGE.md",
+            "docs/RELAY_DEPLOYMENT.md",
+            "docs/DOCS_POLICY.md",
+            "GLOSSARY.md",
+            "/sync-media/v2",
+        ] {
+            assert!(
+                readme.contains(required),
+                "README.md 缺少必需索引或协议声明: {required}"
+            );
+        }
+        for stale in [
+            "admin_server.py",
+            "admin_ui",
+            "B/S",
+            "connect_diag.rs",
+            "softbuffer",
+            "winit",
+            "releases/download/v0.1.0/",
+        ] {
+            assert!(
+                !readme.contains(stale),
+                "README.md 仍残留已废弃/过时术语: {stale}"
+            );
+        }
     }
 
     #[test]
-    fn readme_documents_cross_platform_hotkeys_and_latest_links() {
-        let readme = include_str!("../../../README.md");
+    fn usage_doc_documents_cross_platform_hotkeys() {
+        let usage = include_str!("../../../docs/USAGE.md");
         assert!(
-            readme.contains("右 Option") || readme.contains("右Option"),
-            "README.md 缺少 macOS 热键修饰符（右 Option）说明"
+            usage.contains("右 Option") || usage.contains("右Option"),
+            "docs/USAGE.md 缺少 macOS 热键修饰符（右 Option）说明"
         );
         assert!(
-            readme.contains("右 Ctrl") || readme.contains("右Ctrl"),
-            "README.md 缺少 Windows/Linux 热键修饰符（右 Ctrl）说明"
+            usage.contains("右 Ctrl") || usage.contains("右Ctrl"),
+            "docs/USAGE.md 缺少 Windows/Linux 热键修饰符（右 Ctrl）说明"
         );
         assert!(
-            readme.contains("+ K"),
-            "README.md 缺少 K 键位切换（智能键位/直通键位）快捷键说明"
+            usage.contains("+ K"),
+            "docs/USAGE.md 缺少 K 键位切换（智能键位/直通键位）快捷键说明"
         );
         assert!(
-            readme.contains("+ W"),
-            "README.md 缺少 W 唤醒被控端/强制重连快捷键说明"
-        );
-        assert!(
-            !readme.contains("releases/download/v0.1.0/"),
-            "README.md 仍残留过期 v0.1.0 下载直链，请使用 releases/latest/download/"
+            usage.contains("+ W"),
+            "docs/USAGE.md 缺少 W 唤醒被控端/强制重连快捷键说明"
         );
     }
 }
