@@ -35,7 +35,7 @@ impl MeshDeskShell {
             .frame(
                 egui::Frame::new()
                     .fill(theme.bg_panel)
-                    .stroke(egui::Stroke::new(1.0, accent.gamma_multiply(0.55)))
+                    .stroke(egui::Stroke::new(1.0_f32, accent.gamma_multiply(0.55)))
                     .inner_margin(egui::Margin::symmetric(12, 6)),
             )
             .show(ctx, |ui| {
