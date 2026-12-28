@@ -88,6 +88,7 @@ pub(crate) fn normalize_scale_filter(raw: Option<&str>) -> String {
 #[derive(Debug, Default, Clone)]
 pub struct CliOverrides {
     pub relay_url: Option<RelayUrl>,
+    pub relay_ca_cert: Option<PathBuf>,
     pub key_path: Option<PathBuf>,
     pub access_token: Option<String>,
     pub enable_n0_discovery: bool,
@@ -126,6 +127,8 @@ pub struct RemoteSessionSpec {
     pub peer_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ca_cert: Option<PathBuf>,
     pub key_path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
@@ -188,6 +191,7 @@ pub struct FileTransferJob {
     pub ticket: Option<String>,
     pub peer_id: Option<String>,
     pub relay_url: Option<RelayUrl>,
+    pub relay_ca_cert: Option<PathBuf>,
     pub key_path: PathBuf,
     pub access_token: Option<String>,
     pub enable_n0_discovery: bool,
@@ -213,6 +217,7 @@ pub struct DiagnosticJob {
     pub ticket: Option<String>,
     pub peer_id: Option<String>,
     pub relay_url: Option<RelayUrl>,
+    pub relay_ca_cert: Option<PathBuf>,
     pub key_path: PathBuf,
     pub access_token: Option<String>,
     pub enable_n0_discovery: bool,
@@ -229,6 +234,7 @@ pub enum DiagnosticMode {
 #[derive(Debug, Clone)]
 pub struct ResolvedRuntime {
     pub relay_url: Option<RelayUrl>,
+    pub relay_ca_cert: Option<PathBuf>,
     pub key_path: PathBuf,
     pub host_enabled: bool,
     pub host: HostRuntimeConfig,

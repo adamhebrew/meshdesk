@@ -338,3 +338,24 @@ async fn transfer_history_is_capped_at_max_limit() {
         format!("file_{}.bin", MAX_TRANSFER_HISTORY + 4)
     );
 }
+
+#[tokio::test]
+async fn relay_probe_rejects_empty_and_invalid_urls_synchronously() {
+    let fake = Arc::new(FakeRemoteClient::new());
+    let mut coord = ConsoleTaskCoordinator::new(
+        Handle::current(),
+        Arc::clone(&fake) as Arc<dyn RemoteClient>,
+    );
+    let (repaint, _) = counting_repaint();
+
+    coord.start_relay_probe("   ".to_string(), None, Arc::clone(&repaint));
+    assert!(matches!(coord.relay_probe(), RelayProbeState::Err { .. }));
+
+    coord.start_relay_probe("not a valid url".to_string(), None, repaint);
+    match coord.relay_probe() {
+        RelayProbeState::Err { detail, .. } => {
+            assert!(detail.contains("中继地址格式无效"));
+        }
+        other => panic!("expected invalid url error, got {other:?}"),
+    }
+}

@@ -42,6 +42,13 @@ fn resolve_relay_url(app: &AppConfig, cli_relay: Option<&RelayUrl>) -> Result<Op
     }
 }
 
+fn resolve_relay_ca_cert(app: &AppConfig, cli_ca: Option<&Path>) -> Option<PathBuf> {
+    let raw = cli_ca
+        .or(app.relay_ca_cert.as_deref())
+        .filter(|p| !p.as_os_str().is_empty())?;
+    Some(resolve_data_path(raw))
+}
+
 fn resolve_key_path(app: &AppConfig, cli_key: Option<&Path>) -> PathBuf {
     let raw = cli_key
         .or(app.key_path.as_deref())
@@ -106,6 +113,7 @@ pub fn resolve_host_config(app: &AppConfig, cli: &CliOverrides) -> Result<HostRu
 /// 将 `meshdesk.toml` 与 CLI 覆盖参数合并为完整的 `ResolvedRuntime`。
 pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRuntime> {
     let relay_url = resolve_relay_url(app, cli.relay_url.as_ref())?;
+    let relay_ca_cert = resolve_relay_ca_cert(app, cli.relay_ca_cert.as_deref());
     let key_path = resolve_key_path(app, cli.key_path.as_deref());
     let host = resolve_host_config(app, cli)?;
     let client_token = resolve_client_token(app, cli.access_token.as_deref());
@@ -138,6 +146,7 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
         ticket: ticket.clone(),
         peer_id: peer_id.clone(),
         relay_url: relay_url.as_ref().map(ToString::to_string),
+        relay_ca_cert: relay_ca_cert.clone(),
         key_path: key_path.clone(),
         access_token: client_token.clone(),
         enable_n0_discovery: cli.enable_n0_discovery,
@@ -168,6 +177,7 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
             ticket: ticket.clone(),
             peer_id: peer_id.clone(),
             relay_url: relay_url.clone(),
+            relay_ca_cert: relay_ca_cert.clone(),
             key_path: key_path.clone(),
             access_token: client_token.clone(),
             enable_n0_discovery: cli.enable_n0_discovery,
@@ -178,6 +188,7 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
             ticket: ticket.clone(),
             peer_id: peer_id.clone(),
             relay_url: relay_url.clone(),
+            relay_ca_cert: relay_ca_cert.clone(),
             key_path: key_path.clone(),
             access_token: client_token.clone(),
             enable_n0_discovery: cli.enable_n0_discovery,
@@ -191,6 +202,7 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
             ticket: ticket.clone(),
             peer_id: peer_id.clone(),
             relay_url: relay_url.clone(),
+            relay_ca_cert: relay_ca_cert.clone(),
             key_path: key_path.clone(),
             access_token: client_token.clone(),
             enable_n0_discovery: cli.enable_n0_discovery,
@@ -206,6 +218,7 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
             ticket,
             peer_id,
             relay_url: relay_url.clone(),
+            relay_ca_cert: relay_ca_cert.clone(),
             key_path: key_path.clone(),
             access_token: client_token,
             enable_n0_discovery: cli.enable_n0_discovery,
@@ -216,6 +229,7 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
             ticket,
             peer_id,
             relay_url: relay_url.clone(),
+            relay_ca_cert: relay_ca_cert.clone(),
             key_path: key_path.clone(),
             access_token: client_token,
             enable_n0_discovery: cli.enable_n0_discovery,
@@ -232,6 +246,7 @@ pub fn resolve_runtime(app: &AppConfig, cli: &CliOverrides) -> Result<ResolvedRu
 
     Ok(ResolvedRuntime {
         relay_url,
+        relay_ca_cert,
         key_path,
         host_enabled,
         host,
@@ -290,6 +305,7 @@ pub fn build_session_spec_from_app(
         ticket,
         peer_id,
         relay_url: relay_url.as_ref().map(ToString::to_string),
+        relay_ca_cert: resolve_relay_ca_cert(app, None),
         key_path,
         access_token: resolve_client_token(app, None),
         enable_n0_discovery: false,

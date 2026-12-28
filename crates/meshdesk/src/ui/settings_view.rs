@@ -1,4 +1,4 @@
-//! 独立「设置」标签页（左侧分组导航：常规 / 安全 / 网络 / 显示 / 存储）。
+//! 独立「设置」标签页（左侧分组导航：常规 / 安全 / 网络 / 显示 / 存储；右侧常驻底部保存栏）。
 
 use eframe::egui;
 
@@ -6,29 +6,93 @@ use crate::console_state::ConfigDraft;
 use crate::state::actions::UiAction;
 use crate::state::home::SettingsSection;
 
-use super::palette::UiTheme;
+use super::palette::{UiTheme, status_pill};
+use super::settings_sections::{
+    render_display_section, render_general_section, render_network_section,
+    render_security_section, render_storage_section,
+};
+
+/// 私有中继探测状态只读视图（零网络层依赖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayProbeUiKind {
+    Idle,
+    Probing,
+    Ok(u64),
+    Err,
+}
+
+/// 私有中继探测视图快照。
+pub struct RelayProbeView<'a> {
+    pub kind: RelayProbeUiKind,
+    pub tested_url: &'a str,
+    pub detail: &'a str,
+}
+
+/// 开机自启只读视图快照。
+pub struct AutostartView<'a> {
+    pub supported: bool,
+    pub installed: bool,
+    pub running: bool,
+    pub busy: bool,
+    pub state: &'a str,
+    pub detail: &'a str,
+}
+
+/// 设置页所需的外部上下文与临时输入缓冲。
+pub struct SettingsViewContext<'a> {
+    pub allow_peers: &'a [String],
+    pub allow_peer_input: &'a mut String,
+    pub ca_pem_input: &'a mut String,
+    pub relay_probe: RelayProbeView<'a>,
+    pub autostart: AutostartView<'a>,
+    pub active_relay_url: Option<&'a str>,
+    pub active_relay_ca_cert: Option<&'a str>,
+}
 
 /// 设置页向宿主壳层发出的持久化/维护指令。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsCommand {
     Save,
     Discard,
     ManualCleanup,
+    TestRelay {
+        url: String,
+        ca_cert: Option<String>,
+    },
+    ImportRelayCaPem(String),
+    AddAllowPeers(String),
+    RemoveAllowPeer(usize),
+    InstallAutostart,
+    UninstallAutostart,
 }
 
+/// 布局自检返回值（供无头几何回归测试断言按钮不越界、可见性正确）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct SettingsLayoutMetrics {
+    pub save_button_rect: Option<egui::Rect>,
+    pub test_relay_button_rect: Option<egui::Rect>,
+    pub footer_rect: Option<egui::Rect>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_settings_view(
     ui: &mut egui::Ui,
     section: SettingsSection,
     draft: &mut ConfigDraft,
     dirty: bool,
+    ctx: &mut SettingsViewContext<'_>,
     theme: UiTheme,
     actions: &mut Vec<UiAction>,
     commands: &mut Vec<SettingsCommand>,
-) {
-    ui.horizontal(|ui| {
+) -> SettingsLayoutMetrics {
+    let mut metrics = SettingsLayoutMetrics::default();
+
+    ui.horizontal_top(|ui| {
         // 左侧分组菜单
         ui.vertical(|ui| {
-            ui.set_width(150.0);
+            ui.set_width(148.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
             for (sec, label) in [
                 (SettingsSection::General, "常规"),
                 (SettingsSection::Security, "安全与授权"),
@@ -40,108 +104,114 @@ pub fn render_settings_view(
                     actions.push(UiAction::SetSettingsSection(sec));
                 }
             }
-            ui.add_space(16.0);
-            if dirty {
-                if ui.button("保存并热重载").clicked() {
-                    commands.push(SettingsCommand::Save);
-                }
-                if ui.small_button("放弃更改").clicked() {
-                    commands.push(SettingsCommand::Discard);
-                }
-            }
         });
 
         ui.separator();
 
-        // 右侧配置项详情
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            theme.card_frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                match section {
-                    SettingsSection::General => {
-                        ui.label(egui::RichText::new("常规与被控权限").size(15.0).strong());
-                        ui.add_space(6.0);
-                        ui.checkbox(&mut draft.host_enabled, "允许本机作为被控端接受连接");
-                        ui.checkbox(&mut draft.host_allow_input, "允许远端接管本机键鼠");
-                        ui.checkbox(&mut draft.host_audio, "允许回传本机系统音频");
-                        ui.checkbox(&mut draft.host_clipboard, "允许双向剪贴板同步");
-                        ui.checkbox(&mut draft.host_file_transfer, "允许远端文件传输");
-                    }
-                    SettingsSection::Security => {
-                        ui.label(egui::RichText::new("访问口令与安全").size(15.0).strong());
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("全局访问口令：");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut draft.access_token_str)
-                                    .password(true),
+        // 右侧：上方可滚动配置区 + 底部常驻保存操作栏（1A）
+        ui.vertical(|ui| {
+            let right_w = ui.available_width();
+            ui.set_width(right_w);
+            let footer_reserve = 58.0;
+            let scroll_h = (ui.available_height() - footer_reserve).max(160.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("settings_detail_scroll")
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    theme.card_frame().show(ui, |ui| {
+                        let inner_w = (ui.available_width() - 4.0).max(200.0);
+                        ui.set_width(inner_w);
+                        match section {
+                            SettingsSection::General => {
+                                render_general_section(ui, draft, &ctx.autostart, theme, commands);
+                            }
+                            SettingsSection::Security => {
+                                render_security_section(
+                                    ui,
+                                    draft,
+                                    ctx.allow_peers,
+                                    ctx.allow_peer_input,
+                                    theme,
+                                    commands,
+                                );
+                            }
+                            SettingsSection::Network => {
+                                metrics.test_relay_button_rect = render_network_section(
+                                    ui,
+                                    draft,
+                                    ctx.ca_pem_input,
+                                    &ctx.relay_probe,
+                                    theme,
+                                    commands,
+                                );
+                            }
+                            SettingsSection::Display => {
+                                render_display_section(ui, draft);
+                            }
+                            SettingsSection::Storage => {
+                                render_storage_section(ui, draft, commands);
+                            }
+                        }
+                    });
+                });
+
+            ui.add_space(6.0);
+            let footer_resp = theme.card_frame().show(ui, |ui| {
+                ui.set_width((ui.available_width() - 4.0).max(200.0));
+                ui.horizontal(|ui| {
+                    let relay_pending_restart = draft.relay_url_str.trim()
+                        != ctx.active_relay_url.unwrap_or_default().trim()
+                        || draft.relay_ca_cert_str.trim()
+                            != ctx.active_relay_ca_cert.unwrap_or_default().trim();
+                    if dirty {
+                        status_pill(
+                            ui,
+                            "有未保存更改",
+                            theme.warn.gamma_multiply(0.22),
+                            theme.warn,
+                        );
+                        if relay_pending_restart {
+                            ui.label(
+                                egui::RichText::new("中继或私有 CA 变更保存后需重启生效")
+                                    .size(11.5)
+                                    .color(theme.text_muted),
                             );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("被控专属口令：");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut draft.host_access_token)
-                                    .password(true),
-                            );
-                        });
-                    }
-                    SettingsSection::Network => {
-                        ui.label(egui::RichText::new("私有中继与网络").size(15.0).strong());
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("自定义 Relay URL：");
-                            ui.text_edit_singleline(&mut draft.relay_url_str);
-                        });
-                        ui.checkbox(&mut draft.client_auto_reconnect, "断线时自动重连");
-                    }
-                    SettingsSection::Display => {
-                        ui.label(egui::RichText::new("显示与画质默认值").size(15.0).strong());
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("最大编码宽度（0=原生4K）：");
-                            ui.add(egui::DragValue::new(&mut draft.client_max_width).range(0..=3840));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("目标帧率 (FPS)：");
-                            ui.add(egui::Slider::new(&mut draft.client_fps, 15..=60));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("目标码率 (kbps)：");
-                            ui.add(egui::Slider::new(
-                                &mut draft.client_bitrate_kbps,
-                                1500..=16000,
-                            ));
-                        });
-                        ui.checkbox(&mut draft.client_auto_aspect_snap, "窗口自动贴合远端纵横比");
-                        ui.checkbox(
-                            &mut draft.client_match_host_display_mode,
-                            "自动匹配被控端原生分辨率模式",
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new("所有配置已保存")
+                                .size(12.0)
+                                .color(theme.text_muted),
                         );
                     }
-                    SettingsSection::Storage => {
-                        ui.label(egui::RichText::new("存储配额与清理").size(15.0).strong());
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("共享目录上限 (MiB)：");
-                            ui.add(
-                                egui::DragValue::new(&mut draft.host_max_transfer_dir_mb)
-                                    .range(128..=65536),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("截图目录上限 (MiB)：");
-                            ui.add(
-                                egui::DragValue::new(&mut draft.client_max_screenshots_mb)
-                                    .range(32..=4096),
-                            );
-                        });
-                        ui.add_space(8.0);
-                        if ui.button("立即清理残留分片与超限缓存").clicked() {
-                            commands.push(SettingsCommand::ManualCleanup);
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let save_btn = if dirty {
+                            egui::Button::new(
+                                egui::RichText::new("保存并应用")
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(theme.accent)
+                        } else {
+                            egui::Button::new("保存配置")
+                        };
+                        let resp = ui.add_enabled(dirty, save_btn);
+                        metrics.save_button_rect = Some(resp.rect);
+                        if resp.clicked() {
+                            commands.push(SettingsCommand::Save);
                         }
-                    }
-                }
+                        if dirty && ui.button("放弃更改").clicked() {
+                            commands.push(SettingsCommand::Discard);
+                        }
+                    });
+                });
             });
+            metrics.footer_rect = Some(footer_resp.response.rect);
         });
     });
+
+    metrics
 }

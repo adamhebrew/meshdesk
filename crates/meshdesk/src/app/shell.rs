@@ -14,29 +14,30 @@ use crate::console_tasks::{ConsoleTaskCoordinator, RepaintHook};
 use crate::remote_client::IrohRemoteClient;
 use crate::render::texture_presenter::VideoTexturePresenter;
 use crate::session::manager::{SessionEvent, SessionLaunchParams, SessionManager};
+use crate::state::WorkspaceState;
 use crate::state::actions::{StateEffect, UiAction};
 use crate::state::session::SessionId;
 use crate::state::tabs::TabId;
-use crate::state::WorkspaceState;
-use crate::ui::home_devices::{DeviceCardItem, HomeDeviceCommand, render_home_devices};
-use crate::ui::home_identity::{HomeIdentityView, render_home_identity};
+use crate::ui::home_devices::HomeDeviceCommand;
 use crate::ui::modals::render_incoming_approval_modal;
 use crate::ui::palette::UiTheme;
 use crate::ui::session_toolbar::render_session_toolbar;
 use crate::ui::session_viewport::render_session_viewport;
-use crate::ui::settings_view::{SettingsCommand, render_settings_view};
+use crate::ui::settings_view::SettingsCommand;
 use crate::ui::tab_bar::render_tab_bar;
 
 /// 单窗口多标签客户端主应用壳层。
 pub struct MeshDeskShell {
-    local_peer_id: String,
-    local_ticket: String,
-    console: ConsoleState,
-    tasks: ConsoleTaskCoordinator,
-    workspace: WorkspaceState,
+    pub(super) local_peer_id: String,
+    pub(super) local_ticket: String,
+    pub(super) console: ConsoleState,
+    pub(super) tasks: ConsoleTaskCoordinator,
+    pub(super) workspace: WorkspaceState,
     sessions: SessionManager,
     presenters: HashMap<SessionId, VideoTexturePresenter>,
     chat_drafts: HashMap<SessionId, String>,
+    pub(super) allow_peer_input: String,
+    pub(super) ca_pem_input: String,
     repaint_hook: RepaintHook,
 }
 
@@ -53,6 +54,7 @@ impl MeshDeskShell {
         let repaint_hook: RepaintHook = Arc::new(move || repaint_ctx.request_repaint());
         let remote_client = Arc::new(IrohRemoteClient::new(endpoint.clone()));
         let tasks = ConsoleTaskCoordinator::new(rt_handle.clone(), remote_client);
+        tasks.refresh_autostart_async(Some(Arc::clone(&repaint_hook)));
         let sessions = SessionManager::new(endpoint, rt_handle, Arc::clone(&repaint_hook));
 
         Self {
@@ -64,6 +66,8 @@ impl MeshDeskShell {
             sessions,
             presenters: HashMap::new(),
             chat_drafts: HashMap::new(),
+            allow_peer_input: String::new(),
+            ca_pem_input: String::new(),
             repaint_hook,
         }
     }
@@ -78,7 +82,10 @@ impl MeshDeskShell {
     }
 
     fn drain_background_events(&mut self) {
-        let _ = self.tasks.drain();
+        let report = self.tasks.drain();
+        for (message, is_error) in report.notices {
+            let _ = self.workspace.apply(UiAction::SetNotice { message, is_error });
+        }
         for ev in self.sessions.drain_events() {
             match ev {
                 SessionEvent::StatusBanner {
@@ -156,7 +163,6 @@ impl MeshDeskShell {
                     }
                 },
                 StateEffect::PauseSessionVideo(id) => {
-                    // 1A 策略：同步释放 GPU 纹理显存与 CPU 帧缓冲
                     if let Some(p) = self.presenters.get_mut(id) {
                         p.clear();
                     }
@@ -215,13 +221,64 @@ impl MeshDeskShell {
                         });
                     }
                 },
-                SettingsCommand::Discard => self.console.discard_changes(),
+                SettingsCommand::Discard => {
+                    self.console.discard_changes();
+                    let _ = self.workspace.apply(UiAction::SetNotice {
+                        message: "已放弃未保存的配置更改".to_string(),
+                        is_error: false,
+                    });
+                }
                 SettingsCommand::ManualCleanup => {
                     let out = self.console.run_manual_cleanup();
                     let _ = self.workspace.apply(UiAction::SetNotice {
                         message: out.message,
                         is_error: false,
                     });
+                }
+                SettingsCommand::TestRelay { url, ca_cert } => {
+                    self.tasks
+                        .start_relay_probe(url, ca_cert, Arc::clone(&self.repaint_hook));
+                }
+                SettingsCommand::ImportRelayCaPem(pem) => match self.console.import_relay_ca_pem(&pem) {
+                    Ok(saved) => {
+                        self.ca_pem_input.clear();
+                        let _ = self.workspace.apply(UiAction::SetNotice {
+                            message: format!(
+                                "私有 CA 已导入至 {}（可先点「测试中继连接」，再点底部「保存并应用」）",
+                                saved.display()
+                            ),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = self.workspace.apply(UiAction::SetNotice {
+                            message: format!("导入私有 CA 失败：{err}"),
+                            is_error: true,
+                        });
+                    }
+                },
+                SettingsCommand::AddAllowPeers(raw) => {
+                    let added = self.console.add_allow_peers_raw(&raw);
+                    let msg = if added > 0 {
+                        format!("已添加 {added} 个信任节点（请点击底部「保存并应用」落盘）")
+                    } else {
+                        "未新增节点（可能为空或已存在）".to_string()
+                    };
+                    let _ = self.workspace.apply(UiAction::SetNotice {
+                        message: msg,
+                        is_error: added == 0,
+                    });
+                }
+                SettingsCommand::RemoveAllowPeer(idx) => {
+                    let _ = self.console.remove_allow_peer(idx);
+                }
+                SettingsCommand::InstallAutostart => {
+                    self.tasks
+                        .start_autostart_install(None, Arc::clone(&self.repaint_hook));
+                }
+                SettingsCommand::UninstallAutostart => {
+                    self.tasks
+                        .start_autostart_uninstall(Arc::clone(&self.repaint_hook));
                 }
             }
         }
@@ -251,26 +308,21 @@ impl eframe::App for MeshDeskShell {
                 theme,
                 &mut actions,
             );
+            self.render_notice_bar(ctx, theme, &mut actions);
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme.bg_canvas))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.bg_canvas)
+                    .inner_margin(egui::Margin::same(12)),
+            )
             .show(ctx, |ui| match self.workspace.tabs.active() {
                 TabId::Home => self.render_home_tab(ui, theme, &mut actions, &mut home_cmds),
                 TabId::Settings => {
-                    let dirty = self.console.dirty();
-                    render_settings_view(
-                        ui,
-                        self.workspace.home.settings_section,
-                        &mut self.console.draft,
-                        dirty,
-                        theme,
-                        &mut actions,
-                        &mut settings_cmds,
-                    );
+                    self.render_settings_tab(ui, theme, &mut actions, &mut settings_cmds);
                 }
                 TabId::Remote(sid) => {
-                    // 仅在有新帧时上传 GPU 纹理，并立刻归还旧帧到全局缓冲池
                     if let Some(frame) = self.sessions.take_latest_frame(sid) {
                         if let (Some(sess), Some(pres)) =
                             (self.workspace.remotes.get(&sid), self.presenters.get_mut(&sid))
@@ -325,73 +377,5 @@ impl eframe::App for MeshDeskShell {
         }
         self.handle_home_commands(home_cmds);
         self.handle_settings_commands(settings_cmds);
-        // 严格事件驱动：严禁在此处调用 ctx.request_repaint()
-    }
-}
-
-impl MeshDeskShell {
-    fn render_home_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        theme: UiTheme,
-        actions: &mut Vec<UiAction>,
-        home_cmds: &mut Vec<HomeDeviceCommand>,
-    ) {
-        let mut target = self.console.draft.quick_target.clone();
-        {
-            let d = &self.console.draft;
-            let relay = (!d.relay_url_str.trim().is_empty()).then_some(d.relay_url_str.as_str());
-            let id_view = HomeIdentityView {
-                local_peer_id: &self.local_peer_id,
-                local_ticket: &self.local_ticket,
-                host_enabled: d.host_enabled,
-                access_token: if !d.host_access_token.is_empty() {
-                    &d.host_access_token
-                } else {
-                    &d.access_token_str
-                },
-                reveal_token: self.workspace.home.reveal_access_token,
-                allowlist_count: self.console.allow_peers().len(),
-                relay_url: relay,
-                allow_input: d.host_allow_input,
-                allow_audio: d.host_audio,
-                allow_file_transfer: d.host_file_transfer,
-                allow_clipboard: d.host_clipboard,
-            };
-            let cards: Vec<DeviceCardItem<'_>> = self
-                .console
-                .devices()
-                .iter()
-                .enumerate()
-                .map(|(index, dev)| DeviceCardItem {
-                    index,
-                    name: &dev.name,
-                    peer_id: &dev.peer_id,
-                    group: &dev.group,
-                    note: &dev.note,
-                    pinned: dev.pinned,
-                })
-                .collect();
-
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(300.0);
-                    render_home_identity(ui, &id_view, theme, actions);
-                });
-                ui.separator();
-                render_home_devices(
-                    ui,
-                    &mut target,
-                    &self.workspace.home,
-                    &cards,
-                    theme,
-                    actions,
-                    home_cmds,
-                );
-            });
-        }
-        if target != self.console.draft.quick_target {
-            self.console.draft.quick_target = target;
-        }
     }
 }

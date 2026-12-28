@@ -27,75 +27,104 @@ pub fn render_tab_bar(
         )
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                // 左侧可滚动标签条
-                for entry in tabs.tabs() {
-                    let is_active = tabs.active() == entry.id;
-                    let fill = if is_active {
-                        theme.bg_elevated
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let stroke = if is_active {
-                        Stroke::new(1.0_f32, theme.border)
-                    } else {
-                        Stroke::NONE
-                    };
-                    egui::Frame::new()
-                        .fill(fill)
-                        .stroke(stroke)
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                if matches!(entry.id, TabId::Remote(_) | TabId::Files(_)) {
-                                    let dot_color = match entry.path {
-                                        LinkPathKind::DirectP2p => theme.ok,
-                                        LinkPathKind::Relay => theme.warn,
-                                        LinkPathKind::Connecting => theme.text_muted,
-                                    };
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(7.0, 7.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(rect.center(), 3.5, dot_color);
-                                }
-                                let label = egui::RichText::new(&entry.title)
-                                    .size(12.5)
-                                    .color(if is_active {
-                                        theme.text_primary
-                                    } else {
-                                        theme.text_muted
-                                    });
-                                if ui.add(egui::Button::new(label).frame(false)).clicked() {
-                                    actions.push(UiAction::ActivateTab(entry.id));
-                                }
-                                if entry.closable
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .size(13.0)
-                                                    .color(theme.text_muted),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("关闭标签并释放资源")
-                                        .clicked()
-                                {
-                                    actions.push(UiAction::CloseTab(entry.id));
-                                }
-                            });
-                        });
-                }
+                let right_controls_w = 104.0;
+                let left_w = (ui.available_width() - right_controls_w).max(160.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, ui.available_height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("meshdesk_tab_bar_scroll")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    for entry in tabs.tabs() {
+                                        let is_active = tabs.active() == entry.id;
+                                        let fill = if is_active {
+                                            theme.bg_elevated
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let stroke = if is_active {
+                                            Stroke::new(1.0_f32, theme.border)
+                                        } else {
+                                            Stroke::NONE
+                                        };
+                                        egui::Frame::new()
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .corner_radius(CornerRadius::same(7))
+                                            .inner_margin(Margin::symmetric(8, 3))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    if matches!(
+                                                        entry.id,
+                                                        TabId::Remote(_) | TabId::Files(_)
+                                                    ) {
+                                                        let dot_color = match entry.path {
+                                                            LinkPathKind::DirectP2p => theme.ok,
+                                                            LinkPathKind::Relay => theme.warn,
+                                                            LinkPathKind::Connecting => {
+                                                                theme.text_muted
+                                                            }
+                                                        };
+                                                        let (rect, _) = ui.allocate_exact_size(
+                                                            egui::vec2(7.0, 7.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter().circle_filled(
+                                                            rect.center(),
+                                                            3.5,
+                                                            dot_color,
+                                                        );
+                                                    }
+                                                    let label = egui::RichText::new(&entry.title)
+                                                        .size(12.5)
+                                                        .color(if is_active {
+                                                            theme.text_primary
+                                                        } else {
+                                                            theme.text_muted
+                                                        });
+                                                    if ui
+                                                        .add(egui::Button::new(label).frame(false))
+                                                        .clicked()
+                                                    {
+                                                        actions
+                                                            .push(UiAction::ActivateTab(entry.id));
+                                                    }
+                                                    if entry.closable
+                                                        && ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new("×")
+                                                                        .size(13.0)
+                                                                        .color(theme.text_muted),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .on_hover_text("关闭标签并释放资源")
+                                                            .clicked()
+                                                    {
+                                                        actions.push(UiAction::CloseTab(entry.id));
+                                                    }
+                                                });
+                                            });
+                                    }
 
-                if ui
-                    .small_button("+")
-                    .on_hover_text("回到主页新建远控连接")
-                    .clicked()
-                {
-                    actions.push(UiAction::ActivateTab(TabId::Home));
-                }
+                                    if ui
+                                        .small_button("+")
+                                        .on_hover_text("回到主页新建远控连接")
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::ActivateTab(TabId::Home));
+                                    }
+                                });
+                            });
+                    },
+                );
 
                 // 右侧全局控制（深浅主题 / 设置标签）
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

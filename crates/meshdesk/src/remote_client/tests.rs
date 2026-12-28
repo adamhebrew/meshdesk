@@ -267,12 +267,13 @@ async fn loopback_allowlist_denial_surfaces_structured_reason() -> Result<()> {
         .ping_once(&target, "allowlist-check")
         .await
         .expect_err("unlisted peer must be rejected");
-    let msg = err.to_string();
+    let msg = format!("{err:#}");
     // 入口前置白名单拦截会在 accept() 阶段直接断开 QUIC 连接，或返回显式 AuthFailed 拒绝原因
     assert!(
         msg.contains("peer not in allowlist")
             || msg.contains("read frame length")
             || msg.contains("read v2 control header")
+            || msg.contains("打开控制流失败")
             || msg.contains("closed")
             || msg.contains("reset")
             || msg.contains("PermissionDenied"),

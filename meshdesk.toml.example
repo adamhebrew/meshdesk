@@ -3,8 +3,10 @@
 # 若当前工作目录存在 ./meshdesk.toml 也会优先加载。命令行参数优先级高于本配置文件。
 
 # ================= 公共配置（本机被控与主控共用） =================
-# 自建 Linux iroh-relay 地址（替换为中继容器日志输出的发布地址）
+# 自建 Linux iroh-relay 地址（支持域名 HTTPS、公网 IP 短周期证书或私有 CA HTTPS）
 # relay_url = "<RELAY_URL>"
+# 可选：无域名私有 CA 场景下的自建根 CA 证书路径（PEM 格式 .crt/.pem；使用域名或 Let's Encrypt IP 证书时留空）
+# relay_ca_cert = "relay-ca.crt"
 # 持久化私钥路径（决定本机固定不变的唯一 Endpoint ID；macOS/Windows 下自动迁移至系统密钥库并清除明文文件）
 key_path = "meshdesk.key"
 # 可选：会话访问口令（保存时自动托管至 macOS Keychain / Windows DPAPI，落盘仅保留 "__KEYSTORE__" 哨兵）

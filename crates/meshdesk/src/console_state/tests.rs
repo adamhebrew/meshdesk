@@ -50,6 +50,7 @@ impl TestEnv {
             Arc::clone(&host_cfg),
             config_path,
             None,
+            None,
             key_path,
         );
         Self {
@@ -111,11 +112,14 @@ fn config_save_hot_reloads_host_and_tracks_restart_requirement() {
     let outcome2 = env.state.save().expect("valid relay save must succeed");
     assert!(outcome2.restart_required);
 
-    // Unsaved draft edits revert cleanly on discard_changes
+    // Unsaved draft edits automatically flip dirty() without manual mark_dirty()
     env.state.draft.host_bitrate_kbps = 1234;
-    env.state.mark_dirty();
+    assert!(env.state.dirty());
+    // Transient quick_target edits do not make settings dirty once reverted
     env.state.discard_changes();
     assert_eq!(env.state.draft.host_bitrate_kbps, 9000);
+    assert!(!env.state.dirty());
+    env.state.draft.quick_target = "some-peer".to_string();
     assert!(!env.state.dirty());
 }
 
@@ -131,6 +135,20 @@ fn save_rejects_invalid_relay_or_allowlist_without_corrupting_state() {
     let err = env.state.save().expect_err("invalid allowlist must fail");
     assert!(err.to_string().contains("被控端配置校验失败"));
     assert!(!env.state.config_path().exists());
+}
+
+#[test]
+fn import_relay_ca_pem_persists_valid_cert_and_marks_restart_required() {
+    let mut env = TestEnv::new(AppConfig::default());
+    assert!(env.state.import_relay_ca_pem("not a pem").is_err());
+
+    let sample_pem = "-----BEGIN CERTIFICATE-----\nMAYCAQECAQIA\n-----END CERTIFICATE-----\n";
+    let saved = env.state.import_relay_ca_pem(sample_pem).unwrap();
+    assert!(saved.exists());
+    assert!(env.state.dirty());
+    let outcome = env.state.save().expect("valid imported CA must save");
+    assert!(outcome.restart_required);
+    assert!(!env.state.dirty());
 }
 
 #[test]

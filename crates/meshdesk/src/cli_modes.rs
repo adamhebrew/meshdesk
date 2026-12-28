@@ -25,6 +25,7 @@ pub async fn run_file_transfer_mode(job: FileTransferJob) -> Result<()> {
     let transport_cfg = TransportConfig {
         key_path: Some(job.key_path.clone()),
         relay_url: job.relay_url.clone(),
+        relay_ca_cert: job.relay_ca_cert.clone(),
         enable_n0_discovery: job.enable_n0_discovery,
         alpns: vec![],
     };
@@ -198,6 +199,7 @@ pub async fn run_diagnostic_mode(job: DiagnosticJob) -> Result<()> {
     let transport_cfg = TransportConfig {
         key_path: Some(job.key_path.clone()),
         relay_url: job.relay_url.clone(),
+        relay_ca_cert: job.relay_ca_cert.clone(),
         enable_n0_discovery: job.enable_n0_discovery,
         alpns: vec![],
     };
@@ -300,16 +302,51 @@ pub async fn run_diagnostic_mode(job: DiagnosticJob) -> Result<()> {
 
 /// 客户端中继连通性自检模式（`--check-relay`）：
 /// 直接执行真实 iroh WebSocket `/relay` 握手校验，不依赖任何公网 `/ping` 或 `/generate_204` 探活路径。
-pub async fn run_check_relay_mode(relay_url: Option<iroh::RelayUrl>) -> Result<()> {
+pub async fn run_check_relay_from_config(
+    cli_relay: Option<iroh::RelayUrl>,
+    cli_ca: Option<PathBuf>,
+    file_cfg: &meshdesk_transport::config::AppConfig,
+) -> Result<()> {
+    let relay_url = match cli_relay {
+        Some(url) => Some(url),
+        None => match file_cfg
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(raw.parse::<iroh::RelayUrl>()?),
+            None => None,
+        },
+    };
+    let relay_ca_cert = cli_ca
+        .as_deref()
+        .or(file_cfg.relay_ca_cert.as_deref())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(meshdesk_transport::config::resolve_data_path);
+    run_check_relay_mode(relay_url, relay_ca_cert).await
+}
+
+pub async fn run_check_relay_mode(
+    relay_url: Option<iroh::RelayUrl>,
+    relay_ca_cert: Option<PathBuf>,
+) -> Result<()> {
     let Some(url) = relay_url else {
         anyhow::bail!(
             "请通过 --relay-url <URL> 或在 meshdesk.toml 的 relay_url 中指定要检测的自建中继地址"
         );
     };
-    println!("Checking relay connectivity via WebSocket /relay: {url} ...");
-    let res =
-        meshdesk_transport::relay_probe::probe_relay_connectivity(&url, Duration::from_secs(10))
-            .await;
+    if let Some(ca) = &relay_ca_cert {
+        println!("Checking relay connectivity via WebSocket /relay: {url} (CA: {}) ...", ca.display());
+    } else {
+        println!("Checking relay connectivity via WebSocket /relay: {url} ...");
+    }
+    let res = meshdesk_transport::relay_probe::probe_relay_connectivity_with_ca(
+        &url,
+        relay_ca_cert.as_deref(),
+        Duration::from_secs(10),
+    )
+    .await;
     if res.reachable {
         println!(
             "Relay OK | relay={} | latency={}ms | {}",

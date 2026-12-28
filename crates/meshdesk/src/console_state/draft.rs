@@ -63,6 +63,7 @@ pub struct ConfigDraft {
 
     // common
     pub relay_url_str: String,
+    pub relay_ca_cert_str: String,
     pub key_path_str: String,
     pub access_token_str: String,
 
@@ -102,6 +103,7 @@ impl Default for ConfigDraft {
         Self {
             quick_target: String::new(),
             relay_url_str: String::new(),
+            relay_ca_cert_str: String::new(),
             key_path_str: DEFAULT_KEY_FILE.to_string(),
             access_token_str: String::new(),
             host_enabled: true,
@@ -131,6 +133,43 @@ impl Default for ConfigDraft {
             client_match_host_display_mode: false,
             client_preferred_remote_resolution: String::new(),
         }
+    }
+}
+
+impl ConfigDraft {
+    /// 比较除临时 `quick_target` 以外的所有持久化设置字段是否完全一致，
+    /// 用于自动检测草稿是否有未保存修改（避免 UI 漏调 `mark_dirty()` 导致保存按钮永不出现）。
+    pub fn settings_eq(&self, other: &Self) -> bool {
+        self.relay_url_str == other.relay_url_str
+            && self.relay_ca_cert_str == other.relay_ca_cert_str
+            && self.key_path_str == other.key_path_str
+            && self.access_token_str == other.access_token_str
+            && self.host_enabled == other.host_enabled
+            && self.host_allow_input == other.host_allow_input
+            && self.host_file_transfer == other.host_file_transfer
+            && self.host_clipboard == other.host_clipboard
+            && self.host_audio == other.host_audio
+            && self.host_monitor == other.host_monitor
+            && self.host_transfer_dir == other.host_transfer_dir
+            && self.host_max_upload_mb == other.host_max_upload_mb
+            && self.host_max_transfer_dir_mb == other.host_max_transfer_dir_mb
+            && self.host_bitrate_kbps == other.host_bitrate_kbps
+            && self.host_access_token == other.host_access_token
+            && self.client_peer_id == other.client_peer_id
+            && self.client_access_token == other.client_access_token
+            && self.client_max_width == other.client_max_width
+            && self.client_fps == other.client_fps
+            && self.client_bitrate_kbps == other.client_bitrate_kbps
+            && self.client_monitor == other.client_monitor
+            && self.client_view_only == other.client_view_only
+            && self.client_clipboard == other.client_clipboard
+            && self.client_audio == other.client_audio
+            && self.client_auto_reconnect == other.client_auto_reconnect
+            && self.client_max_screenshots_mb == other.client_max_screenshots_mb
+            && self.client_auto_aspect_snap == other.client_auto_aspect_snap
+            && self.client_scale_filter == other.client_scale_filter
+            && self.client_match_host_display_mode == other.client_match_host_display_mode
+            && self.client_preferred_remote_resolution == other.client_preferred_remote_resolution
     }
 }
 

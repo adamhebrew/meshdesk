@@ -1,0 +1,41 @@
+# Caddy 无域名公网 IP 自动短周期 ACME 证书配置（Let's Encrypt 6 天 IP SAN 证书，需 Caddy 2.11+ 与 TCP 80/443 放行）
+# 使用方式：.env 设置 RELAY_TLS_MODE=ip-acme 与 RELAY_DOMAIN=<你的公网IP>
+
+{
+	email {$RELAY_EMAIL:admin@localhost}
+	admin off
+}
+
+{$RELAY_DOMAIN} {
+	tls {
+		issuer acme {
+			profile shortlived
+		}
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	@relay_ws {
+		path /relay
+		header Connection *Upgrade*
+		header Upgrade websocket
+	}
+
+	handle @relay_ws {
+		reverse_proxy meshdesk-relay:3340 {
+			flush_interval -1
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	handle {
+		header Content-Type "text/html; charset=utf-8"
+		respond "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Edge Gateway</title></head><body><h1>Service Online</h1><p>Status: operational.</p></body></html>" 200
+	}
+}

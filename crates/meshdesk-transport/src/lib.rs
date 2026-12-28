@@ -2,6 +2,7 @@ pub mod config;
 pub mod identity;
 pub mod keystore;
 pub mod path;
+pub mod relay_ca;
 pub mod relay_probe;
 pub mod storage;
 
@@ -36,8 +37,10 @@ pub fn default_quic_transport_config() -> QuicTransportConfig {
 pub struct TransportConfig {
     /// 持久化私钥路径（不指定则每次启动生成临时身份）
     pub key_path: Option<PathBuf>,
-    /// 自建 `iroh-relay` 地址（传入自托管域名或本地开发监听地址）
+    /// 自建 `iroh-relay` 地址（支持域名 HTTPS、公网 IP ACME、私有 CA HTTPS 或本地开发地址）
     pub relay_url: Option<RelayUrl>,
+    /// 可选：私有中继自定义根 CA 证书（PEM 格式，`.crt`/`.pem`）路径
+    pub relay_ca_cert: Option<PathBuf>,
     /// 是否启用 n0 官方公共地址发现（自建私有部署时默认关闭，避免外连公共基础设施）
     pub enable_n0_discovery: bool,
     /// 服务端需要声明接受的 ALPN 列表（客户端可留空）
@@ -66,6 +69,13 @@ pub async fn bind_endpoint(cfg: &TransportConfig) -> Result<Endpoint> {
     if let Some(relay_url) = &cfg.relay_url {
         let relay_map = RelayMap::from_iter([relay_url.clone()]);
         builder = builder.relay_mode(RelayMode::Custom(relay_map));
+    }
+
+    if let Some(tls_cfg) = relay_ca::build_relay_ca_tls_config(
+        cfg.relay_ca_cert.as_deref(),
+        cfg.enable_n0_discovery,
+    )? {
+        builder = builder.ca_tls_config(tls_cfg);
     }
 
     if !cfg.alpns.is_empty() {
@@ -124,6 +134,7 @@ mod tests {
         let ep = bind_endpoint(&TransportConfig {
             key_path: None,
             relay_url: Some(relay),
+            relay_ca_cert: None,
             enable_n0_discovery: false,
             alpns: vec![b"/meshdesk/test".to_vec()],
         })

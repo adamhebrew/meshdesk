@@ -11,8 +11,9 @@ use anyhow::{Result, bail};
 use iroh::RelayUrl;
 use meshdesk_transport::config::{
     AppConfig, DEFAULT_MAX_SCREENSHOTS_MB, DEFAULT_MAX_TRANSFER_DIR_MB, DEFAULT_MAX_UPLOAD_FILE_MB,
-    MAX_SAVED_DEVICES, SavedDevice, save_app_config,
+    MAX_SAVED_DEVICES, SavedDevice, default_data_dir, resolve_data_path, save_app_config,
 };
+use meshdesk_transport::relay_ca::{load_pem_certificates, save_relay_ca_pem};
 
 use crate::host_service::HostRuntimeConfig;
 use crate::runtime_config::{
@@ -33,6 +34,8 @@ pub struct ConsoleState {
     pub draft: ConfigDraft,
 
     pub(crate) saved_cfg: AppConfig,
+    saved_draft: ConfigDraft,
+    saved_allow_peers: Vec<String>,
     pub(crate) dirty: bool,
     pub(crate) devices: Vec<SavedDevice>,
     pub(crate) allow_peers: Vec<String>,
@@ -43,6 +46,7 @@ pub struct ConsoleState {
     host_cfg: Arc<RwLock<HostRuntimeConfig>>,
     pub(crate) config_path: PathBuf,
     pub(crate) active_relay_url: Option<RelayUrl>,
+    pub(crate) active_relay_ca_cert: Option<PathBuf>,
     pub(crate) active_key_path: PathBuf,
 }
 
@@ -52,6 +56,7 @@ impl ConsoleState {
         host_cfg: Arc<RwLock<HostRuntimeConfig>>,
         config_path: PathBuf,
         active_relay_url: Option<RelayUrl>,
+        active_relay_ca_cert: Option<PathBuf>,
         active_key_path: PathBuf,
     ) -> Self {
         let initial_target = app_cfg.client.peer_id.clone().unwrap_or_default();
@@ -61,6 +66,8 @@ impl ConsoleState {
                 ..ConfigDraft::default()
             },
             saved_cfg: app_cfg.clone(),
+            saved_draft: ConfigDraft::default(),
+            saved_allow_peers: Vec::new(),
             dirty: false,
             devices: Vec::new(),
             allow_peers: Vec::new(),
@@ -70,6 +77,7 @@ impl ConsoleState {
             host_cfg,
             config_path,
             active_relay_url,
+            active_relay_ca_cert,
             active_key_path,
         };
         state.load_from_config(&app_cfg);
@@ -78,6 +86,8 @@ impl ConsoleState {
 
     pub fn dirty(&self) -> bool {
         self.dirty
+            || !self.draft.settings_eq(&self.saved_draft)
+            || self.allow_peers != self.saved_allow_peers
     }
 
     pub fn mark_dirty(&mut self) {
@@ -116,8 +126,30 @@ impl ConsoleState {
         self.active_relay_url.as_ref()
     }
 
+    pub fn active_relay_ca_cert(&self) -> Option<&Path> {
+        self.active_relay_ca_cert.as_deref()
+    }
+
+    pub fn import_relay_ca_pem(&mut self, pem_text: &str) -> Result<PathBuf> {
+        let base_dir = self
+            .config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_data_dir);
+        let saved = save_relay_ca_pem(&base_dir, pem_text)?;
+        self.draft.relay_ca_cert_str = saved.display().to_string();
+        self.dirty = true;
+        Ok(saved)
+    }
+
     pub fn load_from_config(&mut self, cfg: &AppConfig) {
         self.draft.relay_url_str = cfg.relay_url.clone().unwrap_or_default();
+        self.draft.relay_ca_cert_str = cfg
+            .relay_ca_cert
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         self.draft.key_path_str = cfg
             .key_path
             .as_ref()
@@ -173,6 +205,8 @@ impl ConsoleState {
             .unwrap_or_default();
 
         self.devices = cfg.devices.iter().take(MAX_SAVED_DEVICES).cloned().collect();
+        self.saved_draft = self.draft.clone();
+        self.saved_allow_peers = self.allow_peers.clone();
         self.dirty = false;
     }
 
@@ -197,6 +231,7 @@ impl ConsoleState {
 
         let mut cfg = AppConfig {
             relay_url: opt(&self.draft.relay_url_str),
+            relay_ca_cert: opt(&self.draft.relay_ca_cert_str).map(PathBuf::from),
             key_path: opt_path(&self.draft.key_path_str, DEFAULT_KEY_FILE),
             access_token: opt(&self.draft.access_token_str),
             ..AppConfig::default()
@@ -254,6 +289,14 @@ impl ConsoleState {
         {
             bail!("中继地址无效：{err}");
         }
+        let resolved_next_ca = next_cfg
+            .relay_ca_cert
+            .as_deref()
+            .map(resolve_data_path);
+        if let Some(ca_path) = &resolved_next_ca {
+            load_pem_certificates(ca_path)
+                .map_err(|err| anyhow::anyhow!("私有中继 CA 证书无效：{err}"))?;
+        }
 
         let next_host_runtime = resolve_host_config(&next_cfg, &CliOverrides::default())
             .map_err(|err| anyhow::anyhow!("被控端配置校验失败：{err}"))?;
@@ -268,19 +311,22 @@ impl ConsoleState {
 
         let active_relay_str = self.active_relay_url.as_ref().map(|u| u.to_string());
         let relay_changed = next_cfg.relay_url.as_deref() != active_relay_str.as_deref();
+        let ca_changed = resolved_next_ca != self.active_relay_ca_cert;
         let next_key = next_cfg
             .key_path
             .clone()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_KEY_FILE));
         let key_changed = next_key != self.active_key_path;
-        let restart_required = relay_changed || key_changed;
+        let restart_required = relay_changed || ca_changed || key_changed;
 
         self.saved_cfg = next_cfg;
+        self.saved_draft = self.draft.clone();
+        self.saved_allow_peers = self.allow_peers.clone();
         self.dirty = false;
         self.refresh_local_storage_stats();
 
         let message = if restart_required {
-            "配置已保存（被控参数已热生效；中继地址或私钥路径变更将在重启 MeshDesk 后生效）"
+            "配置已保存（被控参数已热生效；中继地址、私有 CA 证书或私钥路径变更将在重启 MeshDesk 后生效）"
                 .to_string()
         } else {
             "配置已保存至 meshdesk.toml，被控端参数已即时热重载！".to_string()
