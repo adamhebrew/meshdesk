@@ -111,11 +111,14 @@ fn config_save_hot_reloads_host_and_tracks_restart_requirement() {
     let outcome2 = env.state.save().expect("valid relay save must succeed");
     assert!(outcome2.restart_required);
 
-    // Unsaved draft edits revert cleanly on discard_changes
+    // Unsaved draft edits automatically flip dirty() without manual mark_dirty()
     env.state.draft.host_bitrate_kbps = 1234;
-    env.state.mark_dirty();
+    assert!(env.state.dirty());
+    // Transient quick_target edits do not make settings dirty once reverted
     env.state.discard_changes();
     assert_eq!(env.state.draft.host_bitrate_kbps, 9000);
+    assert!(!env.state.dirty());
+    env.state.draft.quick_target = "some-peer".to_string();
     assert!(!env.state.dirty());
 }
 

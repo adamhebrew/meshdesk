@@ -5,8 +5,11 @@ mod transfers;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
+use iroh::RelayUrl;
 use meshdesk_media::capture::ScreenCapturer;
+use meshdesk_transport::relay_probe::probe_relay_connectivity;
 use tokio::runtime::Handle;
 
 use crate::autostart::{
@@ -52,6 +55,14 @@ pub enum ProbeOutcome {
     Err(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayProbeState {
+    Idle,
+    Probing { url: String },
+    Ok { url: String, latency_ms: u64, detail: String },
+    Err { url: String, detail: String },
+}
+
 #[derive(Debug, Clone)]
 pub enum RemoteFilesState {
     Idle,
@@ -67,7 +78,8 @@ pub struct DrainReport {
 }
 
 pub(crate) enum AsyncEvent {
-    Probe(ProbeOutcome),
+    Probe { gen_id: u64, outcome: ProbeOutcome },
+    RelayProbe { gen_id: u64, state: RelayProbeState },
     RemoteFiles(RemoteFilesState),
     TransferProgress {
         transferred_bytes: u64,
@@ -95,6 +107,9 @@ pub struct ConsoleTaskCoordinator {
     ev_rx: mpsc::Receiver<AsyncEvent>,
 
     probe: ProbeOutcome,
+    probe_gen: u64,
+    relay_probe: RelayProbeState,
+    relay_probe_gen: u64,
     remote_files: RemoteFilesState,
     pub(crate) transfer_busy: bool,
     pub(crate) transfer_status: String,
@@ -114,6 +129,9 @@ impl ConsoleTaskCoordinator {
             ev_tx,
             ev_rx,
             probe: ProbeOutcome::Idle,
+            probe_gen: 0,
+            relay_probe: RelayProbeState::Idle,
+            relay_probe_gen: 0,
             remote_files: RemoteFilesState::Idle,
             transfer_busy: false,
             transfer_status: String::new(),
@@ -133,6 +151,10 @@ impl ConsoleTaskCoordinator {
 
     pub fn probe(&self) -> &ProbeOutcome {
         &self.probe
+    }
+
+    pub fn relay_probe(&self) -> &RelayProbeState {
+        &self.relay_probe
     }
 
     pub fn remote_files(&self) -> &RemoteFilesState {
@@ -172,6 +194,8 @@ impl ConsoleTaskCoordinator {
     }
 
     pub fn start_ping_probe(&mut self, target: PeerTarget, repaint: RepaintHook) {
+        self.probe_gen = self.probe_gen.wrapping_add(1);
+        let gen_id = self.probe_gen;
         self.probe = ProbeOutcome::Loading("正在探测远端节点连通性与 NAT 打洞状态...".to_string());
         let client = Arc::clone(&self.remote_client);
         let tx = self.ev_tx.clone();
@@ -189,7 +213,49 @@ impl ConsoleTaskCoordinator {
                 }
                 Err(err) => ProbeOutcome::Err(format!("探测失败：{err}")),
             };
-            let _ = tx.send(AsyncEvent::Probe(outcome));
+            let _ = tx.send(AsyncEvent::Probe { gen_id, outcome });
+            repaint();
+        });
+    }
+
+    pub fn start_relay_probe(&mut self, raw_url: String, repaint: RepaintHook) {
+        self.relay_probe_gen = self.relay_probe_gen.wrapping_add(1);
+        let gen_id = self.relay_probe_gen;
+        let trimmed = raw_url.trim().to_string();
+        if trimmed.is_empty() {
+            self.relay_probe = RelayProbeState::Err {
+                url: trimmed,
+                detail: "请先填写私有中继地址（如 https://sync.example.com 或 http://IP:3340）".to_string(),
+            };
+            return;
+        }
+        let parsed: RelayUrl = match trimmed.parse() {
+            Ok(u) => u,
+            Err(err) => {
+                self.relay_probe = RelayProbeState::Err {
+                    url: trimmed,
+                    detail: format!("中继地址格式无效：{err}"),
+                };
+                return;
+            }
+        };
+        self.relay_probe = RelayProbeState::Probing { url: trimmed };
+        let tx = self.ev_tx.clone();
+        self.rt_handle.spawn(async move {
+            let res = probe_relay_connectivity(&parsed, Duration::from_secs(6)).await;
+            let state = if res.reachable {
+                RelayProbeState::Ok {
+                    url: res.relay_url,
+                    latency_ms: res.latency_ms,
+                    detail: res.detail,
+                }
+            } else {
+                RelayProbeState::Err {
+                    url: res.relay_url,
+                    detail: res.detail,
+                }
+            };
+            let _ = tx.send(AsyncEvent::RelayProbe { gen_id, state });
             repaint();
         });
     }
@@ -303,7 +369,14 @@ impl ConsoleTaskCoordinator {
         let mut report = DrainReport::default();
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
-                AsyncEvent::Probe(outcome) => self.probe = outcome,
+                AsyncEvent::Probe { gen_id, outcome } if gen_id == self.probe_gen => {
+                    self.probe = outcome;
+                }
+                AsyncEvent::Probe { .. } => {}
+                AsyncEvent::RelayProbe { gen_id, state } if gen_id == self.relay_probe_gen => {
+                    self.relay_probe = state;
+                }
+                AsyncEvent::RelayProbe { .. } => {}
                 AsyncEvent::RemoteFiles(state) => self.remote_files = state,
                 AsyncEvent::TransferProgress {
                     transferred_bytes,

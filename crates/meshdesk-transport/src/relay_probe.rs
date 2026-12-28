@@ -53,15 +53,35 @@ pub async fn probe_relay_connectivity(relay_url: &RelayUrl, timeout: Duration) -
             latency_ms: elapsed_ms,
             detail: "端点已上线但未获取到有效中继路由".to_string(),
         },
-        Err(_) => RelayProbeResult {
-            relay_url: url_str,
-            reachable: false,
-            latency_ms: elapsed_ms,
-            detail: format!(
-                "连接中继超时（>{} ms，请检查 443 端口与 /relay WebSocket 反代）",
-                timeout.as_millis()
-            ),
-        },
+        Err(_) => {
+            let is_https = relay_url.scheme() == "https";
+            let is_raw_ip = relay_url
+                .host_str()
+                .and_then(|h| h.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+                .is_some();
+            let detail = if is_https && is_raw_ip {
+                format!(
+                    "连接中继超时（>{} ms）：检测到 https:// 裸 IP，公网 TLS 证书通常仅支持域名；请改用已解析域名 https://<域名> 或 HTTP 直连 http://<IP>:3340",
+                    timeout.as_millis()
+                )
+            } else if is_https {
+                format!(
+                    "连接中继超时（>{} ms）：请检查域名解析、443 端口 TLS 证书与 /relay WebSocket 反代",
+                    timeout.as_millis()
+                )
+            } else {
+                format!(
+                    "连接中继超时（>{} ms）：请检查中继服务是否已启动及 3340 端口防火墙/安全组是否放行",
+                    timeout.as_millis()
+                )
+            };
+            RelayProbeResult {
+                relay_url: url_str,
+                reachable: false,
+                latency_ms: elapsed_ms,
+                detail,
+            }
+        }
     }
 }
 

@@ -3,9 +3,12 @@
 
 pub mod home_devices;
 pub mod home_identity;
+#[cfg(test)]
+mod layout_tests;
 pub mod modals;
 pub mod palette;
 pub mod session_toolbar;
 pub mod session_viewport;
+mod settings_sections;
 pub mod settings_view;
 pub mod tab_bar;

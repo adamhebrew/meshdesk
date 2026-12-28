@@ -112,9 +112,13 @@ pub fn render_home_identity(
             } else {
                 "••••••••••••".to_string()
             };
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(masked).monospace().size(12.5));
-                if !view.access_token.is_empty() {
+            ui.add(
+                egui::Label::new(egui::RichText::new(masked).monospace().size(12.5))
+                    .wrap_mode(egui::TextWrapMode::Truncate),
+            );
+            if !view.access_token.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     if ui
                         .small_button(if view.reveal_token { "隐藏" } else { "显示" })
                         .clicked()
@@ -128,8 +132,9 @@ pub fn render_home_identity(
                             is_error: false,
                         });
                     }
-                }
-            });
+                });
+            }
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(format!("白名单信任设备：{} 台", view.allowlist_count))
                     .size(11.0)

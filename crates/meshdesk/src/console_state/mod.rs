@@ -33,6 +33,8 @@ pub struct ConsoleState {
     pub draft: ConfigDraft,
 
     pub(crate) saved_cfg: AppConfig,
+    saved_draft: ConfigDraft,
+    saved_allow_peers: Vec<String>,
     pub(crate) dirty: bool,
     pub(crate) devices: Vec<SavedDevice>,
     pub(crate) allow_peers: Vec<String>,
@@ -61,6 +63,8 @@ impl ConsoleState {
                 ..ConfigDraft::default()
             },
             saved_cfg: app_cfg.clone(),
+            saved_draft: ConfigDraft::default(),
+            saved_allow_peers: Vec::new(),
             dirty: false,
             devices: Vec::new(),
             allow_peers: Vec::new(),
@@ -78,6 +82,8 @@ impl ConsoleState {
 
     pub fn dirty(&self) -> bool {
         self.dirty
+            || !self.draft.settings_eq(&self.saved_draft)
+            || self.allow_peers != self.saved_allow_peers
     }
 
     pub fn mark_dirty(&mut self) {
@@ -173,6 +179,8 @@ impl ConsoleState {
             .unwrap_or_default();
 
         self.devices = cfg.devices.iter().take(MAX_SAVED_DEVICES).cloned().collect();
+        self.saved_draft = self.draft.clone();
+        self.saved_allow_peers = self.allow_peers.clone();
         self.dirty = false;
     }
 
@@ -276,6 +284,8 @@ impl ConsoleState {
         let restart_required = relay_changed || key_changed;
 
         self.saved_cfg = next_cfg;
+        self.saved_draft = self.draft.clone();
+        self.saved_allow_peers = self.allow_peers.clone();
         self.dirty = false;
         self.refresh_local_storage_stats();
 

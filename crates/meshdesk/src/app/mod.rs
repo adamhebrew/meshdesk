@@ -1,6 +1,7 @@
 //! MeshDesk 单窗口多标签应用壳层（严格事件驱动，零无条件轮询重绘）。
 
 pub mod shell;
+mod shell_views;
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
