@@ -8,9 +8,16 @@ use crate::config::SavedDevice;
 /// 易读无歧义 Base32 字符表（去除 0/O/1/I，32 个字符 = 每字符 5 bit）。
 const READABLE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
-/// 从本地文件加载持久化私钥；若文件不存在则自动生成并保存。
+/// 从系统密钥库或本地文件加载持久化私钥；若不存在则自动生成并优先托管至系统密钥库。
 /// 持久化私钥可保证节点 `EndpointId` 固定，便于写入 `iroh-relay` 白名单与客户端配置。
 pub fn load_or_generate_secret_key(path: &Path) -> Result<SecretKey> {
+    if let Some(raw) = crate::keystore::load_secret_key(path) {
+        if path.exists() {
+            crate::keystore::secure_remove_plaintext_file(path);
+        }
+        return Ok(SecretKey::from_bytes(&raw));
+    }
+
     if path.exists() {
         let bytes = std::fs::read(path)
             .with_context(|| format!("failed to read secret key from {}", path.display()))?;
@@ -21,6 +28,10 @@ pub fn load_or_generate_secret_key(path: &Path) -> Result<SecretKey> {
                 v.len()
             )
         })?;
+        if crate::keystore::store_secret_key(path, &raw) {
+            crate::keystore::secure_remove_plaintext_file(path);
+            tracing::info!(path = %path.display(), "migrated plaintext secret key into system keystore");
+        }
         return Ok(SecretKey::from_bytes(&raw));
     }
 
@@ -32,7 +43,13 @@ pub fn load_or_generate_secret_key(path: &Path) -> Result<SecretKey> {
     }
 
     let key = SecretKey::generate();
-    std::fs::write(path, key.to_bytes())
+    let raw = key.to_bytes();
+    if crate::keystore::store_secret_key(path, &raw) {
+        tracing::info!(path = %path.display(), "stored generated secret key in system keystore");
+        return Ok(key);
+    }
+
+    std::fs::write(path, raw)
         .with_context(|| format!("failed to write secret key to {}", path.display()))?;
 
     #[cfg(unix)]

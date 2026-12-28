@@ -297,3 +297,31 @@ pub async fn run_diagnostic_mode(job: DiagnosticJob) -> Result<()> {
     endpoint.close().await;
     outcome
 }
+
+/// 客户端中继连通性自检模式（`--check-relay`）：
+/// 直接执行真实 iroh WebSocket `/relay` 握手校验，不依赖任何公网 `/ping` 或 `/generate_204` 探活路径。
+pub async fn run_check_relay_mode(relay_url: Option<iroh::RelayUrl>) -> Result<()> {
+    let Some(url) = relay_url else {
+        anyhow::bail!(
+            "请通过 --relay-url <URL> 或在 meshdesk.toml 的 [common].relay_url 中指定要检测的自建中继地址"
+        );
+    };
+    println!("Checking relay connectivity via WebSocket /relay: {url} ...");
+    let res =
+        meshdesk_transport::relay_probe::probe_relay_connectivity(&url, Duration::from_secs(10))
+            .await;
+    if res.reachable {
+        println!(
+            "Relay OK | relay={} | latency={}ms | {}",
+            res.relay_url, res.latency_ms, res.detail
+        );
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "Relay UNREACHABLE | relay={} | elapsed={}ms | {}",
+            res.relay_url,
+            res.latency_ms,
+            res.detail
+        );
+    }
+}

@@ -4,7 +4,7 @@
 #   - 零 Web 管理台、零 Python 运行时、零 8080/3340/7842-udp 暴露面
 #   - 对外仅开放 TCP 80（ACME 证书校验）与 TCP 443（TLS 1.3）
 #   - 根路径 / 与非 WebSocket 探测请求返回中性静态页并剥离 Server 头
-#   - 仅透传合法 WebSocket Upgrade (/relay) 与连通性探针 (/ping, /generate_204) 至内网纯中继
+#   - 仅透传合法 WebSocket Upgrade (/relay) 至内网纯中继（公网关闭 /ping 与 /generate_204 探针暴露）
 #
 # 使用方式（Linux 服务器只需下载本文件）：
 #   1. 在同目录创建 .env，填入中性域名 RELAY_DOMAIN（如 sync.example.com）与 RELAY_EMAIL
@@ -140,23 +140,23 @@ services:
       dockerfile_inline: |
         FROM caddy:2.9-alpine
         RUN printf '%s' \
-          'H4sIAAAAAAAC/+2S32/bVBTH+5r8FQePpwkvP8WmkEaruqyb1LVVG8QmVYpu7ZvEmmNb9k2zKIqU' \
-          'Ikq30q0D9WWBQctYhyqxCEFZuqTlj8F2kqf+Cxzb6dayib0gJMT9PNjX55z7vV+fcymTIhKR5Vpk' \
-          '0nsWFJWO/dNEkQ+TSf+N/PUdj1+8eLIO4rFEPJEYg+jYv0DFYsTE401dZ39X9678f5Rz4M8dkskE' \
-          'DFsPB1uHdm9v8GTV2bxvd58MV+/3D58f91rhcyCC3V11t44GOxuQm5zzdhz37uamFyB2IQGDtT1n' \
-          '/cdBe8U+2D3u3bM7D+BSFPMTkzey4G7vDPc2MHwi47QP3Icvnc4ufGwUTSLTFFTpkqVLtymDfusz' \
-          'iJhUJTUYtF+4P3/qbK5DxFC0IkSKVKMmYTQfjybBffD98Ku7w+am3dserP3ifL7aP/yy/7Jtd37q' \
-          'd5/5Z7nbB4MXbecIFf9orrjf7PW/exoE0KH76Pmw2YJrudwcTGVzJ4c6j9cGv285X3+LOm7z2fDx' \
-          'I7e5MtzZdw5+c+497e92YYGay9QE54dfj3sb7vq+c7Rj91bsTgtmpq5+Anani71Ad+7+F+FwPRyi' \
-          'ZaKoUH9/Pjs9cSufvTFxfTpF5LKiXVZ1iagl3WKNcMiPgF4ohBu4a1R8ZRarZ1Ip7HYDUKpEsVum' \
-          'twqJgQ1c3RQndY1RjYm5mkHFWYMpumaBoOmWphQKgl9y1STlU7kr2ZlbXmKeFqhpUlOc01VFqnmb' \
-          'RHMUwzxaCV32+5KvWv6xBmGlUavwa+QHz9eo5EnD+dFIz7/OjiKvZ3xG1zD1JXpa+81RB/Uloskq' \
-          'hbN2TIo9sKincqcGZWqVZGrdFv2aVCKRjPpVoYJasUp5BbtkLhMVxJgXDOzlKwZcwxFAfTSI04mb' \
-          '4jwlqnh9DuomLeto56So8TZTp/7lncbO7K+f6eWrWYLA6B0WKbGy+hFIJYKCbLzCCuIlwT/CMnRN' \
-          'BiH9nqxLzKv3KjNp7wkq0YrjiwLVFgWMoHYmXaaMvJJZFHwhL+vHNbwfGFxWaNXQTbYogBQ4wWBV' \
-          'kVlpXKbLikRF/+MDRVOYgq2x8AbT8ZgnwxSm0kxWLlKYwslVSS0dCWLpSGBgSZdraCaW8e4uasGs' \
-          'pioaxXQskzYyC4ywipUC3fBGj7eJqBfSEQO3Bxv9RmQEiEf97jXCYxwOh8PhcDgcDofD4XA4HA6H' \
-          'w+FwOBwOh8PhcDj/d/4EfAbuJAAoAAA=' \
+          'H4sIAAAAAAAC/+2UXW/TVhjHe5t8imdmV2gmSRMQytKIqoSCVNqqzTSQKkUH+ySxcGzLPmmIokjp' \
+          'tFBeysumShMZbO0YZaoG0QYdLUnLh5ntxFf9CnvspLTdBbtgmjTp/C7sc5638z/POTZlUkQislyN' \
+          'TPjPvKLSkX+bKHImkQjeyN/fo6OH44E9Fh+NnR6B6Mh/QNlixMTlTV1nH4r7J///lBMQnDskEnHw' \
+          'Wg/7q7t2d7P/tOk8uGd3nnrNe73dl/vdVvgEiGB3mu7qXn99BbITs37GfvdWdmoeYqfi0F/edO78' \
+          '0m8v2Tsb+93b9vZ9OBtF//jE5Qy4a+ve5gqaD8o47R334VtnewO+MAomkWkSKvSapUvXKYNe62uI' \
+          'mFQlVei337i/feU1Htjdtf7yK+dms7f7Te9t295+0es8x/JO81e0OM1X3ncvIGIoWgH8pSMFqlGT' \
+          'MJobjSbAvf+T9+0tt/Xae/z7gQh3baf/pu3s4VJ/NpaCTP99NA/n7uPN3o/PBoFY13300mu04GI2' \
+          'OwuTmeyBSufJcv/dqvP9DyjLbTz3njxyG0ve+paz84dz+1lvowPz1FykJjg/v97vrrh3tpy9dbu7' \
+          'ZG+3YHrywpcouYPNQ5nu1t1wuBYO0RJRVKh9OpeZGr+ay1wevzSVJHJJ0c6pukTUom6xejgUWEDP' \
+          '58N1zBoGn5/B6OlkEo+nDliqSLG9pj8KiQMZOLoiTugaoxoTs1WDijMGU3TNAkHTLU3J54Ug5IJJ' \
+          'Skd85zPTV33HHM1T06SmOKurilT1k0RzaEM/SgmdC/qSq1jBsgZhxWGrcDbUg+trVPJLw8nhHTh5' \
+          '6B1aDi/FoG6RaLJK4Xh5k+KeLJozTP1GFUrUKsrUui4GMcl4PBENokJ5tWwVcwru2lwkKogx3zhY' \
+          'Llc24CK2FGrDxh51XBHnKFHFS7NQM2lJx6txEFQ/Jqp2bG/vewsCozdYpMhK6ucgFQkqZWNllhfP' \
+          'CoF2y9A1GYTUJ7IuMT/ej0yn/CeoRCuMLQhUWxDQgrXTqRJl5H2ZBSEo5HsDu4bnhcZFhVYM3WQL' \
+          'AkgDJWisKDIrjsl0UZGoGEw+UzSFKbg1C28UHYv5ZZjCVJrOyAUKk/gVVEg1FRnYUpGBgGu6XEUx' \
+          'sbR/l7AWzGiqolF0x9IpIz3PCCtbSdAN/zPC0yXqqVTEwPRBYtCItAD4y/e7Vw+PcDgcDofD4XA4' \
+          'HA6Hw+FwOBwOh8PhcDgcDofD4XA+ir8Aop9QJAAoAAA=' \
           | base64 -d | tar -xz -C /
 
 networks:

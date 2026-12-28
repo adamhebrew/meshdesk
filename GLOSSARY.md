@@ -72,6 +72,15 @@ The V2 keyboard input protocol (`INPUT_PROTOCOL_V2_SCANCODE = 1`, negotiated via
 The unified `eframe (glow)` desktop **Client** shell (`app/`, `state/`, `session/`, `render/`, `ui/`) that replaces dual `eframe` + `winit`/`softbuffer` processes with one event-driven window sharing a single Tokio runtime and `iroh::Endpoint`, enforcing strict ≤ 400-line module limits and layer isolation via `scripts/check_module_limits.sh`.
 
 **Global Frame Buffer Pool**:
-The bounded shared RGBA frame pool (`render/frame_pool.rs`, max 3 buffers) coupled with per-session `FreshnessSlot::push_returning_evicted` and `VideoTexturePresenter` that eliminates per-frame heap churn and pauses background tab video decoding (releasing GPU textures and CPU buffers until returning triggers `RequestKeyframe`).
+The bounded shared RGBA frame pool (`render/frame_pool.rs`, max 3 buffers) coupled with per-session `FreshnessSlot::push_returning_evicted` and `VideoTexturePresenter` that eliminates per-frame heap churn, decodes I420 directly to RGBA8 in a single pass, and pauses background tab video decoding (releasing GPU textures and CPU buffers until returning triggers `RequestKeyframe`).
+
+**Control Protocol v2**:
+The versioned binary control framing protocol (`ALPN_V2 = b"/sync-media/v2"`, 10-byte envelope `[magic "MD"][ver][flags][tag u16][len u32][payload]`) that encodes high-frequency input and telemetry events (`MouseMove`, `MouseButton`, `MouseWheel`, `PhysicalKey`, `StreamFeedback`, `SetViewport`) into compact binary payloads while skipping unknown future tags forward-compatibly and automatically falling back to `ALPN` v1 JSON for older **Hosts**.
+
+**System Keystore**:
+The OS-native credential storage layer (`meshdesk-transport/src/keystore.rs`) that stores the **Peer** private key (`meshdesk.key`) and `access_token` in macOS Keychain (`/usr/bin/security`) or Windows DPAPI (`crypt32.dll`, `CRYPTPROTECT_LOCAL_MACHINE` in service mode), replacing plaintext tokens in `meshdesk.toml` with the `__KEYSTORE__` sentinel and migrating/wiping legacy plaintext files automatically.
+
+**Relay Connectivity Check**:
+The client-side `--check-relay` self-check (`probe_relay_connectivity`) that verifies **Relay** reachability and handshake latency directly over an iroh WebSocket `/relay` handshake without relying on public `/ping` or `/generate_204` endpoints.
 
 

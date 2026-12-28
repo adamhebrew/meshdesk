@@ -10,7 +10,8 @@ use meshdesk_media::codec::{H264Decoder, RecoveryDecision, VideoRecoveryTracker}
 use meshdesk_media::convert::ColorSpace;
 use meshdesk_media::freshness::FreshnessSlot;
 use meshdesk_proto::{
-    ALPN, ControlMessage, HostDesktopState, read_frame, read_video_frame, write_frame,
+    ALPN, ALPN_V2, ControlMessage, ControlProtocol, HostDesktopState, read_control_frame,
+    read_video_frame, write_control_frame,
 };
 use meshdesk_transport::path::{ActivePathKind, inspect_active_path};
 use tokio::runtime::Handle as TokioHandle;
@@ -18,7 +19,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tracing::debug;
 
 use crate::console_tasks::RepaintHook;
-use crate::render::frame_pool::{FrameBufferPool, RgbaFrame, pack_xrgb_into_rgba};
+use crate::render::frame_pool::{FrameBufferPool, RgbaFrame};
 use crate::state::session::{LinkPathKind, SessionId, SessionTelemetry};
 
 use super::manager::{SessionEvent, SessionLaunchParams};
@@ -64,19 +65,13 @@ pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
                 return;
             };
             let mut tracker = VideoRecoveryTracker::new(Duration::from_millis(700));
-            let mut scratch_xrgb: Vec<u32> = Vec::new();
+            let mut last_byte_len: usize = 0;
 
             while !dec_stop.load(Ordering::Relaxed) {
                 let Some(pkt) = dec_in.wait_take_timeout(Duration::from_millis(120)) else {
-                    if dec_paused.load(Ordering::Relaxed) && scratch_xrgb.capacity() > 0 {
-                        scratch_xrgb = Vec::new();
-                    }
                     continue;
                 };
                 if dec_paused.load(Ordering::Relaxed) {
-                    if scratch_xrgb.capacity() > 0 {
-                        scratch_xrgb = Vec::new();
-                    }
                     continue;
                 }
                 match tracker.on_frame(pkt.frame_id, pkt.keyframe, Instant::now()) {
@@ -88,25 +83,22 @@ pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
                 } else {
                     ColorSpace::Bt601Studio
                 };
-                let buf = std::mem::take(&mut scratch_xrgb);
-                match decoder.decode_to_display_with_color_into(
+                let reuse_rgba = dec_pool.acquire(last_byte_len);
+                match decoder.decode_to_rgba_with_color_into(
                     pkt.frame_id,
                     pkt.pts_us,
                     &pkt.payload,
                     cs,
-                    buf,
+                    reuse_rgba,
                 ) {
                     Ok(Some(decoded)) => {
-                        let byte_len = decoded.width * decoded.height * 4;
-                        let mut rgba = dec_pool.acquire(byte_len);
-                        pack_xrgb_into_rgba(&decoded.xrgb, &mut rgba);
-                        scratch_xrgb = decoded.xrgb;
+                        last_byte_len = decoded.rgba.len();
                         let prev = dec_out.push_returning_evicted(RgbaFrame {
                             frame_id: decoded.frame_id,
                             pts_us: decoded.pts_us,
                             width: decoded.width,
                             height: decoded.height,
-                            rgba,
+                            rgba: decoded.rgba,
                         });
                         if let Some(dropped) = prev {
                             dec_pool.release(dropped.rgba);
@@ -146,19 +138,22 @@ async fn run_quic_session_loop(
         },
     );
 
-    let conn = match cfg.endpoint.connect(cfg.params.addr.clone(), ALPN).await {
-        Ok(c) => c,
-        Err(err) => {
-            notify(
-                &cfg.ev_tx,
-                &cfg.repaint,
-                SessionEvent::Disconnected {
-                    session_id: sid,
-                    reason: format!("连接失败：{err}"),
-                },
-            );
-            return;
-        }
+    let (conn, protocol) = match cfg.endpoint.connect(cfg.params.addr.clone(), ALPN_V2).await {
+        Ok(c) => (c, ControlProtocol::V2Binary),
+        Err(_) => match cfg.endpoint.connect(cfg.params.addr.clone(), ALPN).await {
+            Ok(c) => (c, ControlProtocol::V1Json),
+            Err(err) => {
+                notify(
+                    &cfg.ev_tx,
+                    &cfg.repaint,
+                    SessionEvent::Disconnected {
+                        session_id: sid,
+                        reason: format!("连接失败：{err}"),
+                    },
+                );
+                return;
+            }
+        },
     };
 
     let Ok((mut send, mut recv)) = conn.open_bi().await else {
@@ -181,7 +176,7 @@ async fn run_quic_session_loop(
         access_token: cfg.params.access_token.clone(),
         color_bt709_full: true,
     };
-    if let Err(err) = write_frame(&mut send, &start).await {
+    if let Err(err) = write_control_frame(protocol, &mut send, &start).await {
         notify(
             &cfg.ev_tx,
             &cfg.repaint,
@@ -231,16 +226,16 @@ async fn run_quic_session_loop(
         tokio::select! {
             biased;
             Some(msg) = cfg.prio_rx.recv() => {
-                if write_frame(&mut send, &msg).await.is_err() {
+                if write_control_frame(protocol, &mut send, &msg).await.is_err() {
                     break;
                 }
             }
             Some(msg) = cfg.ctrl_rx.recv() => {
-                if write_frame(&mut send, &msg).await.is_err() {
+                if write_control_frame(protocol, &mut send, &msg).await.is_err() {
                     break;
                 }
             }
-            res = read_frame::<_, ControlMessage>(&mut recv) => {
+            res = read_control_frame(protocol, &mut recv) => {
                 match res {
                     Ok(Some(ControlMessage::StreamInfo {
                         width, height, fps, screen_width, screen_height,

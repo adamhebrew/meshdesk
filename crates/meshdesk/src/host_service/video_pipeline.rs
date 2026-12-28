@@ -252,10 +252,15 @@ fn emit_stream_info(
     });
 }
 
-/// 根据目标帧率与连续静止帧计数计算采图间隔：静止超过 1 秒后平滑降频至 ≤6.6 FPS 以控制空闲 CPU。
+/// 根据目标帧率与连续静止帧计数计算采图间隔：
+/// - 静止超过 1 秒后平滑降频至 ≤6.6 FPS（150ms）；
+/// - 持续深度静止后进一步降频至 ≤3.3 FPS（300ms），压低空闲软采 CPU 与功耗。
 pub(crate) fn compute_capture_interval(cur_fps: u8, static_streak: u32) -> Duration {
     let base_interval = Duration::from_secs_f64(1.0 / cur_fps.max(1) as f64);
-    if static_streak > cur_fps as u32 {
+    let fps = cur_fps.max(1) as u32;
+    if static_streak > fps.saturating_mul(3) {
+        base_interval.max(Duration::from_millis(300))
+    } else if static_streak > fps {
         base_interval.max(Duration::from_millis(150))
     } else {
         base_interval
@@ -623,6 +628,8 @@ impl VideoPipeline {
                     // 周期性检测运行期分辨率、DPI 缩放或虚拟桌面原点变化并热同步输入边界
                     if last_bounds_poll.elapsed() >= MONITOR_BOUNDS_POLL_INTERVAL {
                         last_bounds_poll = Instant::now();
+                        // Windows LocalSystem 服务模式下按 2s 节拍同步活动输入桌面，避免每帧触发 Win32 系统调用
+                        let _ = attach_thread_to_active_input_desktop();
                         if let Ok(monitors) = ScreenCapturer::list_monitors()
                             && !monitors.is_empty()
                         {
@@ -658,8 +665,6 @@ impl VideoPipeline {
                         }
                     }
 
-                    // Windows LocalSystem 服务模式下实时跟随活动输入桌面（Default / Winlogon / UAC）
-                    let _ = attach_thread_to_active_input_desktop();
                     let captured = match capturer.capture() {
                         Ok(f) => {
                             capture_error_streak = 0;
@@ -1091,8 +1096,11 @@ mod tests {
         // Beyond 1 second of static frames, throttle to >= 150ms
         assert_eq!(compute_capture_interval(30, 31), Duration::from_millis(150));
 
-        // Low FPS (5 fps = 200ms) keeps 200ms rather than speeding up to 150ms
-        assert_eq!(compute_capture_interval(5, 100), Duration::from_millis(200));
+        // Deep static streak throttles further to 300ms
+        assert_eq!(compute_capture_interval(30, 91), Duration::from_millis(300));
+
+        // Low FPS (5 fps = 200ms) keeps >= 200ms at moderate static streak
+        assert_eq!(compute_capture_interval(5, 10), Duration::from_millis(200));
     }
 
     #[test]

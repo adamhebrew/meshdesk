@@ -1,9 +1,16 @@
+pub mod v2;
+
+pub use self::v2::{
+    ALPN_V2, ControlProtocol, PROTO_V2_VERSION, V2Frame, read_control_frame, read_frame_v2,
+    write_control_frame, write_frame_v2,
+};
+
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// 远控桌面控制与视频流中性 ALPN（在 QUIC TLS 握手阶段协商，避免明文暴露产品名）。
+/// 远控桌面控制与视频流中性 ALPN（v1 JSON，保留向后兼容）。
 pub const ALPN: &[u8] = b"/sync-media/v1";
 
 /// 独立文件传输中性 ALPN（与画面/输入彻底隔离，避免大文件阻塞桌面帧）。
@@ -17,9 +24,10 @@ pub const ALPN_LEGACY: &[u8] = b"/meshdesk/v1";
 pub const ALPN_FILE_LEGACY: &[u8] = b"/meshdesk/file/v1";
 pub const ALPN_AUDIO_LEGACY: &[u8] = b"/meshdesk/audio/v1";
 
-/// 返回被控端需要声明接受的全部 ALPN 列表（新中性 ALPN + 旧版兼容 ALPN）。
+/// 返回被控端需要声明接受的全部 ALPN 列表（v2 二进制优先 + v1 中性 + 旧版兼容 ALPN）。
 pub fn host_alpns() -> Vec<Vec<u8>> {
     vec![
+        ALPN_V2.to_vec(),
         ALPN.to_vec(),
         ALPN_FILE.to_vec(),
         ALPN_AUDIO.to_vec(),

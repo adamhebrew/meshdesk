@@ -31,10 +31,11 @@ fn run_hidden(program: &str, args: &[&str]) -> Result<std::process::Output> {
 }
 
 /// 锁定 `%ProgramData%\MeshDesk` ACL：移除继承，仅允许 `SYSTEM` (`S-1-5-18`) 与 `Administrators` (`S-1-5-32-544`) 完全控制。
+/// 失败时返回明确错误并中止安装，杜绝 ACL 未生效时向系统目录写入私钥或口令。
 #[cfg(target_os = "windows")]
-fn lock_system_dir_acl(sys_dir: &Path) {
+fn lock_system_dir_acl(sys_dir: &Path) -> Result<()> {
     let dir_str = sys_dir.display().to_string();
-    let _ = run_hidden(
+    let out = run_hidden(
         "icacls.exe",
         &[
             &dir_str,
@@ -44,13 +45,23 @@ fn lock_system_dir_acl(sys_dir: &Path) {
             "/grant:r",
             "*S-1-5-32-544:(OI)(CI)F",
         ],
-    );
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        bail!(
+            "锁定系统目录 ACL 失败（{dir_str}）：{}{}",
+            stdout.trim(),
+            stderr.trim()
+        );
+    }
+    Ok(())
 }
 
 /// 启用 Windows `SoftwareSASGeneration = 1` 策略，允许 LocalSystem 服务调用 `SendSAS(FALSE)`。
 #[cfg(target_os = "windows")]
 fn enable_software_sas_policy() {
-    let _ = run_hidden(
+    match run_hidden(
         "reg.exe",
         &[
             "add",
@@ -63,7 +74,18 @@ fn enable_software_sas_policy() {
             "1",
             "/f",
         ],
-    );
+    ) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            eprintln!(
+                "[warn] 写入 SoftwareSASGeneration 失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(err) => {
+            eprintln!("[warn] 调用 reg.exe 写入 SoftwareSASGeneration 失败：{err}");
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -74,9 +96,11 @@ fn remove_legacy_scheduled_task() {
 #[cfg(target_os = "windows")]
 pub(crate) fn install_windows_service(exe: &Path, explicit_config: Option<&Path>) -> Result<()> {
     let sys_dir = system_data_dir();
+    // 严格先建目录并锁定 ACL，确认仅 SYSTEM/Administrators 可访问后再迁移私钥与配置（消除 TOCTOU）
+    std::fs::create_dir_all(sys_dir.join("logs"))
+        .with_context(|| format!("failed to create system dir {}", sys_dir.display()))?;
+    lock_system_dir_acl(&sys_dir)?;
     let migrated = migrate_user_data_to_system_dir(&user_data_dir(), &sys_dir)?;
-    let _ = std::fs::create_dir_all(sys_dir.join("logs"));
-    lock_system_dir_acl(&sys_dir);
     enable_software_sas_policy();
     remove_legacy_scheduled_task();
 

@@ -4,7 +4,7 @@
 特性：
 - 彻底去除 Web 管理后台、Python 运行时、8080/3340/7842-udp 暴露面
 - 对外仅暴露 TCP 80（ACME）与 TCP 443（TLS 1.3 + 普通静态站点伪装）
-- 仅将带 `Upgrade: websocket` 的 `/relay` 与 `/ping` `/generate_204` 透传至容器内网 `meshdesk-relay:3340`
+- 仅将带 `Upgrade: websocket` 的 `/relay` 透传至容器内网 `meshdesk-relay:3340`（公网关闭 `/ping` 与 `/generate_204`）
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def render_compose(relay_b64: str, proxy_b64: str) -> str:
 #   - 零 Web 管理台、零 Python 运行时、零 8080/3340/7842-udp 暴露面
 #   - 对外仅开放 TCP 80（ACME 证书校验）与 TCP 443（TLS 1.3）
 #   - 根路径 / 与非 WebSocket 探测请求返回中性静态页并剥离 Server 头
-#   - 仅透传合法 WebSocket Upgrade (/relay) 与连通性探针 (/ping, /generate_204) 至内网纯中继
+#   - 仅透传合法 WebSocket Upgrade (/relay) 至内网纯中继（公网关闭 /ping 与 /generate_204 探针暴露）
 #
 # 使用方式（Linux 服务器只需下载本文件）：
 #   1. 在同目录创建 .env，填入中性域名 RELAY_DOMAIN（如 sync.example.com）与 RELAY_EMAIL

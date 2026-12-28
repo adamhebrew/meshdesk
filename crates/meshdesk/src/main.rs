@@ -41,7 +41,7 @@ use meshdesk_transport::{
 use tracing::{info, warn};
 
 use crate::app::{DesktopUiInit, run_single_window_shell};
-use crate::cli_modes::{run_diagnostic_mode, run_file_transfer_mode};
+use crate::cli_modes::{run_check_relay_mode, run_diagnostic_mode, run_file_transfer_mode};
 use crate::host_service::{print_host_banner, spawn_host_router};
 use crate::runtime_config::{CliOverrides, resolve_runtime};
 
@@ -188,6 +188,10 @@ struct Args {
     #[arg(long, default_value_t = false)]
     no_reconnect: bool,
 
+    /// 检测中继服务器 WebSocket `/relay` 连通性与握手延迟后退出（不依赖 `/ping` 或 `/generate_204`）
+    #[arg(long, default_value_t = false)]
+    check_relay: bool,
+
     /// 仅执行连通性与打洞延迟探测（不打开画面窗口）
     #[arg(long, default_value_t = false)]
     ping_only: bool,
@@ -285,6 +289,24 @@ fn main() -> Result<()> {
     meshdesk_media::display_mode::recover_stale_display_mode(&data_dir);
     let config_path = resolve_config_path(args.config.as_deref());
     let mut file_cfg = load_app_config(args.config.as_deref())?;
+    if args.check_relay {
+        let relay_url = match args.relay_url {
+            Some(url) => Some(url),
+            None => match file_cfg
+                .common
+                .relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(raw.parse::<RelayUrl>()?),
+                None => None,
+            },
+        };
+        let rt = build_bounded_runtime(1)?;
+        return rt.block_on(run_check_relay_mode(relay_url));
+    }
+
     let is_one_shot_cli = args.list_remote_files
         || args.send_file.is_some()
         || args.pull_file.is_some()
