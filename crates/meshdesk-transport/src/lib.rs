@@ -1,6 +1,8 @@
 pub mod config;
 pub mod identity;
+pub mod keystore;
 pub mod path;
+pub mod relay_probe;
 pub mod storage;
 
 use std::path::PathBuf;

@@ -20,12 +20,12 @@ use meshdesk_media::{
     input::InputInjector,
 };
 use meshdesk_proto::{
-    ALPN, ALPN_AUDIO, ALPN_AUDIO_LEGACY, ALPN_FILE, ALPN_FILE_LEGACY, ALPN_LEGACY,
+    ALPN, ALPN_AUDIO, ALPN_AUDIO_LEGACY, ALPN_FILE, ALPN_FILE_LEGACY, ALPN_LEGACY, ALPN_V2,
     AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest, AudioStartResponse, ControlMessage,
-    Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE, FileRequest, FileResponse,
-    INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES, MAX_FILE_PATH_DEPTH, PlatformOs,
-    RemoteDisplayModeInfo, RemoteFileEntry, read_frame, sanitize_relative_path, write_audio_frame,
-    write_frame,
+    ControlProtocol, Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE, FileRequest,
+    FileResponse, INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES, MAX_FILE_PATH_DEPTH, PlatformOs,
+    RemoteDisplayModeInfo, RemoteFileEntry, read_control_frame, read_frame, sanitize_relative_path,
+    write_audio_frame, write_control_frame, write_frame,
 };
 use meshdesk_transport::{
     format_ticket,
@@ -59,13 +59,21 @@ pub struct HostRuntimeConfig {
 /// 在给定 `iroh::Endpoint` 上挂载全套被控服务（桌面视频/控制 + 独立文件传输 + 独立实时音频）。
 pub fn spawn_host_router(endpoint: Endpoint, cfg: Arc<RwLock<HostRuntimeConfig>>) -> Router {
     let gate = AccessGate::new(cfg);
-    let session_handler = SessionHandler { gate: gate.clone() };
+    let session_v2 = SessionHandler {
+        gate: gate.clone(),
+        protocol: ControlProtocol::V2Binary,
+    };
+    let session_v1 = SessionHandler {
+        gate: gate.clone(),
+        protocol: ControlProtocol::V1Json,
+    };
     let file_handler = FileTransferHandler { gate: gate.clone() };
     let audio_handler = AudioHandler { gate };
 
     Router::builder(endpoint)
-        .accept(ALPN, session_handler.clone())
-        .accept(ALPN_LEGACY, session_handler)
+        .accept(ALPN_V2, session_v2)
+        .accept(ALPN, session_v1.clone())
+        .accept(ALPN_LEGACY, session_v1)
         .accept(ALPN_FILE, file_handler.clone())
         .accept(ALPN_FILE_LEGACY, file_handler)
         .accept(ALPN_AUDIO, audio_handler.clone())
@@ -146,13 +154,42 @@ fn permission_denied(denial: &AccessDenial) -> AcceptError {
 
 const MAX_LISTED_FILES: usize = 4096;
 
-/// 将已通过 `sanitize_relative_path` 校验的 POSIX 相对路径安全拼接到共享根目录。
-fn join_safe_relative(base: &Path, safe_rel: &str) -> PathBuf {
-    let mut out = base.to_path_buf();
+/// 将已通过 `sanitize_relative_path` 校验的 POSIX 相对路径安全拼接到共享根目录，
+/// 并逐段拒绝符号链接及校验 canonical 根边界，防止通过共享目录内符号链接逃逸读写任意文件。
+fn resolve_safe_transfer_path(
+    root: &Path,
+    safe_rel: &str,
+    must_exist: bool,
+) -> Result<PathBuf, String> {
+    let canon_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("transfer root unavailable: {e}"))?;
+
+    let mut cur = canon_root.clone();
     for seg in safe_rel.split('/') {
-        out.push(seg);
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("symbolic link rejected in transfer path: '{safe_rel}'"));
+                }
+                let canon_cur = std::fs::canonicalize(&cur)
+                    .map_err(|e| format!("failed to resolve '{safe_rel}': {e}"))?;
+                if !canon_cur.starts_with(&canon_root) {
+                    return Err(format!("path escapes shared directory boundary: '{safe_rel}'"));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if must_exist {
+                    return Err(format!("file not found: '{safe_rel}'"));
+                }
+            }
+            Err(err) => {
+                return Err(format!("cannot inspect '{safe_rel}': {err}"));
+            }
+        }
     }
-    out
+
+    Ok(cur)
 }
 
 fn part_path_for(final_path: &Path) -> PathBuf {
@@ -208,6 +245,7 @@ async fn collect_shared_files(
 #[derive(Debug, Clone)]
 struct SessionHandler {
     gate: AccessGate,
+    protocol: ControlProtocol,
 }
 
 impl ProtocolHandler for SessionHandler {
@@ -218,7 +256,8 @@ impl ProtocolHandler for SessionHandler {
             return Err(permission_denied(&denial));
         }
         let initial_path = inspect_active_path(&connection);
-        info!(%peer_id, path = %initial_path, "remote peer connected to local host service");
+        let protocol = self.protocol;
+        info!(%peer_id, ?protocol, path = %initial_path, "remote peer connected to local host service");
 
         let (mut send, mut recv) = connection.accept_bi().await?;
         let mut last_kind = initial_path.kind;
@@ -226,7 +265,7 @@ impl ProtocolHandler for SessionHandler {
         let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel::<ControlMessage>(128);
         let send_task = tokio::spawn(async move {
             while let Some(msg) = ctrl_rx.recv().await {
-                if let Err(err) = write_frame(&mut send, &msg).await {
+                if let Err(err) = write_control_frame(protocol, &mut send, &msg).await {
                     debug!(%err, "host control stream write failed");
                     break;
                 }
@@ -244,7 +283,7 @@ impl ProtocolHandler for SessionHandler {
         let mut rejected = false;
 
         loop {
-            let msg = match read_frame::<_, ControlMessage>(&mut recv).await {
+            let msg = match read_control_frame(protocol, &mut recv).await {
                 Ok(Some(m)) => m,
                 Ok(None) => {
                     info!(%peer_id, "control stream closed by remote peer");
@@ -440,12 +479,19 @@ impl ProtocolHandler for SessionHandler {
                                         return;
                                     }
                                 };
+                                // 仅在启动时与注入失败时按需附着活动桌面，避免每个鼠标事件触发 Win32 OpenInputDesktop/SetThreadDesktop。
+                                let _ = meshdesk_media::power::attach_thread_to_active_input_desktop();
                                 while let Ok(cmd) = rx.recv() {
                                     match cmd {
                                         InputCommand::Event(ev) => {
-                                            let _ = meshdesk_media::power::attach_thread_to_active_input_desktop();
-                                            if let Err(err) = injector.apply(ev) {
-                                                debug!(%err, "input event apply error");
+                                            if let Err(err) = injector.apply(ev.clone()) {
+                                                if meshdesk_media::power::attach_thread_to_active_input_desktop() {
+                                                    if let Err(retry_err) = injector.apply(ev) {
+                                                        debug!(%retry_err, "input event apply error after desktop re-attach");
+                                                    }
+                                                } else {
+                                                    debug!(%err, "input event apply error");
+                                                }
                                             }
                                         }
                                         InputCommand::UpdateBounds(new_bounds) => {
@@ -660,8 +706,47 @@ impl ProtocolHandler for FileTransferHandler {
                     }
                 };
 
-                let final_path = join_safe_relative(snap.transfer_dir.as_ref(), &safe_name);
+                if let Err(err) = tokio::fs::create_dir_all(snap.transfer_dir.as_ref()).await {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileResponse::Error {
+                            message: format!("failed to prepare transfer dir: {err}"),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                }
+                let final_path = match resolve_safe_transfer_path(
+                    snap.transfer_dir.as_ref(),
+                    &safe_name,
+                    false,
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let _ = write_frame(&mut send, &FileResponse::Error { message: msg }).await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                            .await;
+                        return Ok(());
+                    }
+                };
                 let part_path = part_path_for(&final_path);
+                if let Ok(meta) = tokio::fs::symlink_metadata(&part_path).await
+                    && meta.file_type().is_symlink()
+                {
+                    let _ = write_frame(
+                        &mut send,
+                        &FileResponse::Error {
+                            message: "symbolic link rejected for staging file".to_string(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                }
                 let resume_offset = if resume {
                     match tokio::fs::symlink_metadata(&part_path).await {
                         Ok(meta) if meta.is_file() && meta.len() > 0 && meta.len() < size => {
@@ -854,7 +939,20 @@ impl ProtocolHandler for FileTransferHandler {
                         return Ok(());
                     }
                 };
-                let target_path = join_safe_relative(snap.transfer_dir.as_ref(), &safe_name);
+                let target_path = match resolve_safe_transfer_path(
+                    snap.transfer_dir.as_ref(),
+                    &safe_name,
+                    true,
+                ) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let _ = write_frame(&mut send, &FileResponse::Error { message: msg }).await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                            .await;
+                        return Ok(());
+                    }
+                };
                 let mut file = match tokio::fs::File::open(&target_path).await {
                     Ok(f) => f,
                     Err(err) => {
@@ -1109,5 +1207,41 @@ impl ProtocolHandler for AudioHandler {
         stop_flag.store(true, Ordering::Relaxed);
         info!(%peer_id, "audio stream session ended");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_safe_transfer_path_allows_normal_and_blocks_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "meshdesk-symlink-test-{}",
+            std::process::id()
+        ));
+        let root = base.join("shared");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("ok.txt"), b"ok").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+
+        assert!(resolve_safe_transfer_path(&root, "ok.txt", true).is_ok());
+        assert!(resolve_safe_transfer_path(&root, "nested/new.txt", false).is_ok());
+        assert!(resolve_safe_transfer_path(&root, "missing.txt", true).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+            assert!(resolve_safe_transfer_path(&root, "link.txt", true).is_err());
+            assert!(resolve_safe_transfer_path(&root, "link.txt", false).is_err());
+            assert!(resolve_safe_transfer_path(&root, "escape_dir/secret.txt", true).is_err());
+            assert!(resolve_safe_transfer_path(&root, "escape_dir/pwn.txt", false).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

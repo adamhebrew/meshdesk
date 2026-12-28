@@ -161,6 +161,7 @@ pub fn describe_uninstall_targets(config_path: Option<&Path>) -> Vec<String> {
         items.push(format!(
             "清空偏好缓存与系统状态（cfprefsd / {MACOS_BUNDLE_ID}.plist / SavedState / Caches / Logs / DiagnosticReports）"
         ));
+        items.push("清空 macOS 钥匙串（Keychain）中托管的私钥与访问口令".to_string());
         items.push(format!(
             "重置 macOS 隐私授权（tccutil reset All {MACOS_BUNDLE_ID}）"
         ));
@@ -171,7 +172,7 @@ pub fn describe_uninstall_targets(config_path: Option<&Path>) -> Vec<String> {
             "Windows 系统服务：{WINDOWS_SERVICE_NAME}（及旧版计划任务 {WINDOWS_TASK_NAME}）"
         ));
         items.push(format!(
-            "系统级配置与私钥目录：{}",
+            "系统级配置、DPAPI 密钥与私钥目录：{}",
             system_data_dir().display()
         ));
     }
@@ -251,6 +252,10 @@ pub fn uninstall_and_clean_all(config_path: Option<&Path>) -> Result<String> {
     }
 
     let data_dir = default_data_dir();
+    let purged_secrets = meshdesk_transport::keystore::purge_keystore_for_uninstall(&resolved_cfg, &data_dir);
+    if purged_secrets > 0 {
+        cleaned.push(format!("已清理系统密钥库凭证 {purged_secrets} 项"));
+    }
     if remove_safe_path(&data_dir, home_dir.as_deref()) {
         cleaned.push(format!("已清理数据目录 {}", data_dir.display()));
     }

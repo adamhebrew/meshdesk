@@ -222,7 +222,7 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 /// 幂等迁移旧用户目录中的核心身份与配置（`meshdesk.toml`、`meshdesk.key`）到系统目录。
-/// 已存在的目标文件不会被覆盖，防止重置既有节点 ID 与访问口令。
+/// 已存在的目标文件不会被覆盖，且严格跳过符号链接/重解析点以防本地提权攻击。
 pub fn migrate_user_data_to_system_dir(user_dir: &Path, system_dir: &Path) -> Result<Vec<String>> {
     std::fs::create_dir_all(system_dir)
         .with_context(|| format!("failed to create system data dir {}", system_dir.display()))?;
@@ -230,10 +230,17 @@ pub fn migrate_user_data_to_system_dir(user_dir: &Path, system_dir: &Path) -> Re
     if user_dir == system_dir || !user_dir.exists() {
         return Ok(migrated);
     }
-    for name in ["meshdesk.toml", "meshdesk.key"] {
+    for name in ["meshdesk.toml", "meshdesk.key", "meshdesk.key.dpapi"] {
         let src = user_dir.join(name);
         let dst = system_dir.join(name);
-        if src.is_file() && !dst.exists() {
+        let Ok(meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            tracing::warn!(path = %src.display(), "skipping symlink or non-regular file during system dir migration");
+            continue;
+        }
+        if !dst.exists() {
             std::fs::copy(&src, &dst).with_context(|| {
                 format!("failed to migrate {} to {}", src.display(), dst.display())
             })?;
@@ -275,9 +282,37 @@ pub fn resolve_config_path(explicit_path: Option<&Path>) -> PathBuf {
     default_data_dir().join("meshdesk.toml")
 }
 
+fn hydrate_token_field(config_path: &Path, scope: &str, slot: &mut Option<String>) -> bool {
+    let Some(val) = slot.as_deref() else {
+        return false;
+    };
+    if val == crate::keystore::KEYSTORE_TOKEN_SENTINEL {
+        *slot = crate::keystore::load_access_token(config_path, scope);
+        return false;
+    }
+    !val.trim().is_empty() && crate::keystore::store_access_token(config_path, scope, val)
+}
+
+fn offload_token_field(config_path: &Path, scope: &str, slot: &mut Option<String>) {
+    match slot.as_deref() {
+        Some(val)
+            if !val.trim().is_empty()
+                && val != crate::keystore::KEYSTORE_TOKEN_SENTINEL
+                && crate::keystore::store_access_token(config_path, scope, val) =>
+        {
+            *slot = Some(crate::keystore::KEYSTORE_TOKEN_SENTINEL.to_string());
+        }
+        None => {
+            crate::keystore::delete_access_token(config_path, scope);
+        }
+        _ => {}
+    }
+}
+
 /// 加载配置文件：
 /// - 显式指定 `--config <path>` 时文件必须存在且合法；
-/// - 未指定时依次检查 `./meshdesk.toml` 与标准数据目录 `meshdesk.toml`，均不存在则返回空默认配置。
+/// - 未指定时依次检查 `./meshdesk.toml` 与标准数据目录 `meshdesk.toml`，均不存在则返回空默认配置；
+/// - 自动从系统密钥库还原 `__KEYSTORE__` 口令，并将历史明文口令透明迁移至系统密钥库。
 pub fn load_app_config(explicit_path: Option<&Path>) -> Result<AppConfig> {
     let path = resolve_config_path(explicit_path);
     if explicit_path.is_none() && !path.exists() {
@@ -286,24 +321,41 @@ pub fn load_app_config(explicit_path: Option<&Path>) -> Result<AppConfig> {
 
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("failed to read config file {}", path.display()))?;
-    let cfg: AppConfig = toml::from_str(&raw)
+    let mut cfg: AppConfig = toml::from_str(&raw)
         .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+
+    let mut migrated_plaintext = false;
+    migrated_plaintext |= hydrate_token_field(&path, "global", &mut cfg.access_token);
+    migrated_plaintext |= hydrate_token_field(&path, "host", &mut cfg.host.access_token);
+    migrated_plaintext |= hydrate_token_field(&path, "client", &mut cfg.client.access_token);
+    if migrated_plaintext {
+        let _ = save_app_config(&path, &cfg);
+        tracing::info!(path = %path.display(), "migrated plaintext access token into system keystore");
+    }
+
     tracing::info!(path = %path.display(), "loaded meshdesk config file");
     Ok(cfg)
 }
 
-/// 将统一配置序列化为可读 TOML 并持久化写入目标路径。
+/// 将统一配置序列化为可读 TOML 并持久化写入目标路径（口令优先托管至系统密钥库，落盘仅写哨兵）。
 pub fn save_app_config(path: &Path, cfg: &AppConfig) -> Result<String> {
-    let body = toml::to_string_pretty(cfg).context("failed to serialize meshdesk config to TOML")?;
-    let rendered = format!(
-        "# meshdesk 统一配置文件（由桌面控制台或手动维护，命令行参数优先级高于本文件）\n\n{body}"
-    );
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create config dir {}", parent.display()))?;
     }
+
+    let mut persisted = cfg.clone();
+    offload_token_field(path, "global", &mut persisted.access_token);
+    offload_token_field(path, "host", &mut persisted.host.access_token);
+    offload_token_field(path, "client", &mut persisted.client.access_token);
+
+    let body =
+        toml::to_string_pretty(&persisted).context("failed to serialize meshdesk config to TOML")?;
+    let rendered = format!(
+        "# meshdesk 统一配置文件（由桌面控制台或手动维护，命令行参数优先级高于本文件）\n\n{body}"
+    );
     std::fs::write(path, &rendered)
         .with_context(|| format!("failed to write config file {}", path.display()))?;
     #[cfg(unix)]

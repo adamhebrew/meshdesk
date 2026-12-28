@@ -11,17 +11,19 @@ use openh264::formats::YUVSource;
 use openh264::nal_units;
 
 use crate::convert::{
-    ColorSpace, compute_target_dims, frame_fingerprint_rgba, i420_to_xrgb_u32_with_color_into,
-    rgba_to_i420_scaled_with_color_into,
+    ColorSpace, ScaleLutCache, compute_target_dims, frame_fingerprint_rgba,
+    i420_to_rgba8_with_color_into, i420_to_xrgb_u32_with_color_into,
+    rgba_to_i420_scaled_with_color_cached_into,
 };
 
 /// 定期 IDR 间隔（约 6 秒 @ 30fps）：在具备闭环 `RequestKeyframe` 与发送端丢帧补 IDR 后，
 /// 适当拉长周期 IDR 可减少平稳链路上的带宽毛刺。
 const PERIODIC_IDR_INTERVAL_FRAMES: u64 = 180;
 
-/// 画面静止超过该时长后补发一帧高码率高清 IDR（still-frame refinement），
-/// 消除动态编码阶段遗留的文字振铃与块效应。
-const STILL_REFINE_DELAY: Duration = Duration::from_millis(250);
+/// 画面静止超过该时长后补发一帧高清 IDR（still-frame refinement），
+/// 消除动态编码阶段遗留的文字振铃与块效应；配合冷却窗口防止频繁暂停造成软编重建抖动。
+const STILL_REFINE_DELAY: Duration = Duration::from_millis(600);
+const STILL_REFINE_COOLDOWN: Duration = Duration::from_secs(3);
 
 /// H.264 编码后的一帧 Annex-B 数据包。
 #[derive(Debug, Clone)]
@@ -40,6 +42,16 @@ pub struct DecodedDisplayFrame {
     pub width: usize,
     pub height: usize,
     pub xrgb: Vec<u32>,
+}
+
+/// 单遍直出 RGBA8 解码帧，直接交付 GPU 纹理上传（消除 `I420 → XRGB u32 → RGBA8` 二次拷贝）。
+#[derive(Debug, Clone)]
+pub struct DecodedRgbaFrame {
+    pub frame_id: u64,
+    pub pts_us: u64,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
 }
 
 /// 客户端 H.264 参考帧完整性追踪与 IDR 请求节流决策。
@@ -346,9 +358,11 @@ pub struct H264Encoder {
     encoded_frames: u64,
     last_encoded_dims: Option<(usize, usize)>,
     yuv_scratch: Vec<u8>,
+    lut_cache: ScaleLutCache,
     last_fingerprint: Option<u64>,
     pending_force_idr: bool,
     last_change_at: Instant,
+    last_refine_at: Option<Instant>,
     still_refined: bool,
     boosted_for_still: bool,
 }
@@ -378,9 +392,11 @@ impl H264Encoder {
             encoded_frames: 0,
             last_encoded_dims: None,
             yuv_scratch: Vec::new(),
+            lut_cache: ScaleLutCache::default(),
             last_fingerprint: None,
             pending_force_idr: true,
             last_change_at: Instant::now(),
+            last_refine_at: None,
             still_refined: false,
             boosted_for_still: false,
         })
@@ -480,8 +496,9 @@ impl H264Encoder {
         Ok(Some(pkt))
     }
 
-    /// 当画面静止满 `STILL_REFINE_DELAY`（250ms）且尚未补发高清帧时，
-    /// 临时提升码率（1.5×，封顶 20 Mbps）输出 1 帧高清晰度 IDR，并在下次画面变化时自动恢复原码率。
+    /// 当画面静止满 `STILL_REFINE_DELAY`（600ms）且满足冷却窗口时补发 1 帧高清 IDR：
+    /// - 若当前码率已 >= 6000 kbps，原地强制 IDR 而不销毁重建 OpenH264 编码器，消除软编 CPU 尖峰；
+    /// - 仅在低码率（< 6000 kbps）时临时提码率输出 1 帧清晰 IDR，并在下次画面变化时恢复原码率。
     pub fn encode_still_refinement_if_due(
         &mut self,
         rgba: &[u8],
@@ -495,13 +512,19 @@ impl H264Encoder {
         if now.saturating_duration_since(self.last_change_at) < STILL_REFINE_DELAY {
             return Ok(None);
         }
-        let refine_br = (self.bitrate_kbps.saturating_mul(3) / 2).clamp(6000, 20_000);
-        if refine_br != self.bitrate_kbps {
+        if let Some(prev_refine) = self.last_refine_at
+            && now.saturating_duration_since(prev_refine) < STILL_REFINE_COOLDOWN
+        {
+            return Ok(None);
+        }
+        if self.bitrate_kbps < 6000 {
+            let refine_br = (self.bitrate_kbps.saturating_mul(3) / 2).clamp(6000, 12_000);
             self.encoder = Self::build_encoder(refine_br, self.fps)?;
             self.boosted_for_still = true;
         }
         let pkt = self.encode_rgba_inner(rgba, src_w, src_h, true)?;
         self.still_refined = true;
+        self.last_refine_at = Some(now);
         if pkt.data.is_empty() {
             Ok(None)
         } else {
@@ -551,13 +574,14 @@ impl H264Encoder {
             self.pending_force_idr = true;
         }
 
-        rgba_to_i420_scaled_with_color_into(
+        rgba_to_i420_scaled_with_color_cached_into(
             rgba,
             src_w,
             src_h,
             dst_w,
             dst_h,
             self.color_space,
+            &mut self.lut_cache,
             &mut self.yuv_scratch,
         );
 
@@ -658,6 +682,61 @@ impl H264Decoder {
                 width,
                 height,
                 xrgb: reuse_xrgb,
+            }));
+        }
+
+        if let Some(err) = last_err {
+            return Err(anyhow!("openh264 decode failed on frame {frame_id}: {err}"));
+        }
+
+        Ok(None)
+    }
+
+    /// 按指定色彩矩阵单遍直出 RGBA8 解码帧到可复用的 `reuse_rgba` 缓冲中（零二次拷贝，供 GPU 纹理直传）。
+    pub fn decode_to_rgba_with_color_into(
+        &mut self,
+        frame_id: u64,
+        pts_us: u64,
+        annex_b: &[u8],
+        color_space: ColorSpace,
+        mut reuse_rgba: Vec<u8>,
+    ) -> Result<Option<DecodedRgbaFrame>> {
+        let mut decoded_dims = None;
+        let mut last_err: Option<String> = None;
+
+        for nal in nal_units(annex_b) {
+            match self.decoder.decode(nal) {
+                Ok(Some(yuv)) => {
+                    let (w, h) = yuv.dimensions();
+                    let (y_stride, u_stride, v_stride) = yuv.strides();
+                    i420_to_rgba8_with_color_into(
+                        yuv.y(),
+                        yuv.u(),
+                        yuv.v(),
+                        y_stride,
+                        u_stride,
+                        v_stride,
+                        w,
+                        h,
+                        color_space,
+                        &mut reuse_rgba,
+                    );
+                    decoded_dims = Some((w, h));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
+
+        if let Some((width, height)) = decoded_dims {
+            return Ok(Some(DecodedRgbaFrame {
+                frame_id,
+                pts_us,
+                width,
+                height,
+                rgba: reuse_rgba,
             }));
         }
 
@@ -886,20 +965,32 @@ mod tests {
             .expect("disp 1");
         assert_eq!((d1.width, d1.height), (320, 180));
 
-        // 静止不足 250ms 不触发补帧
+        // 静止不足 600ms 不触发补帧
         assert!(
             enc.encode_still_refinement_if_due(&f1, 320, 180, Instant::now())
                 .expect("still early")
                 .is_none()
         );
 
-        // 静止超过 250ms 后触发 1 次高码率高清 IDR，且同一静止期不重复触发
-        let later = Instant::now() + Duration::from_millis(300);
+        // 静止超过 600ms 后触发 1 次高清 IDR，且同一静止期不重复触发
+        let later = Instant::now() + Duration::from_millis(650);
         let refine = enc
             .encode_still_refinement_if_due(&f1, 320, 180, later)
             .expect("still refine")
             .expect("should emit refinement IDR");
         assert!(refine.keyframe);
+        let d_ref_rgba = dec
+            .decode_to_rgba_with_color_into(
+                2,
+                2000,
+                &refine.data,
+                ColorSpace::Bt709Full,
+                Vec::new(),
+            )
+            .expect("dec refine rgba")
+            .expect("disp refine rgba");
+        assert_eq!((d_ref_rgba.width, d_ref_rgba.height), (320, 180));
+        assert_eq!(d_ref_rgba.rgba.len(), 320 * 180 * 4);
         let d_ref = dec
             .decode_to_display_with_color_into(
                 2,

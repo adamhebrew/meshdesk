@@ -36,8 +36,13 @@ class PureRelaySecurityBaselineTests(unittest.TestCase):
         self.assertIn("-Server", caddyfile)
         self.assertIn("path /relay", caddyfile)
         self.assertIn("header Upgrade websocket", caddyfile)
-        self.assertIn("path /ping /generate_204", caddyfile)
         self.assertIn("reverse_proxy meshdesk-relay:3340", caddyfile)
+        # 公网必须关闭 /ping 与 /generate_204 探针路由，防止 NGFW 主动探测聚类
+        non_comment = "\n".join(
+            line for line in caddyfile.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertNotIn("/ping", non_comment)
+        self.assertNotIn("/generate_204", non_comment)
         # 伪装响应体中禁止泄漏 iroh / meshdesk 关键字
         for line in caddyfile.splitlines():
             if line.strip().startswith("respond "):

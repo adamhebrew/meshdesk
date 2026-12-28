@@ -10,7 +10,8 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
 };
 use meshdesk_proto::{
-    ALPN, ALPN_FILE, ControlMessage, FileRequest, FileResponse, read_frame, write_frame,
+    ALPN, ALPN_FILE, ALPN_V2, ControlMessage, ControlProtocol, FileRequest, FileResponse,
+    read_control_frame, read_frame, write_control_frame, write_frame,
 };
 use meshdesk_transport::path::{PathSnapshot, inspect_active_path};
 
@@ -55,6 +56,7 @@ struct IrohProbeSession {
     conn: Connection,
     send: SendStream,
     recv: RecvStream,
+    protocol: ControlProtocol,
     initial_path: PathSnapshot,
     timeout: Option<Duration>,
     next_seq: u64,
@@ -74,7 +76,8 @@ impl ProbeSession for IrohProbeSession {
 
             with_optional_timeout(timeout, "探测超时", async {
                 let t0 = Instant::now();
-                write_frame(
+                write_control_frame(
+                    self.protocol,
                     &mut self.send,
                     &ControlMessage::Ping {
                         seq,
@@ -84,7 +87,7 @@ impl ProbeSession for IrohProbeSession {
                 )
                 .await?;
 
-                match read_frame::<_, ControlMessage>(&mut self.recv).await? {
+                match read_control_frame(self.protocol, &mut self.recv).await? {
                     Some(ControlMessage::Pong {
                         seq: rseq,
                         payload,
@@ -185,17 +188,27 @@ impl RemoteClient for IrohRemoteClient {
     ) -> BoxFuture<'a, Result<Box<dyn ProbeSession>>> {
         Box::pin(async move {
             with_optional_timeout(target.timeout, "连接远端探测通道超时", async {
-                let conn = self
+                let (conn, protocol) = match self
                     .endpoint
-                    .connect(target.addr.clone(), ALPN)
+                    .connect(target.addr.clone(), ALPN_V2)
                     .await
-                    .context("连接远端节点失败")?;
+                {
+                    Ok(c) => (c, ControlProtocol::V2Binary),
+                    Err(_) => (
+                        self.endpoint
+                            .connect(target.addr.clone(), ALPN)
+                            .await
+                            .context("连接远端节点失败")?,
+                        ControlProtocol::V1Json,
+                    ),
+                };
                 let initial_path = inspect_active_path(&conn);
                 let (send, recv) = conn.open_bi().await.context("打开控制流失败")?;
                 let session: Box<dyn ProbeSession> = Box::new(IrohProbeSession {
                     conn,
                     send,
                     recv,
+                    protocol,
                     initial_path,
                     timeout: target.timeout,
                     next_seq: 1,

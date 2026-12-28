@@ -2,7 +2,7 @@
 
 基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的**自托管、低延迟跨平台远程桌面工具**。
 
-`v0.1.9` · `Rust Edition 2024` · `MIT OR Apache-2.0` · `Windows x86_64 / ARM64` · `macOS arm64` · `Linux Relay`
+`v1.0.0` · `Rust Edition 2024` · `MIT OR Apache-2.0` · `Windows x86_64 / ARM64` · `macOS arm64` · `Linux Relay`
 
 采用**端侧纯原生 C/S + 纯净隐蔽 443 中继**架构：
 - **原生桌面端（C/S，无浏览器 / 无本地 Web 服务）**：同一原生应用集成本机被控服务与主控控制台，提供 macOS（Apple Silicon）`.dmg` 镜像与 Windows（`x86_64` / `ARM64`）`.exe` 向导式安装程序；支持纯端侧短指纹（`MD-XXXX-XXXX`）与设备簿别名直连。
@@ -63,7 +63,7 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 下载最新稳定版产物（当前 `v0.1.9`）
+### 1. 下载最新稳定版产物（当前 `v1.0.0`）
 
 - **最新 Release 总览页**：[https://github.com/adamhebrew/meshdesk/releases/latest](https://github.com/adamhebrew/meshdesk/releases/latest)
 - **云端构建进度**：[https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml](https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml)
@@ -97,7 +97,7 @@ flowchart LR
 
 #### 防火墙端口与抗企业 DPI 特性
 - 仅需放行 **TCP 80**（Let's Encrypt ACME 校验）与 **TCP 443**（TLS 1.3）。
-- 已彻底移除 Web 管理台、Python 运行时、`8080`/`3340` 裸端口与 `7842/udp`；前置 Caddy 反代仅对合法 `Upgrade: websocket` 的 `/relay` 与 `/ping`/`/generate_204` 透传至内网纯中继，根路径 `/` 与非 WebSocket 探测请求均返回中性静态页并剥离 `Server` 响应头。
+- 已彻底移除 Web 管理台、Python 运行时、`8080`/`3340` 裸端口与 `7842/udp`；前置 Caddy 反代**仅**对携带合法 `Upgrade: websocket` 的 `/relay` 透传至内网纯中继，已关闭公网 `/ping` 与 `/generate_204` 透传以消除中继指纹，根路径 `/` 与非 WebSocket 探测请求均返回中性静态页并剥离 `Server` 响应头；客户端可使用 `meshdesk --check-relay --relay-url https://sync.example.com` 执行 WebSocket `/relay` 连通性自检。
 - 建议使用中性业务域名前缀（如 `sync.example.com`、`static.example.com`），避免 `relay.` 或 `meshdesk.`。
 
 #### 单文件拉取并启动（推荐）
@@ -214,6 +214,7 @@ docker compose logs -f meshdesk-proxy meshdesk-relay
 | `--max-width <像素>` / `--fps <帧率>` | 主控 | 最大编码宽度（默认 `1280`，`0` 为原生）/ 目标帧率（`5..=60`，默认 `30`） |
 | `--bitrate-kbps <码率>` / `--monitor <编号>` | 主控 | 直连码率上限（默认 `4000`）/ 初始显示器编号（默认 `0`） |
 | `--view-only` / `--no-reconnect` | 主控 | 启动即仅观看 / 关闭断线自动重连 |
+| `--check-relay` | 诊断 | 检测中继服务器 WebSocket `/relay` 连通性与握手延迟（不依赖公网 `/ping` 或 `/generate_204`） |
 | `--ping-only` / `--count <次数>` / `--interval-ms <毫秒>` | 诊断 | 网络连通性与打洞延迟探测（可配置探测次数与间隔） |
 | `--interactive` | 诊断 | 交互式文本回显测试 |
 
@@ -290,7 +291,7 @@ cargo clippy --workspace --all-targets
 
 ### 云端编译与发布
 
-推送版本标签（如 `git push origin v0.1.9`）或在 GitHub Actions 页面手动触发 `Build & Release` 工作流，即可自动完成 Windows（`x86_64` / `ARM64`）、macOS（`arm64`）与 Linux 中继产物的构建与发布。
+推送版本标签（如 `git push origin v1.0.0`）或在 GitHub Actions 页面手动触发 `Build & Release` 工作流，即可自动完成 Windows（`x86_64` / `ARM64`）、macOS（`arm64`）与 Linux 中继产物的构建与发布。
 
 ## 开源协议
 

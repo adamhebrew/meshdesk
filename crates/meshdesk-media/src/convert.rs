@@ -143,6 +143,56 @@ fn sample_box_rgb(
     )
 }
 
+/// 缩放查找表复用缓存，消除非 1:1 / 非 2× 缩放路径每帧 `Vec` 堆分配与重复除法。
+#[derive(Debug, Default, Clone)]
+pub struct ScaleLutCache {
+    dims: (usize, usize, usize, usize),
+    x_ranges: Vec<(usize, usize)>,
+    sx_bytes: Vec<usize>,
+}
+
+impl ScaleLutCache {
+    fn ensure_downscale_ranges(
+        &mut self,
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+    ) -> &[(usize, usize)] {
+        let key = (src_w, src_h, dst_w, dst_h);
+        if self.dims != key || self.x_ranges.len() != dst_w {
+            self.dims = key;
+            self.x_ranges.clear();
+            self.x_ranges.reserve(dst_w);
+            for dx in 0..dst_w {
+                let x0 = (dx * src_w) / dst_w;
+                let x1 = (((dx + 1) * src_w) / dst_w).clamp(x0 + 1, src_w);
+                self.x_ranges.push((x0, x1));
+            }
+        }
+        &self.x_ranges
+    }
+
+    fn ensure_upscale_offsets(
+        &mut self,
+        src_w: usize,
+        src_h: usize,
+        dst_w: usize,
+        dst_h: usize,
+    ) -> &[usize] {
+        let key = (src_w, src_h, dst_w, dst_h);
+        if self.dims != key || self.sx_bytes.len() != dst_w {
+            self.dims = key;
+            self.sx_bytes.clear();
+            self.sx_bytes.reserve(dst_w);
+            for dx in 0..dst_w {
+                self.sx_bytes.push(((dx * src_w) / dst_w) * 4);
+            }
+        }
+        &self.sx_bytes
+    }
+}
+
 /// 将 RGBA8 图像（可选缩放）直接写入可复用的 I420 (YUV420p) 缓冲（零每帧堆分配），
 /// 支持指定色彩空间与 2×2 色度均值 + Area/Box 抗锯齿下采样。
 ///
@@ -158,6 +208,31 @@ pub fn rgba_to_i420_scaled_with_color_into(
     dst_w: usize,
     dst_h: usize,
     color_space: ColorSpace,
+    yuv: &mut Vec<u8>,
+) {
+    let mut lut = ScaleLutCache::default();
+    rgba_to_i420_scaled_with_color_cached_into(
+        rgba,
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        color_space,
+        &mut lut,
+        yuv,
+    );
+}
+
+/// 带可复用 [`ScaleLutCache`] 的 RGBA8 → I420 转换热路径，编码器循环中完全消除每帧 LUT 分配。
+#[allow(clippy::too_many_arguments)]
+pub fn rgba_to_i420_scaled_with_color_cached_into(
+    rgba: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    color_space: ColorSpace,
+    lut: &mut ScaleLutCache,
     yuv: &mut Vec<u8>,
 ) {
     if src_w == 0 || src_h == 0 || dst_w < 2 || dst_h < 2 {
@@ -270,14 +345,8 @@ pub fn rgba_to_i420_scaled_with_color_into(
     }
 
     if src_w >= dst_w && src_h >= dst_h {
-        // 通用 Area/Box 抗锯齿下采样路径：预计算 X 轴覆盖区间，避免丢弃 1px 细线与文字笔画
-        let x_ranges: Vec<(usize, usize)> = (0..dst_w)
-            .map(|dx| {
-                let x0 = (dx * src_w) / dst_w;
-                let x1 = (((dx + 1) * src_w) / dst_w).clamp(x0 + 1, src_w);
-                (x0, x1)
-            })
-            .collect();
+        // 通用 Area/Box 抗锯齿下采样路径：复用 X 轴覆盖区间 LUT，避免每帧分配与丢弃 1px 细线
+        let x_ranges = lut.ensure_downscale_ranges(src_w, src_h, dst_w, dst_h);
 
         for by in 0..uv_h {
             let dy0 = by * 2;
@@ -317,8 +386,8 @@ pub fn rgba_to_i420_scaled_with_color_into(
         return;
     }
 
-    // 放大回退路径：预计算 X 轴字节偏移查找表 + 2×2 均值 UV
-    let sx_bytes: Vec<usize> = (0..dst_w).map(|dx| ((dx * src_w) / dst_w) * 4).collect();
+    // 放大回退路径：复用 X 轴字节偏移查找表 + 2×2 均值 UV
+    let sx_bytes = lut.ensure_upscale_offsets(src_w, src_h, dst_w, dst_h);
 
     for by in 0..uv_h {
         let dy0 = by * 2;
@@ -561,6 +630,161 @@ pub fn i420_to_xrgb_u32_into(
     );
 }
 
+#[inline(always)]
+fn write_yuv_rgba_bt601(dst: &mut [u8], y: u8, r_cr: i32, g_cbcr: i32, b_cb: i32) {
+    let c = 298 * ((y as i32) - 16);
+    dst[0] = ((c + r_cr + 128) >> 8).clamp(0, 255) as u8;
+    dst[1] = ((c - g_cbcr + 128) >> 8).clamp(0, 255) as u8;
+    dst[2] = ((c + b_cb + 128) >> 8).clamp(0, 255) as u8;
+    dst[3] = 255;
+}
+
+#[inline(always)]
+fn write_yuv_rgba_bt709_full(dst: &mut [u8], y: u8, r_cr: i32, g_cbcr: i32, b_cb: i32) {
+    let c = (y as i32) << 8;
+    dst[0] = ((c + r_cr + 128) >> 8).clamp(0, 255) as u8;
+    dst[1] = ((c - g_cbcr + 128) >> 8).clamp(0, 255) as u8;
+    dst[2] = ((c + b_cb + 128) >> 8).clamp(0, 255) as u8;
+    dst[3] = 255;
+}
+
+/// 将解码后的 I420 (YUV420p，支持任意步长 stride) 单遍直接写入紧凑 RGBA8 缓冲（`[R, G, B, 255]`），
+/// 彻底消除 `I420 → XRGB u32 → RGBA8` 二次内存遍历与额外 16~33MB/帧 带宽开销。
+#[allow(clippy::too_many_arguments)]
+pub fn i420_to_rgba8_with_color_into(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    y_stride: usize,
+    u_stride: usize,
+    v_stride: usize,
+    width: usize,
+    height: usize,
+    color_space: ColorSpace,
+    out: &mut Vec<u8>,
+) {
+    let byte_len = width.saturating_mul(height).saturating_mul(4);
+    if byte_len == 0 {
+        out.clear();
+        return;
+    }
+    if out.len() != byte_len {
+        out.resize(byte_len, 255);
+        if out.capacity() > byte_len.saturating_mul(2) {
+            out.shrink_to(byte_len);
+        }
+    }
+
+    let uv_w = width / 2;
+    let uv_h = height / 2;
+    let row_bytes = width * 4;
+
+    match color_space {
+        ColorSpace::Bt601Studio => {
+            for by in 0..uv_h {
+                let dy0 = by * 2;
+                let dy1 = dy0 + 1;
+                let yrow0 = &y_plane[dy0 * y_stride..dy0 * y_stride + width];
+                let yrow1 = &y_plane[dy1 * y_stride..dy1 * y_stride + width];
+                let urow = &u_plane[by * u_stride..by * u_stride + uv_w];
+                let vrow = &v_plane[by * v_stride..by * v_stride + uv_w];
+
+                let (out_top, out_bot) =
+                    out[dy0 * row_bytes..(dy1 + 1) * row_bytes].split_at_mut(row_bytes);
+
+                for bx in 0..uv_w {
+                    let d = (urow[bx] as i32) - 128;
+                    let e = (vrow[bx] as i32) - 128;
+                    let r_cr = 409 * e;
+                    let g_cbcr = 100 * d + 208 * e;
+                    let b_cb = 516 * d;
+
+                    let dx0 = bx * 2;
+                    let off0 = dx0 * 4;
+                    let off1 = off0 + 4;
+                    write_yuv_rgba_bt601(&mut out_top[off0..off0 + 4], yrow0[dx0], r_cr, g_cbcr, b_cb);
+                    write_yuv_rgba_bt601(&mut out_top[off1..off1 + 4], yrow0[dx0 + 1], r_cr, g_cbcr, b_cb);
+                    write_yuv_rgba_bt601(&mut out_bot[off0..off0 + 4], yrow1[dx0], r_cr, g_cbcr, b_cb);
+                    write_yuv_rgba_bt601(&mut out_bot[off1..off1 + 4], yrow1[dx0 + 1], r_cr, g_cbcr, b_cb);
+                }
+            }
+
+            if (height & 1) != 0 {
+                let dy = height - 1;
+                let uy = (dy / 2).min(uv_h.saturating_sub(1));
+                let yrow = &y_plane[dy * y_stride..dy * y_stride + width];
+                let urow = &u_plane[uy * u_stride..];
+                let vrow = &v_plane[uy * v_stride..];
+                let orow = &mut out[dy * row_bytes..(dy + 1) * row_bytes];
+                for (dx, &y) in yrow.iter().enumerate() {
+                    let ux = (dx / 2).min(uv_w.saturating_sub(1));
+                    let d = (urow[ux] as i32) - 128;
+                    let e = (vrow[ux] as i32) - 128;
+                    let off = dx * 4;
+                    write_yuv_rgba_bt601(
+                        &mut orow[off..off + 4],
+                        y,
+                        409 * e,
+                        100 * d + 208 * e,
+                        516 * d,
+                    );
+                }
+            }
+        }
+        ColorSpace::Bt709Full => {
+            for by in 0..uv_h {
+                let dy0 = by * 2;
+                let dy1 = dy0 + 1;
+                let yrow0 = &y_plane[dy0 * y_stride..dy0 * y_stride + width];
+                let yrow1 = &y_plane[dy1 * y_stride..dy1 * y_stride + width];
+                let urow = &u_plane[by * u_stride..by * u_stride + uv_w];
+                let vrow = &v_plane[by * v_stride..by * v_stride + uv_w];
+
+                let (out_top, out_bot) =
+                    out[dy0 * row_bytes..(dy1 + 1) * row_bytes].split_at_mut(row_bytes);
+
+                for bx in 0..uv_w {
+                    let d = (urow[bx] as i32) - 128;
+                    let e = (vrow[bx] as i32) - 128;
+                    let r_cr = 403 * e;
+                    let g_cbcr = 48 * d + 120 * e;
+                    let b_cb = 475 * d;
+
+                    let dx0 = bx * 2;
+                    let off0 = dx0 * 4;
+                    let off1 = off0 + 4;
+                    write_yuv_rgba_bt709_full(&mut out_top[off0..off0 + 4], yrow0[dx0], r_cr, g_cbcr, b_cb);
+                    write_yuv_rgba_bt709_full(&mut out_top[off1..off1 + 4], yrow0[dx0 + 1], r_cr, g_cbcr, b_cb);
+                    write_yuv_rgba_bt709_full(&mut out_bot[off0..off0 + 4], yrow1[dx0], r_cr, g_cbcr, b_cb);
+                    write_yuv_rgba_bt709_full(&mut out_bot[off1..off1 + 4], yrow1[dx0 + 1], r_cr, g_cbcr, b_cb);
+                }
+            }
+
+            if (height & 1) != 0 {
+                let dy = height - 1;
+                let uy = (dy / 2).min(uv_h.saturating_sub(1));
+                let yrow = &y_plane[dy * y_stride..dy * y_stride + width];
+                let urow = &u_plane[uy * u_stride..];
+                let vrow = &v_plane[uy * v_stride..];
+                let orow = &mut out[dy * row_bytes..(dy + 1) * row_bytes];
+                for (dx, &y) in yrow.iter().enumerate() {
+                    let ux = (dx / 2).min(uv_w.saturating_sub(1));
+                    let d = (urow[ux] as i32) - 128;
+                    let e = (vrow[ux] as i32) - 128;
+                    let off = dx * 4;
+                    write_yuv_rgba_bt709_full(
+                        &mut orow[off..off + 4],
+                        y,
+                        403 * e,
+                        48 * d + 120 * e,
+                        475 * d,
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// 将 RGBA8 字节流转换为渲染表面所需的 `0x00RRGGBB` u32 帧缓冲。
 pub fn rgba8_to_xrgb_u32(rgba: &[u8], out: &mut Vec<u32>) {
     let pixel_count = rgba.len() / 4;
@@ -738,6 +962,62 @@ mod tests {
             assert!((r - 200).abs() <= 4, "color_space={color_space:?} r={r}");
             assert!((g - 100).abs() <= 4, "color_space={color_space:?} g={g}");
             assert!((b - 50).abs() <= 4, "color_space={color_space:?} b={b}");
+
+            let mut rgba_direct = Vec::new();
+            i420_to_rgba8_with_color_into(
+                &y_pad,
+                &u_pad,
+                &v_pad,
+                y_stride,
+                uv_stride,
+                uv_stride,
+                w,
+                h,
+                color_space,
+                &mut rgba_direct,
+            );
+            assert_eq!(rgba_direct.len(), w * h * 4);
+            let off = (w * 10 + 10) * 4;
+            assert_eq!(rgba_direct[off] as i32, r);
+            assert_eq!(rgba_direct[off + 1] as i32, g);
+            assert_eq!(rgba_direct[off + 2] as i32, b);
+            assert_eq!(rgba_direct[off + 3], 255);
         }
+    }
+
+    #[test]
+    fn scale_lut_cache_produces_identical_i420_across_repeated_frames() {
+        let (src_w, src_h, dst_w, dst_h) = (96, 54, 64, 36);
+        let mut rgba = vec![0u8; src_w * src_h * 4];
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i * 3) % 251) as u8;
+            px[2] = ((i * 7) % 251) as u8;
+            px[3] = 255;
+        }
+        let mut lut = ScaleLutCache::default();
+        let mut yuv1 = Vec::new();
+        let mut yuv2 = Vec::new();
+        rgba_to_i420_scaled_with_color_cached_into(
+            &rgba,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            ColorSpace::Bt709Full,
+            &mut lut,
+            &mut yuv1,
+        );
+        rgba_to_i420_scaled_with_color_cached_into(
+            &rgba,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            ColorSpace::Bt709Full,
+            &mut lut,
+            &mut yuv2,
+        );
+        assert_eq!(yuv1, yuv2);
     }
 }
