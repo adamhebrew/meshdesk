@@ -36,6 +36,17 @@ meshdesk-proto = { path = "crates/meshdesk-proto" }
 meshdesk-transport = { path = "crates/meshdesk-transport" }
 meshdesk-media = { path = "crates/meshdesk-media" }
 
+[workspace.lints.rust]
+unused_extern_crates = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+needless_return = "warn"
+needless_bool = "warn"
+collapsible_match = "warn"
+chunks_exact_to_as_chunks = "warn"
+needless_range_loop = "warn"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

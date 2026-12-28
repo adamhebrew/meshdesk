@@ -5,9 +5,9 @@
 # ================= 公共配置（本机被控与主控共用） =================
 # 自建 Linux iroh-relay 地址（替换为中继容器日志输出的发布地址）
 # relay_url = "<RELAY_URL>"
-# 持久化私钥路径（决定本机固定不变的唯一 Endpoint ID）
+# 持久化私钥路径（决定本机固定不变的唯一 Endpoint ID；macOS/Windows 下自动迁移至系统密钥库并清除明文文件）
 key_path = "meshdesk.key"
-# 可选：会话访问口令（同时用于校验连入本机的客户端与连接远端时提交）
+# 可选：会话访问口令（保存时自动托管至 macOS Keychain / Windows DPAPI，落盘仅保留 "__KEYSTORE__" 哨兵）
 # access_token = "replace-with-a-strong-passphrase"
 
 # ================= 本机被控服务配置 =================

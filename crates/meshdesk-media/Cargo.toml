@@ -16,3 +16,6 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 xcap.workspace = true
+
+[lints]
+workspace = true

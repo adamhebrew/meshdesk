@@ -39,16 +39,28 @@ jobs:
           base_sha = os.environ["BASE_SHA"]
           head_sha = os.environ["HEAD_SHA"]
           pr_title = os.environ.get("PR_TITLE", "")
-          pr_body = os.environ.get("PR_BODY", "")
+          raw_pr_body = os.environ.get("PR_BODY", "")
+
+          # Strip HTML comments before checking Docs-Exempt so untouched PR template
+          # placeholders inside <!-- ... --> can never silently bypass this gate.
+          clean_pr_body = re.sub(r"<!--.*?-->", "", raw_pr_body, flags=re.S)
 
           commit_msgs = subprocess.check_output(
               ["git", "log", "--format=%B", f"{base_sha}..{head_sha}"],
               text=True,
           )
           exempt_pattern = re.compile(r"(?im)^Docs-Exempt:\s*(\S.+)$")
-          exempt_match = exempt_pattern.search(pr_body) or exempt_pattern.search(commit_msgs)
-          if exempt_match:
-              reason = exempt_match.group(1).strip()
+          placeholder_pattern = re.compile(r"^<[^>]+>$")
+
+          def find_valid_exempt(text: str):
+              for match in exempt_pattern.finditer(text):
+                  reason = match.group(1).strip()
+                  if reason and not placeholder_pattern.match(reason):
+                      return reason
+              return None
+
+          reason = find_valid_exempt(clean_pr_body) or find_valid_exempt(commit_msgs)
+          if reason:
               print(f"PASS: Explicit Docs-Exempt recorded -> {reason}")
               sys.exit(0)
 
@@ -61,10 +73,11 @@ jobs:
 
           rules = [
               ("协议变更", re.compile(r"^crates/meshdesk-proto/src/"), {"GLOSSARY.md", "README.md"}),
-              ("部署与打包变更", re.compile(r"^(deploy/relay/|packaging/)"), {"README.md"}),
+              ("配置结构变更", re.compile(r"^crates/meshdesk-transport/src/config\.rs$"), {"meshdesk.toml.example", "docs/USAGE.md"}),
+              ("部署与打包变更", re.compile(r"^(deploy/relay/|packaging/)"), {"README.md", "docs/RELAY_DEPLOYMENT.md"}),
           ]
           if re.match(r"^feat(\([^)]+\))?!?:", pr_title):
-              rules.append(("新特性行为变更", re.compile(r"^crates/meshdesk/src/"), {"README.md"}))
+              rules.append(("新特性行为变更", re.compile(r"^crates/meshdesk/src/"), {"README.md", "docs/USAGE.md"}))
 
           violations = []
           for label, pattern, required_docs in rules:
@@ -76,7 +89,7 @@ jobs:
               print("\n".join(violations))
               print("\n处理方式（二选一）：")
               print("1. 在本 PR 中同步更新对应文档；")
-              print("2. 若确属纯内部改动，请在 PR 正文或提交说明中添加：Docs-Exempt: <具体原因>")
+              print("2. 若确属纯内部改动，请在 PR 正文（HTML 注释外）或提交说明中添加：Docs-Exempt: <具体原因>")
               print("详见 docs/DOCS_POLICY.md")
               sys.exit(1)
 
