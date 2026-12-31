@@ -89,6 +89,7 @@ pub struct VideoTexturePresenter {
     height: usize,
     last_filter: TextureFilter,
     prev_rgba: Vec<u8>,
+    sub_rgba_scratch: Vec<u8>,
 }
 
 impl Default for VideoTexturePresenter {
@@ -106,6 +107,7 @@ impl VideoTexturePresenter {
             height: 0,
             last_filter: TextureFilter::Linear,
             prev_rgba: Vec::new(),
+            sub_rgba_scratch: Vec::new(),
         }
     }
 
@@ -159,15 +161,17 @@ impl VideoTexturePresenter {
                 Some([x0, y0, dw, dh]) if dw * dh * 2 < frame.width * frame.height => {
                     let row_bytes = frame.width * 4;
                     let sub_row_bytes = dw * 4;
-                    let mut sub_rgba = Vec::with_capacity(sub_row_bytes * dh);
+                    self.sub_rgba_scratch.clear();
+                    self.sub_rgba_scratch.reserve(sub_row_bytes * dh);
                     for y in y0..y0 + dh {
                         let start = y * row_bytes + x0 * 4;
                         let end = start + sub_row_bytes;
                         let slice = &curr[start..end];
-                        sub_rgba.extend_from_slice(slice);
+                        self.sub_rgba_scratch.extend_from_slice(slice);
                         self.prev_rgba[start..end].copy_from_slice(slice);
                     }
-                    let sub_image = ColorImage::from_rgba_unmultiplied([dw, dh], &sub_rgba);
+                    let sub_image =
+                        ColorImage::from_rgba_unmultiplied([dw, dh], &self.sub_rgba_scratch);
                     handle.set_partial([x0, y0], sub_image, opts);
                     self.last_frame_id = frame.frame_id;
                     return true;
@@ -203,5 +207,7 @@ impl VideoTexturePresenter {
         self.height = 0;
         self.prev_rgba.clear();
         self.prev_rgba.shrink_to_fit();
+        self.sub_rgba_scratch.clear();
+        self.sub_rgba_scratch.shrink_to_fit();
     }
 }
