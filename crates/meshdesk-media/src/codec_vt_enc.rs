@@ -295,10 +295,11 @@ impl VtH264Encoder {
         if comp_st != 0 {
             bail!("VTCompressionSessionCompleteFrames failed (osstatus={comp_st})");
         }
-        if ctx.status != 0 {
-            bail!("VTCompressionOutputCallback error (osstatus={})", ctx.status);
+        let (cb_status, cb_wrote, cb_keyframe) = (ctx.status, ctx.wrote, ctx.keyframe);
+        if cb_status != 0 {
+            bail!("VTCompressionOutputCallback error (osstatus={cb_status})");
         }
-        if !ctx.wrote || self.annex_b_scratch.is_empty() {
+        if !cb_wrote || self.annex_b_scratch.is_empty() {
             return Ok(H264EncodedPacket { width: dst_w as u16, height: dst_h as u16, keyframe: want_idr, data: Bytes::new() });
         }
 
@@ -306,7 +307,7 @@ impl VtH264Encoder {
         self.encoded_frames += 1;
         Ok(H264EncodedPacket {
             width: dst_w as u16, height: dst_h as u16,
-            keyframe: ctx.keyframe || want_idr, data: Bytes::copy_from_slice(&self.annex_b_scratch),
+            keyframe: cb_keyframe || want_idr, data: Bytes::copy_from_slice(&self.annex_b_scratch),
         })
     }
 }
