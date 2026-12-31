@@ -12,3 +12,4 @@ pub mod session_viewport;
 mod settings_sections;
 pub mod settings_view;
 pub mod tab_bar;
+pub mod viewport_input;

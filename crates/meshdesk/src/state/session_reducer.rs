@@ -99,6 +99,27 @@ impl WorkspaceState {
                     s.toggle_popover(pop);
                 }
             }
+            UiAction::CloseToolbarPopover(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.open_popover = None;
+                }
+            }
+            UiAction::ReconnectSession(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.host_locked = false;
+                    s.open_popover = None;
+                    s.status_banner = "正在重新建立 QUIC 连接...".to_string();
+                    let peer_id = s.peer_id.clone();
+                    let view_only = s.view_only;
+                    self.tabs.set_tab_path(TabId::Remote(id), super::session::LinkPathKind::Connecting);
+                    effects.push(StateEffect::CloseSession(id));
+                    effects.push(StateEffect::StartRemoteSession {
+                        session_id: id,
+                        peer_id,
+                        view_only,
+                    });
+                }
+            }
             UiAction::SwitchSessionMonitor(id, idx) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.telemetry.monitor_index = idx;

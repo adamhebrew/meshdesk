@@ -21,6 +21,12 @@ pub fn render_session_toolbar(
     let sid = session.id;
     let y_offset = if session.fullscreen { 8.0 } else { 44.0 };
 
+    let path_color = match session.telemetry.path {
+        LinkPathKind::DirectP2p => theme.ok,
+        LinkPathKind::Relay => theme.warn,
+        LinkPathKind::Connecting => theme.text_muted,
+    };
+
     let resp = egui::Area::new(egui::Id::new(("session_floating_toolbar", sid.0)))
         .anchor(Align2::CENTER_TOP, egui::vec2(0.0, y_offset))
         .order(egui::Order::Foreground)
@@ -32,23 +38,28 @@ pub fn render_session_toolbar(
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(12, 3))
                     .show(ui, |ui| {
-                        let label = format!(
-                            "{} · {}ms ▾",
-                            session.display_name, session.telemetry.rtt_ms
-                        );
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(label)
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(226, 232, 240)),
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(egui::RichText::new("●").size(9.0).color(path_color));
+                            let label = format!(
+                                "{} · {}ms ▾",
+                                session.display_name, session.telemetry.rtt_ms
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(226, 232, 240)),
+                                    )
+                                    .frame(false),
                                 )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            actions.push(UiAction::SetToolbarExpanded(sid, true));
-                        }
+                                .on_hover_text("展开会话工具栏")
+                                .clicked()
+                            {
+                                actions.push(UiAction::SetToolbarExpanded(sid, true));
+                            }
+                        });
                     });
                 if handle.response.hovered() {
                     actions.push(UiAction::ToolbarPointerEnter(sid));
@@ -80,6 +91,7 @@ pub fn render_session_toolbar(
                         }
 
                         // 链路与分辨率遥测胶囊
+                        ui.label(egui::RichText::new("●").size(9.0).color(path_color));
                         let path_str = match session.telemetry.path {
                             LinkPathKind::DirectP2p => "P2P",
                             LinkPathKind::Relay => "Relay",
@@ -98,6 +110,7 @@ pub fn render_session_toolbar(
                                 session.open_popover == Some(ToolbarPopover::Stats),
                                 egui::RichText::new(pill).monospace().size(11.5),
                             )
+                            .on_hover_text("查看端到端像素管道遥测")
                             .clicked()
                         {
                             actions.push(UiAction::ToggleToolbarPopover(sid, ToolbarPopover::Stats));
@@ -144,6 +157,7 @@ pub fn render_session_toolbar(
                         // 快捷开关
                         if ui
                             .selectable_label(session.view_only, if session.view_only { "仅看" } else { "操控" })
+                            .on_hover_text("切换仅观看 / 键鼠操控模式")
                             .clicked()
                         {
                             actions.push(UiAction::ToggleSessionViewOnly(sid));
@@ -167,6 +181,7 @@ pub fn render_session_toolbar(
                                 session.fullscreen,
                                 if session.fullscreen { "退出全屏" } else { "全屏" },
                             )
+                            .on_hover_text("切换沉浸全屏 (Ctrl/Cmd+Shift+F)")
                             .clicked()
                         {
                             actions.push(UiAction::ToggleSessionFullscreen(sid));
@@ -191,14 +206,18 @@ pub fn render_session_toolbar(
                     });
                 });
 
-            if !bar.response.hovered() && !session.toolbar_pinned && session.open_popover.is_none()
-            {
-                actions.push(UiAction::ToolbarPointerLeave(sid));
-            }
-
+            let mut popover_hovered = false;
             if let Some(pop) = session.open_popover {
                 ui.add_space(6.0);
-                render_popover(ui, session, pop, theme, actions);
+                popover_hovered = render_popover(ui, session, pop, theme, actions);
+            }
+
+            if !bar.response.hovered()
+                && !popover_hovered
+                && !session.toolbar_pinned
+                && session.open_popover.is_none()
+            {
+                actions.push(UiAction::ToolbarPointerLeave(sid));
             }
         });
     let _ = resp;
@@ -210,9 +229,9 @@ fn render_popover(
     pop: ToolbarPopover,
     theme: UiTheme,
     actions: &mut Vec<UiAction>,
-) {
+) -> bool {
     let sid = session.id;
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 248))
         .stroke(Stroke::new(1.0_f32, theme.border))
         .corner_radius(CornerRadius::same(12))
@@ -294,6 +313,9 @@ fn render_popover(
                     if ui.button("强制刷新高清关键帧 (IDR)").clicked() {
                         actions.push(UiAction::RequestSessionKeyframe(sid));
                     }
+                    if ui.button("重新连接当前会话").clicked() {
+                        actions.push(UiAction::ReconnectSession(sid));
+                    }
                     if ui.button("发送 WakeHost 唤醒被控端").clicked() {
                         actions.push(UiAction::WakeSessionHost(sid));
                     }
@@ -307,4 +329,5 @@ fn render_popover(
                 }
             }
         });
+    frame.response.hovered()
 }

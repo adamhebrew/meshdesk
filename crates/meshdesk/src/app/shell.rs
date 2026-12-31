@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use iroh::Endpoint;
@@ -25,6 +25,7 @@ use crate::ui::session_toolbar::render_session_toolbar;
 use crate::ui::session_viewport::{coalesce_input_events, render_session_viewport};
 use crate::ui::settings_view::SettingsCommand;
 use crate::ui::tab_bar::render_tab_bar;
+use crate::ui::viewport_input::ViewportInputTracker;
 
 /// 单窗口多标签客户端主应用壳层。
 pub struct MeshDeskShell {
@@ -34,8 +35,11 @@ pub struct MeshDeskShell {
     pub(super) tasks: ConsoleTaskCoordinator,
     pub(super) workspace: WorkspaceState,
     sessions: SessionManager,
-    presenters: HashMap<SessionId, VideoTexturePresenter>,
+    pub(super) presenters: HashMap<SessionId, VideoTexturePresenter>,
+    input_trackers: HashMap<SessionId, ViewportInputTracker>,
     chat_drafts: HashMap<SessionId, String>,
+    pub(super) notice_shown_at: Option<Instant>,
+    pub(super) last_notice_key: Option<(String, bool)>,
     pub(super) allow_peer_input: String,
     pub(super) ca_pem_input: String,
     repaint_hook: RepaintHook,
@@ -65,7 +69,10 @@ impl MeshDeskShell {
             workspace: WorkspaceState::new(),
             sessions,
             presenters: HashMap::new(),
+            input_trackers: HashMap::new(),
             chat_drafts: HashMap::new(),
+            notice_shown_at: None,
+            last_notice_key: None,
             allow_peer_input: String::new(),
             ca_pem_input: String::new(),
             repaint_hook,
@@ -166,10 +173,12 @@ impl MeshDeskShell {
                     if let Some(p) = self.presenters.get_mut(id) {
                         p.clear();
                     }
+                    self.input_trackers.remove(id);
                     self.sessions.execute_effect(&eff);
                 }
                 StateEffect::CloseSession(id) => {
                     self.presenters.remove(id);
+                    self.input_trackers.remove(id);
                     self.chat_drafts.remove(id);
                     self.sessions.execute_effect(&eff);
                 }
@@ -289,16 +298,13 @@ impl eframe::App for MeshDeskShell {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_background_events();
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            let eff = self.workspace.apply(UiAction::ExitFullscreenIfActive);
-            self.run_effects(eff);
-        }
-
         let theme = UiTheme::for_dark(self.workspace.home.dark_mode);
         let mut actions = Vec::new();
         let mut home_cmds = Vec::new();
         let mut settings_cmds = Vec::new();
         let mut pending_inputs: Vec<(SessionId, InputEvent)> = Vec::new();
+
+        self.handle_global_shortcuts(ctx, &mut actions, &mut settings_cmds);
 
         if !self.workspace.is_immersive_fullscreen() {
             render_tab_bar(
@@ -308,16 +314,21 @@ impl eframe::App for MeshDeskShell {
                 theme,
                 &mut actions,
             );
-            self.render_notice_bar(ctx, theme, &mut actions);
         }
 
+        let active_tab = self.workspace.tabs.active();
+        let central_margin = if matches!(active_tab, TabId::Remote(_)) {
+            egui::Margin::same(0)
+        } else {
+            egui::Margin::same(12)
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme.bg_canvas)
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(central_margin),
             )
-            .show(ctx, |ui| match self.workspace.tabs.active() {
+            .show(ctx, |ui| match active_tab {
                 TabId::Home => self.render_home_tab(ui, theme, &mut actions, &mut home_cmds),
                 TabId::Settings => {
                     self.render_settings_tab(ui, theme, &mut actions, &mut settings_cmds);
@@ -335,12 +346,14 @@ impl eframe::App for MeshDeskShell {
                     if let (Some(sess), Some(pres)) =
                         (self.workspace.remotes.get(&sid), self.presenters.get(&sid))
                     {
+                        let tracker = self.input_trackers.entry(sid).or_default();
                         let draft = self.chat_drafts.entry(sid).or_default();
                         let mut sess_inputs = Vec::new();
                         render_session_viewport(
                             ui,
                             sess,
                             pres,
+                            tracker,
                             draft,
                             theme,
                             &mut actions,
@@ -364,6 +377,8 @@ impl eframe::App for MeshDeskShell {
                 }
             });
 
+        self.render_notice_toast(ctx, theme, &mut actions);
+
         if let Some(prompt) = self.workspace.home.incoming_prompt.as_mut() {
             render_incoming_approval_modal(ctx, prompt, theme, &mut actions);
         }
@@ -377,5 +392,6 @@ impl eframe::App for MeshDeskShell {
         }
         self.handle_home_commands(home_cmds);
         self.handle_settings_commands(settings_cmds);
+        self.sync_notice_timer();
     }
 }

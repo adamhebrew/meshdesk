@@ -86,9 +86,19 @@ pub fn render_home_devices(
 
         let mut render_action_buttons =
             |ui: &mut egui::Ui, enter: bool, target: &str, out_rects: &mut Vec<egui::Rect>| {
-                let r1 = ui.add_sized([btn_widths[0], 32.0], egui::Button::new("连接"));
+                let ok = !target.is_empty();
+                if !ok {
+                    ui.disable();
+                }
+                let cbtn = if ok {
+                    egui::Button::new(egui::RichText::new("连接").strong().color(egui::Color32::WHITE))
+                        .fill(theme.accent)
+                } else {
+                    egui::Button::new("连接")
+                };
+                let r1 = ui.add_sized([btn_widths[0], 32.0], cbtn);
                 out_rects.push(r1.rect);
-                if (enter || r1.clicked()) && !target.is_empty() {
+                if (enter || r1.clicked()) && ok {
                     actions.push(UiAction::OpenRemote {
                         display_name: short_peer_label(target),
                         peer_id: target.to_string(),
@@ -97,7 +107,7 @@ pub fn render_home_devices(
                 }
                 let r2 = ui.add_sized([btn_widths[1], 32.0], egui::Button::new("传文件"));
                 out_rects.push(r2.rect);
-                if r2.clicked() && !target.is_empty() {
+                if r2.clicked() && ok {
                     actions.push(UiAction::OpenFiles {
                         display_name: short_peer_label(target),
                         peer_id: target.to_string(),
@@ -105,7 +115,7 @@ pub fn render_home_devices(
                 }
                 let r3 = ui.add_sized([btn_widths[2], 32.0], egui::Button::new("仅观看"));
                 out_rects.push(r3.rect);
-                if r3.clicked() && !target.is_empty() {
+                if r3.clicked() && ok {
                     actions.push(UiAction::OpenRemote {
                         display_name: short_peer_label(target),
                         peer_id: target.to_string(),
@@ -114,7 +124,7 @@ pub fn render_home_devices(
                 }
                 let r4 = ui.add_sized([btn_widths[3], 32.0], egui::Button::new("测速"));
                 out_rects.push(r4.rect);
-                if r4.clicked() && !target.is_empty() {
+                if r4.clicked() && ok {
                     commands.push(HomeDeviceCommand::PingTarget(target.to_string()));
                 }
             };
@@ -166,6 +176,11 @@ pub fn render_home_devices(
                 }
                 if ui.selectable_label(is_grid, "卡片").clicked() {
                     actions.push(UiAction::SetHomeViewMode(HomeViewMode::Grid));
+                }
+                if !home.search_keyword.is_empty()
+                    && ui.small_button("×").on_hover_text("清空筛选").clicked()
+                {
+                    actions.push(UiAction::SetHomeSearch(String::new()));
                 }
                 let mut kw = home.search_keyword.clone();
                 if ui
@@ -295,59 +310,40 @@ fn render_device_card(
     actions: &mut Vec<UiAction>,
     commands: &mut Vec<HomeDeviceCommand>,
 ) {
-    theme.card_frame().show(ui, |ui| {
+    let card = theme.card_frame().show(ui, |ui| {
         ui.set_width((col_w - 26.0).max(180.0));
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(dev.name)
-                    .strong()
-                    .size(14.0)
-                    .color(theme.text_primary),
-            );
+            ui.label(egui::RichText::new(dev.name).strong().size(14.0).color(theme.text_primary));
             status_pill(ui, dev.group, theme.bg_elevated, theme.text_muted);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let star = if dev.pinned { "★" } else { "☆" };
-                if ui.small_button(star).clicked() {
+                if ui.small_button(if dev.pinned { "★" } else { "☆" }).clicked() {
                     commands.push(HomeDeviceCommand::TogglePin(dev.index));
                 }
             });
         });
-        ui.label(
-            egui::RichText::new(short_peer_label(dev.peer_id))
-                .monospace()
-                .size(11.0)
-                .color(theme.text_muted),
-        );
+        ui.label(egui::RichText::new(short_peer_label(dev.peer_id)).monospace().size(11.0).color(theme.text_muted));
         if !dev.note.is_empty() {
             ui.label(egui::RichText::new(dev.note).size(11.0).color(theme.text_muted));
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             if ui.button("远控").clicked() {
-                actions.push(UiAction::OpenRemote {
-                    peer_id: dev.peer_id.to_string(),
-                    display_name: dev.name.to_string(),
-                    view_only: false,
-                });
+                actions.push(UiAction::OpenRemote { peer_id: dev.peer_id.to_string(), display_name: dev.name.to_string(), view_only: false });
             }
             if ui.button("文件").clicked() {
-                actions.push(UiAction::OpenFiles {
-                    peer_id: dev.peer_id.to_string(),
-                    display_name: dev.name.to_string(),
-                });
+                actions.push(UiAction::OpenFiles { peer_id: dev.peer_id.to_string(), display_name: dev.name.to_string() });
             }
             if ui.button("仅看").clicked() {
-                actions.push(UiAction::OpenRemote {
-                    peer_id: dev.peer_id.to_string(),
-                    display_name: dev.name.to_string(),
-                    view_only: true,
-                });
+                actions.push(UiAction::OpenRemote { peer_id: dev.peer_id.to_string(), display_name: dev.name.to_string(), view_only: true });
             }
             if ui.small_button("测速").clicked() {
                 commands.push(HomeDeviceCommand::PingTarget(dev.peer_id.to_string()));
             }
         });
     });
+    if card.response.interact(egui::Sense::click()).on_hover_text("双击快速发起远控").double_clicked() {
+        actions.push(UiAction::OpenRemote { peer_id: dev.peer_id.to_string(), display_name: dev.name.to_string(), view_only: false });
+    }
 }
 
 fn render_device_row(
@@ -357,36 +353,28 @@ fn render_device_row(
     actions: &mut Vec<UiAction>,
     commands: &mut Vec<HomeDeviceCommand>,
 ) {
-    theme.card_frame().show(ui, |ui| {
+    let row = theme.card_frame().show(ui, |ui| {
         ui.set_width((ui.available_width() - 4.0).max(200.0));
         ui.horizontal(|ui| {
             if ui.small_button(if dev.pinned { "★" } else { "☆" }).clicked() {
                 commands.push(HomeDeviceCommand::TogglePin(dev.index));
             }
             ui.label(egui::RichText::new(dev.name).strong());
-            ui.label(
-                egui::RichText::new(short_peer_label(dev.peer_id))
-                    .monospace()
-                    .color(theme.text_muted),
-            );
+            ui.label(egui::RichText::new(short_peer_label(dev.peer_id)).monospace().color(theme.text_muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("测速").clicked() {
                     commands.push(HomeDeviceCommand::PingTarget(dev.peer_id.to_string()));
                 }
                 if ui.small_button("文件").clicked() {
-                    actions.push(UiAction::OpenFiles {
-                        peer_id: dev.peer_id.to_string(),
-                        display_name: dev.name.to_string(),
-                    });
+                    actions.push(UiAction::OpenFiles { peer_id: dev.peer_id.to_string(), display_name: dev.name.to_string() });
                 }
                 if ui.button("连接").clicked() {
-                    actions.push(UiAction::OpenRemote {
-                        peer_id: dev.peer_id.to_string(),
-                        display_name: dev.name.to_string(),
-                        view_only: false,
-                    });
+                    actions.push(UiAction::OpenRemote { peer_id: dev.peer_id.to_string(), display_name: dev.name.to_string(), view_only: false });
                 }
             });
         });
     });
+    if row.response.interact(egui::Sense::click()).on_hover_text("双击快速发起远控").double_clicked() {
+        actions.push(UiAction::OpenRemote { peer_id: dev.peer_id.to_string(), display_name: dev.name.to_string(), view_only: false });
+    }
 }
