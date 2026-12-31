@@ -120,7 +120,7 @@ fn sample_box_rgb(
     let mut b_sum = 0u32;
     for sy in y0..y1 {
         let row = &rgba[sy * src_stride + x0 * 4..sy * src_stride + x1 * 4];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             r_sum += px[0] as u32;
             g_sum += px[1] as u32;
             b_sum += px[2] as u32;
@@ -770,7 +770,7 @@ mod tests {
     fn bench_1440p_to_1080p_downscale_i420() {
         let (sw, sh, dw, dh) = (2560usize, 1440usize, 1920usize, 1080usize);
         let mut rgba = vec![0u8; sw * sh * 4];
-        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (i % 251) as u8;
             px[1] = ((i * 5) % 251) as u8;
             px[2] = ((i * 11) % 251) as u8;

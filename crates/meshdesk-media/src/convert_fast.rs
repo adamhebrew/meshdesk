@@ -1,6 +1,6 @@
 //! 零外部依赖的高吞吐色彩转换快路径：
 //! - 编译期 `const` 256 项查表（LUT）消除 `I420 → RGBA8/XRGB` 内层循环全部整数乘法；
-//! - 基于 `chunks_exact` / `chunks_exact_mut` 消除每像素边界检查，触发 LLVM NEON/AVX2 自动向量化；
+//! - 基于 `as_chunks` / `as_chunks_mut` 消除每像素边界检查，触发 LLVM NEON/AVX2 自动向量化；
 //! - 1:1 与 2× 下采样单遍融合计算 Y/U/V，色彩空间按分支单态化，零内层分支预测惩罚。
 
 use crate::convert::ColorSpace;
@@ -83,10 +83,10 @@ fn rgba_to_i420_1to1_impl<const BT709: bool>(
         let vrow = &mut v_plane[by * uv_w..(by + 1) * uv_w];
 
         for (((((p0, p1), y0), y1), u_out), v_out) in srow0
-            .chunks_exact(8)
-            .zip(srow1.chunks_exact(8))
-            .zip(yrow0.chunks_exact_mut(2))
-            .zip(yrow1.chunks_exact_mut(2))
+            .as_chunks::<8>().0.iter()
+            .zip(srow1.as_chunks::<8>().0.iter())
+            .zip(yrow0.as_chunks_mut::<2>().0.iter_mut())
+            .zip(yrow1.as_chunks_mut::<2>().0.iter_mut())
             .zip(urow.iter_mut())
             .zip(vrow.iter_mut())
         {
@@ -173,12 +173,12 @@ fn rgba_to_i420_2x_impl<const BT709: bool>(
         let vrow = &mut v_plane[by * uv_w..(by + 1) * uv_w];
 
         for (((((((c0, c1), c2), c3), y0), y1), u_out), v_out) in srow0
-            .chunks_exact(16)
-            .zip(srow1.chunks_exact(16))
-            .zip(srow2.chunks_exact(16))
-            .zip(srow3.chunks_exact(16))
-            .zip(yrow0.chunks_exact_mut(2))
-            .zip(yrow1.chunks_exact_mut(2))
+            .as_chunks::<16>().0.iter()
+            .zip(srow1.as_chunks::<16>().0.iter())
+            .zip(srow2.as_chunks::<16>().0.iter())
+            .zip(srow3.as_chunks::<16>().0.iter())
+            .zip(yrow0.as_chunks_mut::<2>().0.iter_mut())
+            .zip(yrow1.as_chunks_mut::<2>().0.iter_mut())
             .zip(urow.iter_mut())
             .zip(vrow.iter_mut())
         {
@@ -280,12 +280,12 @@ pub(crate) fn i420_to_rgba8_lut(
             out[dy0 * row_bytes..(dy0 + 2) * row_bytes].split_at_mut(row_bytes);
 
         for (((((y0, y1), &u), &v), top), bot) in yrow0
-            .chunks_exact(2)
-            .zip(yrow1.chunks_exact(2))
+            .as_chunks::<2>().0.iter()
+            .zip(yrow1.as_chunks::<2>().0.iter())
             .zip(urow.iter())
             .zip(vrow.iter())
-            .zip(out_top.chunks_exact_mut(8))
-            .zip(out_bot.chunks_exact_mut(8))
+            .zip(out_top.as_chunks_mut::<8>().0.iter_mut())
+            .zip(out_bot.as_chunks_mut::<8>().0.iter_mut())
         {
             let r_cr = lut.v_r[v as usize];
             let g_cbcr = lut.u_g[u as usize] + lut.v_g[v as usize];
@@ -305,7 +305,7 @@ pub(crate) fn i420_to_rgba8_lut(
         let urow = &u_plane[uy * u_stride..];
         let vrow = &v_plane[uy * v_stride..];
         let orow = &mut out[dy * row_bytes..(dy + 1) * row_bytes];
-        for (dx, (&y, dst)) in yrow.iter().zip(orow.chunks_exact_mut(4)).enumerate() {
+        for (dx, (&y, dst)) in yrow.iter().zip(orow.as_chunks_mut::<4>().0.iter_mut()).enumerate() {
             let ux = (dx / 2).min(uv_w.saturating_sub(1));
             let u = urow[ux] as usize;
             let v = vrow[ux] as usize;
@@ -350,12 +350,12 @@ pub(crate) fn i420_to_xrgb_u32_lut(
         let (out_top, out_bot) = out[dy0 * width..(dy0 + 2) * width].split_at_mut(width);
 
         for (((((y0, y1), &u), &v), top), bot) in yrow0
-            .chunks_exact(2)
-            .zip(yrow1.chunks_exact(2))
+            .as_chunks::<2>().0.iter()
+            .zip(yrow1.as_chunks::<2>().0.iter())
             .zip(urow.iter())
             .zip(vrow.iter())
-            .zip(out_top.chunks_exact_mut(2))
-            .zip(out_bot.chunks_exact_mut(2))
+            .zip(out_top.as_chunks_mut::<2>().0.iter_mut())
+            .zip(out_bot.as_chunks_mut::<2>().0.iter_mut())
         {
             let r_cr = lut.v_r[v as usize];
             let g_cbcr = lut.u_g[u as usize] + lut.v_g[v as usize];
@@ -402,7 +402,7 @@ mod tests {
             let w = 64;
             let h = 48;
             let mut rgba = vec![0u8; w * h * 4];
-            for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px[0] = ((i * 7) % 256) as u8;
                 px[1] = ((i * 13) % 256) as u8;
                 px[2] = ((i * 29) % 256) as u8;
@@ -428,7 +428,7 @@ mod tests {
                 &mut out_rgba,
             );
             assert_eq!(out_rgba.len(), rgba.len());
-            assert!(out_rgba.chunks_exact(4).all(|px| px[3] == 255));
+            assert!(out_rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         }
     }
 
@@ -437,7 +437,7 @@ mod tests {
     fn bench_1080p_color_conversion_lut_throughput() {
         let (w, h) = (1920usize, 1080usize);
         let mut rgba = vec![0u8; w * h * 4];
-        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (i % 251) as u8;
             px[1] = ((i * 3) % 251) as u8;
             px[2] = ((i * 7) % 251) as u8;

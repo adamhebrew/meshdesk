@@ -527,7 +527,7 @@ async fn bench_loopback_quic_video_and_datagram_latency() -> Result<()> {
     let mut latencies_ms = Vec::with_capacity(20);
 
     for i in 1..=20u64 {
-        for (idx, px) in rgba.chunks_exact_mut(4).enumerate() {
+        for (idx, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = ((idx + i as usize * 17) & 0xFF) as u8;
             px[1] = ((idx * 3 + i as usize * 7) & 0xFF) as u8;
             px[2] = ((idx * 5) & 0xFF) as u8;
