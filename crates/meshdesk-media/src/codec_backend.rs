@@ -1,10 +1,15 @@
-//! Phase 2 硬件编解码后端抽象接缝（零外部 FFI 耦合，默认平滑运行 OpenH264 软编软解）。
+//! Phase 2 硬件编解码后端抽象与工厂路由（macOS VideoToolbox 优先 + OpenH264 零故障回退）。
 //!
-//! 后续接入 macOS VideoToolbox（`VTCompressionSession` / `VTDecompressionSession`）或
-//! Windows Media Foundation（`IMFSinkWriter` / `IMFTransform`）时，仅需实现本模块
-//! trait 并在探测失败时回退至 `OpenH264Software`，无需改动 `video_pipeline` 与 `session/worker`。
+//! - 通过 `MESHDESK_CODEC_BACKEND=auto|hw|sw` 控制后端选择（默认 `auto`）；
+//! - macOS 优先启用 `VideoToolbox`（`VTCompressionSession` / `VTDecompressionSession`），
+//!   在无硬编环境（如无 GPU 虚拟化 CI 节点）自动无缝回退至 `OpenH264Software`；
+//! - `AutoFallbackDecoder` 在首帧 SPS/PPS 触发硬解建链失败时原地切换至 `OpenH264` 并重解当前帧，零断流。
+
+use std::time::Instant;
 
 use anyhow::Result;
+#[cfg(target_os = "macos")]
+use tracing::warn;
 
 use crate::codec::{H264Decoder, H264EncodedPacket, H264Encoder};
 use crate::convert::ColorSpace;
@@ -27,6 +32,29 @@ impl CodecBackendKind {
     }
 }
 
+/// 编解码后端选择策略（可通过环境变量 `MESHDESK_CODEC_BACKEND` 覆盖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecBackendPreference {
+    Auto,
+    HardwareOnly,
+    SoftwareOnly,
+}
+
+impl CodecBackendPreference {
+    pub fn from_env() -> Self {
+        match std::env::var("MESHDESK_CODEC_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "sw" | "software" | "openh264" => Self::SoftwareOnly,
+            "hw" | "hardware" | "vt" | "videotoolbox" | "mf" => Self::HardwareOnly,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// 编解码后端运行时能力描述。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecBackendCapabilities {
@@ -36,8 +64,21 @@ pub struct CodecBackendCapabilities {
     pub supports_dynamic_bitrate: bool,
 }
 
-/// 探测当前平台首选可用后端；在 Phase 2 硬件后端尚未启用前稳定返回 `OpenH264Software`。
+/// 探测当前平台首选可用后端（遵守 `MESHDESK_CODEC_BACKEND` 偏好）。
 pub fn detect_preferred_backend() -> CodecBackendCapabilities {
+    let pref = CodecBackendPreference::from_env();
+    #[cfg(target_os = "macos")]
+    if pref != CodecBackendPreference::SoftwareOnly
+        && crate::codec_vt_enc::VtH264Encoder::with_settings(64, 1000, 30).is_ok()
+    {
+        return CodecBackendCapabilities {
+            kind: CodecBackendKind::MacosVideoToolbox,
+            hardware_accelerated: true,
+            supports_bt709_full: true,
+            supports_dynamic_bitrate: true,
+        };
+    }
+    let _ = pref;
     CodecBackendCapabilities {
         kind: CodecBackendKind::OpenH264Software,
         hardware_accelerated: false,
@@ -58,6 +99,13 @@ pub trait VideoEncoderBackend: Send {
         src_w: usize,
         src_h: usize,
         force_idr: bool,
+    ) -> Result<Option<H264EncodedPacket>>;
+    fn encode_still_refinement_if_due(
+        &mut self,
+        rgba: &[u8],
+        src_w: usize,
+        src_h: usize,
+        now: Instant,
     ) -> Result<Option<H264EncodedPacket>>;
 }
 
@@ -99,6 +147,16 @@ impl VideoEncoderBackend for H264Encoder {
     ) -> Result<Option<H264EncodedPacket>> {
         H264Encoder::encode_rgba_if_changed(self, rgba, src_w, src_h, force_idr)
     }
+
+    fn encode_still_refinement_if_due(
+        &mut self,
+        rgba: &[u8],
+        src_w: usize,
+        src_h: usize,
+        now: Instant,
+    ) -> Result<Option<H264EncodedPacket>> {
+        H264Encoder::encode_still_refinement_if_due(self, rgba, src_w, src_h, now)
+    }
 }
 
 impl VideoDecoderBackend for H264Decoder {
@@ -117,27 +175,163 @@ impl VideoDecoderBackend for H264Decoder {
     }
 }
 
+/// 具备运行时零断流回退能力的解码器包装器：
+/// 硬解首帧建链或解码失败时原地切换至 `OpenH264Software` 并立即重解当前帧。
+#[cfg(target_os = "macos")]
+struct AutoFallbackDecoder {
+    primary: Option<Box<dyn VideoDecoderBackend>>,
+    fallback: Option<H264Decoder>,
+    hw_succeeded_once: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl AutoFallbackDecoder {
+    fn new(primary: Box<dyn VideoDecoderBackend>) -> Self {
+        Self {
+            primary: Some(primary),
+            fallback: None,
+            hw_succeeded_once: false,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl VideoDecoderBackend for AutoFallbackDecoder {
+    fn backend_kind(&self) -> CodecBackendKind {
+        if let Some(p) = &self.primary {
+            p.backend_kind()
+        } else {
+            CodecBackendKind::OpenH264Software
+        }
+    }
+
+    fn decode_to_rgba_reuse(
+        &mut self,
+        frame_id: u64,
+        annex_b: &[u8],
+        color_space: ColorSpace,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<Option<(usize, usize)>> {
+        if let Some(p) = &mut self.primary {
+            match p.decode_to_rgba_reuse(frame_id, annex_b, color_space, out_rgba) {
+                Ok(Some(dims)) => {
+                    self.hw_succeeded_once = true;
+                    return Ok(Some(dims));
+                }
+                Ok(None) => return Ok(None),
+                Err(err) if !self.hw_succeeded_once => {
+                    warn!(%err, backend = p.backend_kind().as_str(), "hardware decoder failed on initial frame; switching to OpenH264");
+                    self.primary = None;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if self.fallback.is_none() {
+            self.fallback = Some(H264Decoder::new()?);
+        }
+        self.fallback
+            .as_mut()
+            .expect("fallback initialized")
+            .decode_to_rgba_with_color_reuse(frame_id, annex_b, color_space, out_rgba)
+    }
+}
+
+/// 按当前平台与环境变量偏好创建实时 H.264 编码器（默认硬件优先、自动回退软编）。
+pub fn create_video_encoder(
+    max_width: usize,
+    bitrate_kbps: u32,
+    fps: u8,
+    color_space: ColorSpace,
+) -> Result<Box<dyn VideoEncoderBackend>> {
+    create_video_encoder_with_preference(
+        max_width,
+        bitrate_kbps,
+        fps,
+        color_space,
+        CodecBackendPreference::from_env(),
+    )
+}
+
+pub fn create_video_encoder_with_preference(
+    max_width: usize,
+    bitrate_kbps: u32,
+    fps: u8,
+    color_space: ColorSpace,
+    pref: CodecBackendPreference,
+) -> Result<Box<dyn VideoEncoderBackend>> {
+    #[cfg(target_os = "macos")]
+    if pref != CodecBackendPreference::SoftwareOnly {
+        match crate::codec_vt_enc::VtH264Encoder::with_settings(max_width, bitrate_kbps, fps) {
+            Ok(vt) => return Ok(Box::new(vt)),
+            Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
+            Err(err) => {
+                warn!(%err, "macOS VideoToolbox encoder unavailable; falling back to OpenH264");
+            }
+        }
+    }
+    let _ = pref;
+    Ok(Box::new(H264Encoder::with_settings_and_color(
+        max_width,
+        bitrate_kbps,
+        fps,
+        color_space,
+    )?))
+}
+
+/// 按当前平台与环境变量偏好创建实时 H.264 解码器（默认硬件优先、首帧异常自动回退软解）。
+pub fn create_video_decoder() -> Result<Box<dyn VideoDecoderBackend>> {
+    create_video_decoder_with_preference(CodecBackendPreference::from_env())
+}
+
+pub fn create_video_decoder_with_preference(
+    pref: CodecBackendPreference,
+) -> Result<Box<dyn VideoDecoderBackend>> {
+    #[cfg(target_os = "macos")]
+    if pref != CodecBackendPreference::SoftwareOnly {
+        match crate::codec_vt_dec::VtH264Decoder::new() {
+            Ok(vt) if pref == CodecBackendPreference::HardwareOnly => return Ok(Box::new(vt)),
+            Ok(vt) => return Ok(Box::new(AutoFallbackDecoder::new(Box::new(vt)))),
+            Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
+            Err(err) => {
+                warn!(%err, "macOS VideoToolbox decoder unavailable; falling back to OpenH264");
+            }
+        }
+    }
+    let _ = pref;
+    Ok(Box::new(H264Decoder::new()?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn synthetic_rgba(w: usize, h: usize, seed: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; w * h * 4];
+        for (i, px) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((i.wrapping_mul(3) + seed as usize) & 0xFF) as u8;
+            px[1] = ((i.wrapping_mul(5) + seed as usize) & 0xFF) as u8;
+            px[2] = ((i.wrapping_mul(7) + seed as usize) & 0xFF) as u8;
+            px[3] = 255;
+        }
+        buf
+    }
+
     #[test]
     fn software_backend_implements_encoder_and_decoder_traits() {
-        let caps = detect_preferred_backend();
-        assert_eq!(caps.kind, CodecBackendKind::OpenH264Software);
-        assert_eq!(caps.kind.as_str(), "openh264-sw");
-        assert!(caps.supports_bt709_full);
-
-        let mut enc: Box<dyn VideoEncoderBackend> = Box::new(
-            H264Encoder::with_settings_and_color(320, 1200, 30, ColorSpace::Bt709Full)
-                .expect("init encoder"),
-        );
-        let mut dec: Box<dyn VideoDecoderBackend> =
-            Box::new(H264Decoder::new().expect("init decoder"));
+        let mut enc = create_video_encoder_with_preference(
+            320,
+            1200,
+            30,
+            ColorSpace::Bt709Full,
+            CodecBackendPreference::SoftwareOnly,
+        )
+        .expect("init sw encoder");
+        let mut dec = create_video_decoder_with_preference(CodecBackendPreference::SoftwareOnly)
+            .expect("init sw decoder");
         assert_eq!(enc.backend_kind(), CodecBackendKind::OpenH264Software);
         assert_eq!(dec.backend_kind(), CodecBackendKind::OpenH264Software);
 
-        let rgba = vec![120u8; 320 * 180 * 4];
+        let rgba = synthetic_rgba(320, 180, 9);
         let pkt = enc
             .encode_rgba_if_changed(&rgba, 320, 180, true)
             .expect("encode")
@@ -148,5 +342,73 @@ mod tests {
             .expect("decode");
         assert_eq!(dims, Some((320, 180)));
         assert_eq!(out.len(), 320 * 180 * 4);
+    }
+
+    #[test]
+    fn factory_auto_roundtrip_encodes_and_decodes_cleanly() {
+        let caps = detect_preferred_backend();
+        assert!(!caps.kind.as_str().is_empty());
+
+        let mut enc = create_video_encoder_with_preference(
+            320,
+            1500,
+            30,
+            ColorSpace::Bt709Full,
+            CodecBackendPreference::Auto,
+        )
+        .expect("auto encoder");
+        let mut dec = create_video_decoder_with_preference(CodecBackendPreference::Auto)
+            .expect("auto decoder");
+
+        let mut out = Vec::new();
+        for i in 1..=3u64 {
+            let rgba = synthetic_rgba(320, 180, (i * 19) as u8);
+            let pkt = enc
+                .encode_rgba_if_changed(&rgba, 320, 180, i == 1)
+                .expect("encode")
+                .expect("packet");
+            assert!(!pkt.data.is_empty());
+            let dims = dec
+                .decode_to_rgba_reuse(i, &pkt.data, ColorSpace::Bt709Full, &mut out)
+                .expect("decode");
+            assert_eq!(dims, Some((320, 180)));
+            assert_eq!(out.len(), 320 * 180 * 4);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_and_openh264_cross_interop_roundtrip() {
+        let Ok(mut vt_enc) = crate::codec_vt_enc::VtH264Encoder::with_settings(320, 1500, 30) else {
+            return;
+        };
+        let mut sw_dec = H264Decoder::new().expect("sw dec");
+        let rgba = synthetic_rgba(320, 180, 42);
+        let vt_pkt = vt_enc
+            .encode_rgba_if_changed(&rgba, 320, 180, true)
+            .expect("vt encode")
+            .expect("vt packet");
+        assert!(vt_pkt.keyframe);
+        let mut sw_out = Vec::new();
+        let sw_dims = sw_dec
+            .decode_to_rgba_with_color_reuse(1, &vt_pkt.data, ColorSpace::Bt709Full, &mut sw_out)
+            .expect("sw decode vt stream");
+        assert_eq!(sw_dims, Some((320, 180)));
+
+        // 反向验证：OpenH264 编码 -> Auto(VideoToolbox) 解码
+        let mut sw_enc =
+            H264Encoder::with_settings_and_color(320, 1500, 30, ColorSpace::Bt709Full)
+                .expect("sw enc");
+        let mut auto_dec = create_video_decoder_with_preference(CodecBackendPreference::Auto)
+            .expect("auto dec");
+        let sw_pkt = sw_enc
+            .encode_rgba_if_changed(&rgba, 320, 180, true)
+            .expect("sw encode")
+            .expect("sw packet");
+        let mut auto_out = Vec::new();
+        let auto_dims = auto_dec
+            .decode_to_rgba_reuse(1, &sw_pkt.data, ColorSpace::Bt709Full, &mut auto_out)
+            .expect("auto decode sw stream");
+        assert_eq!(auto_dims, Some((320, 180)));
     }
 }

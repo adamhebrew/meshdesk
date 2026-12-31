@@ -7,7 +7,7 @@ use iroh::endpoint::Connection;
 use meshdesk_media::{
     abr::{AdaptiveController, recommended_bitrate_kbps},
     capture::{CapturedFrame, ScreenCapturer},
-    codec::H264Encoder,
+    codec_backend::create_video_encoder,
     convert::{ColorSpace, compute_target_dims},
     display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
     freshness::FreshnessSlot,
@@ -707,13 +707,16 @@ impl VideoPipeline {
         std::thread::Builder::new()
             .name("meshdesk-encode".to_string())
             .spawn(move || {
-                let mut encoder = match H264Encoder::with_settings_and_color(
+                let mut encoder = match create_video_encoder(
                     layout.max_width as usize,
                     layout.bitrate_kbps,
                     layout.fps,
                     layout.color_space,
                 ) {
-                    Ok(e) => e,
+                    Ok(e) => {
+                        info!(backend = e.backend_kind().as_str(), "initialized host video encoder backend");
+                        e
+                    }
                     Err(err) => {
                         error!(%err, "failed to create H.264 encoder");
                         let _ = enc_ctrl_tx.try_send(ControlMessage::AuthFailed {

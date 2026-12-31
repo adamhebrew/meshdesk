@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::Endpoint;
-use meshdesk_media::codec::{H264Decoder, RecoveryDecision, VideoRecoveryTracker};
+use meshdesk_media::codec::{RecoveryDecision, VideoRecoveryTracker};
+use meshdesk_media::codec_backend::create_video_decoder;
 use meshdesk_media::convert::ColorSpace;
 use meshdesk_media::freshness::FreshnessSlot;
 use meshdesk_proto::{
@@ -68,9 +69,10 @@ pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
     let _ = std::thread::Builder::new()
         .name(format!("meshdesk-dec-{}", sid.0))
         .spawn(move || {
-            let Ok(mut decoder) = H264Decoder::new() else {
+            let Ok(mut decoder) = create_video_decoder() else {
                 return;
             };
+            debug!(backend = decoder.backend_kind().as_str(), session = sid.0, "initialized client video decoder backend");
             let mut tracker = VideoRecoveryTracker::new(Duration::from_millis(700));
             let mut last_byte_len: usize = 0;
 
@@ -101,7 +103,7 @@ pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
                     ColorSpace::Bt601Studio
                 };
                 let mut reuse_rgba = dec_pool.acquire(last_byte_len);
-                match decoder.decode_to_rgba_with_color_reuse(
+                match decoder.decode_to_rgba_reuse(
                     pkt.frame_id,
                     &pkt.payload,
                     cs,
