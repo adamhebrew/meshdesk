@@ -3,6 +3,7 @@ pub mod audio;
 pub mod capture;
 pub mod clipboard;
 pub mod codec;
+pub mod codec_backend;
 pub mod convert;
 pub(crate) mod convert_fast;
 pub mod display_mode;

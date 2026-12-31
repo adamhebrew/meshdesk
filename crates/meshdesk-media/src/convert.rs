@@ -89,6 +89,16 @@ fn rgb_to_uv(r: i32, g: i32, b: i32, color_space: ColorSpace) -> (u8, u8) {
 }
 
 
+const RECIP16_LUT: [u32; 65] = {
+    let mut lut = [0u32; 65];
+    let mut i = 1usize;
+    while i <= 64 {
+        lut[i] = ((1u32 << 16) + (i as u32 / 2)) / (i as u32);
+        i += 1;
+    }
+    lut
+};
+
 #[inline(always)]
 fn sample_box_rgb(
     rgba: &[u8],
@@ -98,26 +108,53 @@ fn sample_box_rgb(
     y0: usize,
     y1: usize,
 ) -> (i32, i32, i32) {
-    let mut r_sum = 0i32;
-    let mut g_sum = 0i32;
-    let mut b_sum = 0i32;
-    let mut count = 0i32;
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let count = w * h;
+    if count == 1 {
+        let off = y0 * src_stride + x0 * 4;
+        return (rgba[off] as i32, rgba[off + 1] as i32, rgba[off + 2] as i32);
+    }
+    let mut r_sum = 0u32;
+    let mut g_sum = 0u32;
+    let mut b_sum = 0u32;
     for sy in y0..y1 {
-        let row = &rgba[sy * src_stride..(sy + 1) * src_stride];
-        for sx in x0..x1 {
-            let off = sx * 4;
-            r_sum += row[off] as i32;
-            g_sum += row[off + 1] as i32;
-            b_sum += row[off + 2] as i32;
-            count += 1;
+        let row = &rgba[sy * src_stride + x0 * 4..sy * src_stride + x1 * 4];
+        for px in row.chunks_exact(4) {
+            r_sum += px[0] as u32;
+            g_sum += px[1] as u32;
+            b_sum += px[2] as u32;
         }
     }
-    let half = count >> 1;
-    (
-        (r_sum + half) / count,
-        (g_sum + half) / count,
-        (b_sum + half) / count,
-    )
+    match count {
+        2 => (
+            ((r_sum + 1) >> 1) as i32,
+            ((g_sum + 1) >> 1) as i32,
+            ((b_sum + 1) >> 1) as i32,
+        ),
+        4 => (
+            ((r_sum + 2) >> 2) as i32,
+            ((g_sum + 2) >> 2) as i32,
+            ((b_sum + 2) >> 2) as i32,
+        ),
+        n if n <= 64 => {
+            let inv = RECIP16_LUT[n];
+            (
+                ((r_sum * inv + 32_768) >> 16) as i32,
+                ((g_sum * inv + 32_768) >> 16) as i32,
+                ((b_sum * inv + 32_768) >> 16) as i32,
+            )
+        }
+        n => {
+            let c = n as u32;
+            let half = c >> 1;
+            (
+                ((r_sum + half) / c) as i32,
+                ((g_sum + half) / c) as i32,
+                ((b_sum + half) / c) as i32,
+            )
+        }
+    }
 }
 
 /// 缩放查找表复用缓存，消除非 1:1 / 非 2× 缩放路径每帧 `Vec` 堆分配与重复除法。
@@ -726,5 +763,36 @@ mod tests {
             &mut yuv2,
         );
         assert_eq!(yuv1, yuv2);
+    }
+
+    #[test]
+    #[ignore = "run with --release -- --ignored --nocapture"]
+    fn bench_1440p_to_1080p_downscale_i420() {
+        let (sw, sh, dw, dh) = (2560usize, 1440usize, 1920usize, 1080usize);
+        let mut rgba = vec![0u8; sw * sh * 4];
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i * 5) % 251) as u8;
+            px[2] = ((i * 11) % 251) as u8;
+            px[3] = 255;
+        }
+        let mut lut = ScaleLutCache::default();
+        let mut yuv = Vec::new();
+        let iters = 20u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            rgba_to_i420_scaled_with_color_cached_into(
+                &rgba,
+                sw,
+                sh,
+                dw,
+                dh,
+                ColorSpace::Bt709Full,
+                &mut lut,
+                &mut yuv,
+            );
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        println!("[BENCH downscale 1440p->1080p BT.709] avg={avg_ms:.2}ms");
     }
 }
