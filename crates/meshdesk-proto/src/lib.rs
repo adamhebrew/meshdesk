@@ -1,8 +1,8 @@
 pub mod v2;
-
 pub use self::v2::{
-    ALPN_V2, ControlProtocol, PROTO_V2_VERSION, V2Frame, read_control_frame, read_frame_v2,
-    write_control_frame, write_frame_v2,
+    ALPN_V2, ControlProtocol, DATAGRAM_MOUSE_MOVE_LEN, DATAGRAM_MOUSE_MOVE_MAGIC, PROTO_V2_VERSION,
+    V2Frame, decode_mouse_move_datagram, encode_mouse_move_datagram, read_control_frame,
+    read_frame_v2, write_control_frame, write_frame_v2,
 };
 
 use anyhow::{Context, Result, bail};

@@ -4,6 +4,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod codec;
 pub mod convert;
+pub(crate) mod convert_fast;
 pub mod display_mode;
 pub mod freshness;
 pub mod input;

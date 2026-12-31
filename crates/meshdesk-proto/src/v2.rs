@@ -21,6 +21,35 @@ pub const PROTO_V2_MAGIC: [u8; 2] = *b"MD";
 pub const PROTO_V2_VERSION: u8 = 2;
 pub const V2_HEADER_LEN: usize = 10;
 
+/// QUIC 不可靠数据报（Datagram）高频鼠标移动帧魔数与固定 10 字节长度：`["MM"][x: f32 BE][y: f32 BE]`。
+pub const DATAGRAM_MOUSE_MOVE_MAGIC: [u8; 2] = *b"MM";
+pub const DATAGRAM_MOUSE_MOVE_LEN: usize = 10;
+
+/// 将归一化鼠标移动坐标零分配编码为 10 字节 QUIC Datagram 负载。
+pub fn encode_mouse_move_datagram(x: f32, y: f32) -> [u8; DATAGRAM_MOUSE_MOVE_LEN] {
+    let mut buf = [0u8; DATAGRAM_MOUSE_MOVE_LEN];
+    buf[0..2].copy_from_slice(&DATAGRAM_MOUSE_MOVE_MAGIC);
+    buf[2..6].copy_from_slice(&x.clamp(0.0, 1.0).to_be_bytes());
+    buf[6..10].copy_from_slice(&y.clamp(0.0, 1.0).to_be_bytes());
+    buf
+}
+
+/// 解析 10 字节 QUIC Datagram 鼠标移动帧；魔数、长度或浮点非法（NaN/Inf）时返回 `None`。
+pub fn decode_mouse_move_datagram(bytes: &[u8]) -> Option<InputEvent> {
+    if bytes.len() != DATAGRAM_MOUSE_MOVE_LEN || bytes[0..2] != DATAGRAM_MOUSE_MOVE_MAGIC {
+        return None;
+    }
+    let x = f32::from_be_bytes(bytes[2..6].try_into().ok()?);
+    let y = f32::from_be_bytes(bytes[6..10].try_into().ok()?);
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some(InputEvent::MouseMove {
+        x: x.clamp(0.0, 1.0),
+        y: y.clamp(0.0, 1.0),
+    })
+}
+
 const V2_FLAG_BINARY: u8 = 0;
 const V2_FLAG_JSON: u8 = 1 << 0;
 
@@ -420,5 +449,23 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(next, Some(ControlMessage::WakeHost)));
+    }
+
+    #[test]
+    fn mouse_move_datagram_roundtrip_and_rejects_malformed_input() {
+        let encoded = encode_mouse_move_datagram(0.375, 0.8125);
+        assert_eq!(encoded.len(), DATAGRAM_MOUSE_MOVE_LEN);
+        match decode_mouse_move_datagram(&encoded) {
+            Some(InputEvent::MouseMove { x, y }) => {
+                assert!((x - 0.375).abs() < 1e-6 && (y - 0.8125).abs() < 1e-6);
+            }
+            other => panic!("unexpected datagram decode: {other:?}"),
+        }
+
+        assert!(decode_mouse_move_datagram(b"MM1234").is_none());
+        assert!(decode_mouse_move_datagram(b"XX00000000").is_none());
+        let mut nan_pkt = encoded;
+        nan_pkt[2..6].copy_from_slice(&f32::NAN.to_be_bytes());
+        assert!(decode_mouse_move_datagram(&nan_pkt).is_none());
     }
 }

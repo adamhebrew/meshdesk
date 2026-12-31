@@ -23,9 +23,15 @@ pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// QUIC 连接最大空闲超时（45 秒）：覆盖短暂网络切换窗口，同时避免死连接永久挂起。
 pub const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// 构造 MeshDesk 统一的 QUIC 传输参数（强化 NAT 保活与死连接收敛）。
+/// QUIC 不可靠数据报（MouseMove 低延迟通道）收发有界缓冲（64 KiB，防队列膨胀）。
+pub const QUIC_DATAGRAM_BUFFER_BYTES: usize = 64 * 1024;
+
+/// 构造 MeshDesk 统一的 QUIC 传输参数（强化 NAT 保活、死连接收敛与低延迟 Datagram 通道）。
 pub fn default_quic_transport_config() -> QuicTransportConfig {
-    let mut builder = QuicTransportConfig::builder().keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL);
+    let mut builder = QuicTransportConfig::builder()
+        .keep_alive_interval(QUIC_KEEP_ALIVE_INTERVAL)
+        .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_BUFFER_BYTES))
+        .datagram_send_buffer_size(QUIC_DATAGRAM_BUFFER_BYTES);
     if let Ok(idle) = IdleTimeout::try_from(QUIC_MAX_IDLE_TIMEOUT) {
         builder = builder.max_idle_timeout(Some(idle));
     }

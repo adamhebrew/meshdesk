@@ -409,6 +409,10 @@ impl H264Encoder {
     fn build_encoder(bitrate_kbps: u32, fps: u8) -> Result<Encoder> {
         let bps = bitrate_kbps.clamp(400, 20_000) * 1000;
         let hz = fps.clamp(5, 60) as f32;
+        // 自适应线程数：按可用核心一半限制在 2..=4 线程，提升 1080p/2K 软编吞吐同时不打满全部核心
+        let threads = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).clamp(2, 4) as u16)
+            .unwrap_or(2);
         let config = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bps))
             .max_frame_rate(FrameRate::from_hz(hz))
@@ -416,8 +420,7 @@ impl H264Encoder {
             .rate_control_mode(RateControlMode::Bitrate)
             // 由外层 FreshnessSlot + 静止帧指纹 + ABR 统一控流，禁止编码器静默丢弃首帧/IDR
             .skip_frames(false)
-            // 严格限制最多 2 个编码线程，避免软件编码打满宿主全部核心
-            .num_threads(2);
+            .num_threads(threads);
 
         Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| anyhow!("failed to init openh264 encoder: {e}"))
@@ -648,47 +651,59 @@ impl H264Decoder {
     ) -> Result<Option<DecodedDisplayFrame>> {
         let mut decoded_dims = None;
         let mut last_err: Option<String> = None;
-
         for nal in nal_units(annex_b) {
             match self.decoder.decode(nal) {
                 Ok(Some(yuv)) => {
                     let (w, h) = yuv.dimensions();
-                    let (y_stride, u_stride, v_stride) = yuv.strides();
+                    let (ys, us, vs) = yuv.strides();
                     i420_to_xrgb_u32_with_color_into(
-                        yuv.y(),
-                        yuv.u(),
-                        yuv.v(),
-                        y_stride,
-                        u_stride,
-                        v_stride,
-                        w,
-                        h,
-                        color_space,
-                        &mut reuse_xrgb,
+                        yuv.y(), yuv.u(), yuv.v(), ys, us, vs, w, h, color_space, &mut reuse_xrgb,
                     );
                     decoded_dims = Some((w, h));
                 }
                 Ok(None) => {}
-                Err(err) => {
-                    last_err = Some(err.to_string());
-                }
+                Err(err) => last_err = Some(err.to_string()),
             }
         }
-
         if let Some((width, height)) = decoded_dims {
-            return Ok(Some(DecodedDisplayFrame {
-                frame_id,
-                pts_us,
-                width,
-                height,
-                xrgb: reuse_xrgb,
-            }));
+            return Ok(Some(DecodedDisplayFrame { frame_id, pts_us, width, height, xrgb: reuse_xrgb }));
         }
-
         if let Some(err) = last_err {
             return Err(anyhow!("openh264 decode failed on frame {frame_id}: {err}"));
         }
+        Ok(None)
+    }
 
+    /// 按指定色彩矩阵原地解码到借用的 `out_rgba` 中，返回 `(width, height)`；失败或无输出时调用方仍保有缓冲以便归还池。
+    pub fn decode_to_rgba_with_color_reuse(
+        &mut self,
+        frame_id: u64,
+        annex_b: &[u8],
+        color_space: ColorSpace,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<Option<(usize, usize)>> {
+        let mut decoded_dims = None;
+        let mut last_err: Option<String> = None;
+        for nal in nal_units(annex_b) {
+            match self.decoder.decode(nal) {
+                Ok(Some(yuv)) => {
+                    let (w, h) = yuv.dimensions();
+                    let (ys, us, vs) = yuv.strides();
+                    i420_to_rgba8_with_color_into(
+                        yuv.y(), yuv.u(), yuv.v(), ys, us, vs, w, h, color_space, out_rgba,
+                    );
+                    decoded_dims = Some((w, h));
+                }
+                Ok(None) => {}
+                Err(err) => last_err = Some(err.to_string()),
+            }
+        }
+        if let Some(dims) = decoded_dims {
+            return Ok(Some(dims));
+        }
+        if let Some(err) = last_err {
+            return Err(anyhow!("openh264 decode failed on frame {frame_id}: {err}"));
+        }
         Ok(None)
     }
 
@@ -701,50 +716,10 @@ impl H264Decoder {
         color_space: ColorSpace,
         mut reuse_rgba: Vec<u8>,
     ) -> Result<Option<DecodedRgbaFrame>> {
-        let mut decoded_dims = None;
-        let mut last_err: Option<String> = None;
-
-        for nal in nal_units(annex_b) {
-            match self.decoder.decode(nal) {
-                Ok(Some(yuv)) => {
-                    let (w, h) = yuv.dimensions();
-                    let (y_stride, u_stride, v_stride) = yuv.strides();
-                    i420_to_rgba8_with_color_into(
-                        yuv.y(),
-                        yuv.u(),
-                        yuv.v(),
-                        y_stride,
-                        u_stride,
-                        v_stride,
-                        w,
-                        h,
-                        color_space,
-                        &mut reuse_rgba,
-                    );
-                    decoded_dims = Some((w, h));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    last_err = Some(err.to_string());
-                }
-            }
-        }
-
-        if let Some((width, height)) = decoded_dims {
-            return Ok(Some(DecodedRgbaFrame {
-                frame_id,
-                pts_us,
-                width,
-                height,
-                rgba: reuse_rgba,
-            }));
-        }
-
-        if let Some(err) = last_err {
-            return Err(anyhow!("openh264 decode failed on frame {frame_id}: {err}"));
-        }
-
-        Ok(None)
+        let dims = self.decode_to_rgba_with_color_reuse(frame_id, annex_b, color_space, &mut reuse_rgba)?;
+        Ok(dims.map(|(width, height)| DecodedRgbaFrame {
+            frame_id, pts_us, width, height, rgba: reuse_rgba,
+        }))
     }
 
     /// 解码一帧 H.264 Annex-B 码流到可复用的 `reuse_xrgb` 缓冲中（默认 BT.601 Studio 兼容接口）。
@@ -1170,6 +1145,46 @@ mod tests {
             "[BENCH codec 720p] avg encode={:.2}ms | avg decode+xrgb={:.2}ms | avg frame={}B",
             total_enc_ms / frames as f64,
             total_dec_ms / frames as f64,
+            total_bytes / frames as usize
+        );
+    }
+
+    #[test]
+    #[ignore = "run with --release -- --ignored --nocapture"]
+    fn bench_1080p_h264_encode_decode_rgba_pipeline() {
+        let (w, h) = (1920, 1080);
+        let mut enc = H264Encoder::with_settings_and_color(w, 6000, 30, ColorSpace::Bt709Full)
+            .expect("init 1080p encoder");
+        let mut dec = H264Decoder::new().expect("init decoder");
+        let mut reuse_rgba = vec![0u8; w * h * 4];
+        let frames = 20u32;
+        let mut enc_ms = 0.0;
+        let mut dec_ms = 0.0;
+        let mut total_bytes = 0usize;
+
+        for i in 0..frames {
+            let rgba = make_frame_rgba(w, h, (i * 11) as u8);
+            let te = Instant::now();
+            let pkt = enc.encode_rgba(&rgba, w, h, i == 0).expect("encode 1080p");
+            enc_ms += te.elapsed().as_secs_f64() * 1000.0;
+            total_bytes += pkt.data.len();
+
+            let td = Instant::now();
+            let dims = dec
+                .decode_to_rgba_with_color_reuse(
+                    (i + 1) as u64,
+                    &pkt.data,
+                    ColorSpace::Bt709Full,
+                    &mut reuse_rgba,
+                )
+                .expect("decode 1080p");
+            dec_ms += td.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(dims, Some((w, h)));
+        }
+        println!(
+            "[BENCH codec 1080p BT.709] avg encode={:.2}ms | avg decode+rgba={:.2}ms | avg frame={}B",
+            enc_ms / frames as f64,
+            dec_ms / frames as f64,
             total_bytes / frames as usize
         );
     }

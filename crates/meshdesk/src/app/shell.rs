@@ -22,7 +22,7 @@ use crate::ui::home_devices::HomeDeviceCommand;
 use crate::ui::modals::render_incoming_approval_modal;
 use crate::ui::palette::UiTheme;
 use crate::ui::session_toolbar::render_session_toolbar;
-use crate::ui::session_viewport::render_session_viewport;
+use crate::ui::session_viewport::{coalesce_input_events, render_session_viewport};
 use crate::ui::settings_view::SettingsCommand;
 use crate::ui::tab_bar::render_tab_bar;
 
@@ -346,7 +346,7 @@ impl eframe::App for MeshDeskShell {
                             &mut actions,
                             &mut sess_inputs,
                         );
-                        for ev in sess_inputs {
+                        for ev in coalesce_input_events(sess_inputs) {
                             pending_inputs.push((sid, ev));
                         }
                         render_session_toolbar(ctx, sess, theme, &mut actions);

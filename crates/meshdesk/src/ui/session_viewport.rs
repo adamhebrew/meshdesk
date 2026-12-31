@@ -198,3 +198,47 @@ fn render_chat_drawer(
                 });
         });
 }
+
+/// 合并同一渲染帧内连续的 `MouseMove` 事件，仅保留最新坐标，同时严格保持与按键/滚轮的相对顺序。
+pub fn coalesce_input_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
+    let mut out: Vec<InputEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        if matches!(ev, InputEvent::MouseMove { .. })
+            && matches!(out.last(), Some(InputEvent::MouseMove { .. }))
+        {
+            *out.last_mut().expect("non-empty") = ev;
+        } else {
+            out.push(ev);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_input_events_merges_adjacent_moves_preserving_order() {
+        let events = vec![
+            InputEvent::MouseMove { x: 0.1, y: 0.1 },
+            InputEvent::MouseMove { x: 0.2, y: 0.2 },
+            InputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                pressed: true,
+            },
+            InputEvent::MouseMove { x: 0.3, y: 0.3 },
+            InputEvent::MouseMove { x: 0.4, y: 0.5 },
+            InputEvent::MouseButton {
+                button: MouseButtonKind::Left,
+                pressed: false,
+            },
+        ];
+        let merged = coalesce_input_events(events);
+        assert_eq!(merged.len(), 4);
+        assert!(matches!(merged[0], InputEvent::MouseMove { x, y } if (x - 0.2).abs() < 1e-6 && (y - 0.2).abs() < 1e-6));
+        assert!(matches!(merged[1], InputEvent::MouseButton { pressed: true, .. }));
+        assert!(matches!(merged[2], InputEvent::MouseMove { x, y } if (x - 0.4).abs() < 1e-6 && (y - 0.5).abs() < 1e-6));
+        assert!(matches!(merged[3], InputEvent::MouseButton { pressed: false, .. }));
+    }
+}

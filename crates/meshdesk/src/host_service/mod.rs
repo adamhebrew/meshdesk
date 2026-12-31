@@ -1,5 +1,7 @@
 mod access_gate;
+mod datagram;
 mod video_pipeline;
+mod video_sender;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,6 @@ use meshdesk_media::{
     audio::{EncodedAudioPacket, spawn_audio_capture_thread},
     clipboard::ClipboardState,
     display_mode::list_usable_display_modes,
-    input::InputInjector,
 };
 use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_AUDIO_LEGACY, ALPN_FILE, ALPN_FILE_LEGACY, ALPN_LEGACY, ALPN_V2,
@@ -280,6 +281,7 @@ impl ProtocolHandler for SessionHandler {
         let mut _video_permit: Option<VideoSessionPermit> = None;
         let mut pipeline: Option<VideoPipeline> = None;
         let mut input_tx: Option<mpsc::SyncSender<InputCommand>> = None;
+        let mut datagram_task: Option<tokio::task::JoinHandle<()>> = None;
         let mut rejected = false;
 
         loop {
@@ -463,44 +465,13 @@ impl ProtocolHandler for SessionHandler {
 
                     if snap.allow_input {
                         let (tx, rx) = mpsc::sync_channel::<InputCommand>(256);
+                        datagram_task = Some(datagram::spawn_datagram_input_loop(
+                            connection.clone(),
+                            tx.clone(),
+                            Arc::clone(&clipboard_stop),
+                        ));
                         input_tx = Some(tx);
-                        let bounds = layout.monitor_bounds;
-                        std::thread::Builder::new()
-                            .name("meshdesk-input-injector".to_string())
-                            .spawn(move || {
-                                let mut injector = match InputInjector::new_with_bounds(bounds) {
-                                    Ok(inj) => inj,
-                                    Err(err) => {
-                                        warn!(
-                                            %err,
-                                            os = %std::env::consts::OS,
-                                            "input injector unavailable (macOS: enable Accessibility in System Settings -> Privacy & Security; Windows: run with matching elevation for UAC windows)"
-                                        );
-                                        return;
-                                    }
-                                };
-                                // 仅在启动时与注入失败时按需附着活动桌面，避免每个鼠标事件触发 Win32 OpenInputDesktop/SetThreadDesktop。
-                                let _ = meshdesk_media::power::attach_thread_to_active_input_desktop();
-                                while let Ok(cmd) = rx.recv() {
-                                    match cmd {
-                                        InputCommand::Event(ev) => {
-                                            if let Err(err) = injector.apply(ev.clone()) {
-                                                if meshdesk_media::power::attach_thread_to_active_input_desktop() {
-                                                    if let Err(retry_err) = injector.apply(ev) {
-                                                        debug!(%retry_err, "input event apply error after desktop re-attach");
-                                                    }
-                                                } else {
-                                                    debug!(%err, "input event apply error");
-                                                }
-                                            }
-                                        }
-                                        InputCommand::UpdateBounds(new_bounds) => {
-                                            injector.update_bounds(new_bounds);
-                                        }
-                                    }
-                                }
-                            })
-                            .ok();
+                        datagram::spawn_input_injector_thread(layout.monitor_bounds, rx);
                     }
 
                     pipeline = Some(VideoPipeline::start(
@@ -595,6 +566,9 @@ impl ProtocolHandler for SessionHandler {
         }
 
         clipboard_stop.store(true, Ordering::Relaxed);
+        if let Some(dt) = datagram_task.take() {
+            dt.abort();
+        }
         drop(pipeline);
         drop(input_tx);
         drop(ctrl_tx);

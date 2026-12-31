@@ -51,6 +51,32 @@ impl<T> FreshnessSlot<T> {
         evicted
     }
 
+    /// 仅当槽位为空或 `should_replace(existing, &item)` 返回 `true` 时写入新帧，
+    /// 防止并发 QUIC 单向流乱序到达时旧帧反覆盖已就绪的新帧；返回 `true` 表示写入成功。
+    pub fn push_if_newer<F>(&self, item: T, should_replace: F) -> bool
+    where
+        F: FnOnce(&T, &T) -> bool,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(existing) if !should_replace(existing, &item) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Some(_) => {
+                *guard = Some(item);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.notify.notify_one();
+                true
+            }
+            None => {
+                *guard = Some(item);
+                self.notify.notify_one();
+                true
+            }
+        }
+    }
+
     /// 非阻塞取出最新帧（适合主线程 UI 渲染循环）。
     pub fn try_take(&self) -> Option<T> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -88,5 +114,18 @@ mod tests {
         assert_eq!(slot.try_take(), None);
         assert!(!slot.push_and_report_drop(4));
         assert_eq!(slot.dropped_count(), 2);
+    }
+
+    #[test]
+    fn push_if_newer_prevents_stale_out_of_order_overwrite() {
+        let slot = FreshnessSlot::<u64>::new();
+        assert!(slot.push_if_newer(10, |old, new| new > old));
+        // 乱序旧帧 8 不得覆盖已就绪的新帧 10
+        assert!(!slot.push_if_newer(8, |old, new| new > old));
+        assert_eq!(slot.try_take(), Some(10));
+        // 新帧 12 可正常覆盖旧帧 11
+        assert!(slot.push_if_newer(11, |old, new| new > old));
+        assert!(slot.push_if_newer(12, |old, new| new > old));
+        assert_eq!(slot.try_take(), Some(12));
     }
 }

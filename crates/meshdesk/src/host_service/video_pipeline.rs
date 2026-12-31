@@ -1,13 +1,12 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use bytes::Bytes;
 use iroh::endpoint::Connection;
 use meshdesk_media::{
     abr::{AdaptiveController, recommended_bitrate_kbps},
-    capture::ScreenCapturer,
+    capture::{CapturedFrame, ScreenCapturer},
     codec::H264Encoder,
     convert::{ColorSpace, compute_target_dims},
     display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
@@ -21,11 +20,13 @@ use meshdesk_media::{
 use meshdesk_proto::{
     CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_COLOR_BT709_FULL,
     FLAG_KEYFRAME, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs,
-    RemoteDisplayModeInfo, VideoFrameHeader, write_video_frame,
+    RemoteDisplayModeInfo, VideoFrameHeader,
 };
 use meshdesk_transport::config::default_data_dir;
-use tokio::sync::mpsc as tokio_mpsc;
-use tracing::{debug, error, info, warn};
+use tokio::sync::{Notify, mpsc as tokio_mpsc};
+use tracing::{error, info, warn};
+
+use super::video_sender::{OutgoingVideoFrame, spawn_video_sender_task};
 
 /// 输入注入线程接收的控制命令。
 pub enum InputCommand {
@@ -63,10 +64,6 @@ pub struct InitialStreamLayout {
     pub max_width: u16,
 }
 
-struct OutgoingVideoFrame {
-    header: VideoFrameHeader,
-    payload: Bytes,
-}
 
 struct DynamicStreamSettings {
     bitrate_kbps: u32,
@@ -153,52 +150,10 @@ pub(crate) fn resolve_initial_stream_params(
     (mon_idx, fps, init_bitrate)
 }
 
-/// 单帧 QUIC 单向流发送超时：超过 1.5s 立即 reset 该流并强补下一帧 IDR，杜绝队头永久卡死。
-const VIDEO_SEND_TIMEOUT: Duration = Duration::from_millis(1500);
-/// 连续发送失败达到阈值才终止发送循环（瞬态丢包/切换路径不退出循环）。
-const MAX_CONSECUTIVE_SEND_FAILURES: u32 = 8;
 /// 连续采图失败达到阈值自动重建 `ScreenCapturer`（兼容 Windows UAC/锁屏与 macOS 休眠唤醒）。
 const CAPTURE_RECREATE_THRESHOLD: u32 = 5;
 /// 周期性检测显示器分辨率 / DPI / 虚拟桌面原点变化的轮询间隔。
 const MONITOR_BOUNDS_POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SendRecoveryAction {
-    ContinueForceIdr,
-    StopPipeline,
-}
-
-/// 发送端 QUIC 视频流健康守卫：瞬态错误强制下一帧 IDR 并继续运行，仅连接关闭或连续失联超限时退出。
-#[derive(Debug, Clone)]
-pub(crate) struct SendHealthGuard {
-    consecutive_failures: u32,
-    max_failures: u32,
-}
-
-impl SendHealthGuard {
-    pub(crate) fn new(max_failures: u32) -> Self {
-        Self {
-            consecutive_failures: 0,
-            max_failures: max_failures.max(1),
-        }
-    }
-
-    pub(crate) fn on_success(&mut self) {
-        self.consecutive_failures = 0;
-    }
-
-    pub(crate) fn on_failure(&mut self, conn_closed: bool) -> SendRecoveryAction {
-        if conn_closed {
-            return SendRecoveryAction::StopPipeline;
-        }
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.consecutive_failures >= self.max_failures {
-            SendRecoveryAction::StopPipeline
-        } else {
-            SendRecoveryAction::ContinueForceIdr
-        }
-    }
-}
 
 pub(crate) fn should_recreate_capturer(error_streak: u32) -> bool {
     error_streak > 0 && error_streak.is_multiple_of(CAPTURE_RECREATE_THRESHOLD)
@@ -358,22 +313,28 @@ impl VideoPipeline {
             restore_host_mode: false,
         }));
         let abr = AdaptiveController::new(layout.bitrate_kbps, layout.fps);
-        let slot = FreshnessSlot::<OutgoingVideoFrame>::shared();
+        let captured_slot = FreshnessSlot::<CapturedFrame>::shared();
+        let outgoing_slot = FreshnessSlot::<OutgoingVideoFrame>::shared();
+        let outgoing_notify = Arc::new(Notify::new());
+        let cur_fps_shared = Arc::new(AtomicU8::new(layout.fps));
+        let static_streak_shared = Arc::new(AtomicU32::new(0));
 
+        // 1) 独立采图线程：与 H.264 编码流水线重叠执行，通过容量=1 的 captured_slot 丢旧保新
         let cap_stop = Arc::clone(&stop_flag);
         let cap_idr = Arc::clone(&force_idr);
         let cap_wake = Arc::clone(&wake_requested);
-        let cap_slot = Arc::clone(&slot);
+        let cap_out = Arc::clone(&captured_slot);
         let cap_settings = Arc::clone(&settings);
         let cap_dims_shared = Arc::clone(&capture_dims);
-        let cap_ctrl_tx = ctrl_tx;
+        let cap_ctrl_tx = ctrl_tx.clone();
         let cap_input_tx = input_tx;
         let cap_max_w = Arc::clone(&active_max_width);
+        let cap_fps = Arc::clone(&cur_fps_shared);
+        let cap_static = Arc::clone(&static_streak_shared);
 
         std::thread::Builder::new()
-            .name("meshdesk-capture-encode".to_string())
+            .name("meshdesk-capture".to_string())
             .spawn(move || {
-                // 活跃远控期间持有系统防息屏/防休眠断言与物理分辨率回滚守卫，并在启动时主动唤醒显示器
                 let _awake_guard = DisplayAwakeGuard::acquire();
                 let mut display_guard = DisplayModeGuard::new(default_data_dir());
                 let _ = attach_thread_to_active_input_desktop();
@@ -386,42 +347,21 @@ impl VideoPipeline {
                         let _ = cap_ctrl_tx.try_send(ControlMessage::AuthFailed {
                             reason: format!("被控端屏幕采集启动失败：{err}"),
                         });
+                        cap_stop.store(true, Ordering::Relaxed);
                         return;
                     }
-                };
-                let mut encoder = match H264Encoder::with_settings_and_color(
-                    layout.max_width as usize,
-                    layout.bitrate_kbps,
-                    layout.fps,
-                    layout.color_space,
-                ) {
-                    Ok(e) => e,
-                    Err(err) => {
-                        error!(%err, "failed to create H.264 encoder");
-                        let _ = cap_ctrl_tx.try_send(ControlMessage::AuthFailed {
-                            reason: format!("被控端 H.264 编码器初始化失败：{err}"),
-                        });
-                        return;
-                    }
-                };
-                let color_flag = if layout.color_space == ColorSpace::Bt709Full {
-                    FLAG_COLOR_BT709_FULL
-                } else {
-                    0
                 };
 
-                let mut cur_fps = layout.fps;
                 let mut cur_mon = layout.monitor_index;
                 let mut cur_bounds = capturer.monitor_bounds();
                 let mut last_bounds_poll = Instant::now();
                 let mut last_frame_dims: Option<(usize, usize)> = None;
                 let mut reported_host_state = HostDesktopState::Active;
-                let mut frame_id = 1u64;
-                let mut static_streak: u32 = 0;
                 let mut capture_error_streak: u32 = 0;
 
                 while !cap_stop.load(Ordering::Relaxed) {
                     let tick = Instant::now();
+                    let cur_fps = cap_fps.load(Ordering::Relaxed).max(5);
 
                     if cap_wake.swap(false, Ordering::Relaxed) {
                         wake_display_now();
@@ -443,7 +383,6 @@ impl VideoPipeline {
                                     cur_fps,
                                 );
                                 capturer = new_cap;
-                                encoder.force_keyframe();
                                 info!(monitor = cur_mon, bounds = ?cur_bounds, "host wake refreshed capturer");
                             }
                             Err(err) => warn!(%err, "host wake failed to refresh capturer"),
@@ -452,40 +391,26 @@ impl VideoPipeline {
                     }
 
                     let (
-                        do_reconf,
                         do_switch,
-                        do_max_w,
                         do_host_mode,
                         do_restore_host_mode,
-                        target_br,
-                        target_fps,
                         target_mon,
-                        target_max_w,
                         vp_logical,
                         vp_scale_x100,
                         req_host_mode,
                     ) = {
                         let mut guard = cap_settings.lock().unwrap_or_else(|e| e.into_inner());
-                        let reconf = guard.reconfigure_encoder;
                         let sw = guard.switch_monitor;
-                        let umw = guard.update_max_width;
                         let uhm = guard.update_host_mode;
                         let rhm = guard.restore_host_mode;
-                        guard.reconfigure_encoder = false;
                         guard.switch_monitor = false;
-                        guard.update_max_width = false;
                         guard.update_host_mode = false;
                         guard.restore_host_mode = false;
                         (
-                            reconf,
                             sw,
-                            umw,
                             uhm,
                             rhm,
-                            guard.bitrate_kbps,
-                            guard.fps,
                             guard.monitor_index,
-                            guard.max_width,
                             guard.viewport_logical,
                             guard.viewport_scale_x100,
                             guard.request_host_mode_match,
@@ -522,7 +447,7 @@ impl VideoPipeline {
                                 last_frame_dims = None;
                                 capturer = new_cap;
                                 capture_error_streak = 0;
-                                encoder.force_keyframe();
+                                cap_idr.store(true, Ordering::Relaxed);
                             }
                             Err(err) => warn!(%err, "failed to switch monitor"),
                         }
@@ -547,7 +472,7 @@ impl VideoPipeline {
                                 cur_fps,
                             );
                             capturer = new_cap;
-                            encoder.force_keyframe();
+                            cap_idr.store(true, Ordering::Relaxed);
                         }
                     }
 
@@ -591,44 +516,13 @@ impl VideoPipeline {
                                     cur_fps,
                                 );
                                 capturer = new_cap;
-                                encoder.force_keyframe();
+                                cap_idr.store(true, Ordering::Relaxed);
                             }
                         }
                     }
 
-                    if do_max_w {
-                        cap_max_w.store(target_max_w, Ordering::Relaxed);
-                        if encoder.set_max_width(target_max_w) {
-                            info!(max_width = target_max_w, "dynamic viewport updated encode max_width");
-                            let cur_cap = cap_dims_shared.lock().ok().map(|d| *d);
-                            emit_stream_info(
-                                &cap_ctrl_tx,
-                                &cap_input_tx,
-                                &capturer,
-                                cur_cap,
-                                target_max_w,
-                                cur_fps,
-                            );
-                        }
-                    }
-
-                    if do_reconf {
-                        if let Err(err) = encoder.reconfigure(target_br, target_fps) {
-                            warn!(%err, "failed to reconfigure H.264 encoder");
-                        } else {
-                            cur_fps = target_fps.clamp(5, 60);
-                            info!(
-                                bitrate_kbps = target_br,
-                                fps = cur_fps,
-                                "ABR updated encoder settings"
-                            );
-                        }
-                    }
-
-                    // 周期性检测运行期分辨率、DPI 缩放或虚拟桌面原点变化并热同步输入边界
                     if last_bounds_poll.elapsed() >= MONITOR_BOUNDS_POLL_INTERVAL {
                         last_bounds_poll = Instant::now();
-                        // Windows LocalSystem 服务模式下按 2s 节拍同步活动输入桌面，避免每帧触发 Win32 系统调用
                         let _ = attach_thread_to_active_input_desktop();
                         if let Ok(monitors) = ScreenCapturer::list_monitors()
                             && !monitors.is_empty()
@@ -659,13 +553,13 @@ impl VideoPipeline {
                                         cur_fps,
                                     );
                                     capturer = new_cap;
-                                    encoder.force_keyframe();
+                                    cap_idr.store(true, Ordering::Relaxed);
                                 }
                             }
                         }
                     }
 
-                    let captured = match capturer.capture() {
+                    match capturer.capture() {
                         Ok(f) => {
                             capture_error_streak = 0;
                             if reported_host_state != HostDesktopState::Active {
@@ -719,10 +613,10 @@ impl VideoPipeline {
                                     );
                                     capturer = new_cap;
                                 }
-                                encoder.force_keyframe();
+                                cap_idr.store(true, Ordering::Relaxed);
                             }
                             last_frame_dims = Some(dims);
-                            f
+                            cap_out.push(f);
                         }
                         Err(err) => {
                             capture_error_streak = capture_error_streak.saturating_add(1);
@@ -772,7 +666,7 @@ impl VideoPipeline {
                                         last_frame_dims = None;
                                         capturer = new_cap;
                                         capture_error_streak = 0;
-                                        encoder.force_keyframe();
+                                        cap_idr.store(true, Ordering::Relaxed);
                                         info!(monitor = cur_mon, sw, sh, "screen capturer recreated successfully");
                                     }
                                     Err(re_err) => {
@@ -783,9 +677,89 @@ impl VideoPipeline {
                             std::thread::sleep(compute_capture_error_backoff(capture_error_streak));
                             continue;
                         }
-                    };
+                    }
 
-                    let need_idr = cap_idr.swap(false, Ordering::Relaxed);
+                    let target_interval = compute_capture_interval(
+                        cur_fps,
+                        cap_static.load(Ordering::Relaxed),
+                    );
+                    let elapsed = tick.elapsed();
+                    if elapsed < target_interval {
+                        std::thread::sleep(target_interval - elapsed);
+                    }
+                }
+                info!(dropped = cap_out.dropped_count(), "capture loop stopped");
+            })
+            .ok();
+
+        // 2) 独立 H.264 编码线程：从 captured_slot 消费最新采图帧并通过 Notify 零阻塞唤醒发送协程
+        let enc_stop = Arc::clone(&stop_flag);
+        let enc_idr = Arc::clone(&force_idr);
+        let enc_in = Arc::clone(&captured_slot);
+        let enc_out = Arc::clone(&outgoing_slot);
+        let enc_notify = Arc::clone(&outgoing_notify);
+        let enc_settings = Arc::clone(&settings);
+        let enc_ctrl_tx = ctrl_tx;
+        let enc_max_w = Arc::clone(&active_max_width);
+        let enc_fps = Arc::clone(&cur_fps_shared);
+        let enc_static = Arc::clone(&static_streak_shared);
+
+        std::thread::Builder::new()
+            .name("meshdesk-encode".to_string())
+            .spawn(move || {
+                let mut encoder = match H264Encoder::with_settings_and_color(
+                    layout.max_width as usize,
+                    layout.bitrate_kbps,
+                    layout.fps,
+                    layout.color_space,
+                ) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        error!(%err, "failed to create H.264 encoder");
+                        let _ = enc_ctrl_tx.try_send(ControlMessage::AuthFailed {
+                            reason: format!("被控端 H.264 编码器初始化失败：{err}"),
+                        });
+                        enc_stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                };
+                let color_flag = if layout.color_space == ColorSpace::Bt709Full {
+                    FLAG_COLOR_BT709_FULL
+                } else {
+                    0
+                };
+                let mut frame_id = 1u64;
+                let mut static_streak: u32 = 0;
+
+                while !enc_stop.load(Ordering::Relaxed) {
+                    let (do_reconf, do_max_w, target_br, target_fps, target_max_w) = {
+                        let mut guard = enc_settings.lock().unwrap_or_else(|e| e.into_inner());
+                        let reconf = guard.reconfigure_encoder;
+                        let umw = guard.update_max_width;
+                        guard.reconfigure_encoder = false;
+                        guard.update_max_width = false;
+                        (reconf, umw, guard.bitrate_kbps, guard.fps, guard.max_width)
+                    };
+                    if do_max_w {
+                        enc_max_w.store(target_max_w, Ordering::Relaxed);
+                        if encoder.set_max_width(target_max_w) {
+                            info!(max_width = target_max_w, "dynamic viewport updated encode max_width");
+                        }
+                    }
+                    if do_reconf {
+                        if let Err(err) = encoder.reconfigure(target_br, target_fps) {
+                            warn!(%err, "failed to reconfigure H.264 encoder");
+                        } else {
+                            let clamped_fps = target_fps.clamp(5, 60);
+                            enc_fps.store(clamped_fps, Ordering::Relaxed);
+                            info!(bitrate_kbps = target_br, fps = clamped_fps, "ABR updated encoder settings");
+                        }
+                    }
+
+                    let Some(captured) = enc_in.wait_take_timeout(Duration::from_millis(120)) else {
+                        continue;
+                    };
+                    let need_idr = enc_idr.swap(false, Ordering::Relaxed);
                     match encoder.encode_rgba_if_changed(
                         &captured.rgba,
                         captured.width,
@@ -794,6 +768,7 @@ impl VideoPipeline {
                     ) {
                         Ok(Some(pkt)) if !pkt.data.is_empty() => {
                             static_streak = 0;
+                            enc_static.store(0, Ordering::Relaxed);
                             let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
                             let header = VideoFrameHeader {
                                 frame_id,
@@ -804,21 +779,22 @@ impl VideoPipeline {
                                 flags,
                                 payload_len: pkt.data.len() as u32,
                             };
-                            if cap_slot.push_and_report_drop(OutgoingVideoFrame {
+                            if enc_out.push_and_report_drop(OutgoingVideoFrame {
                                 header,
                                 payload: pkt.data,
                             }) {
-                                // 发送端背压淘汰了未发出的编码帧：下一帧强制 IDR，防止下游参考帧断裂花屏
-                                cap_idr.store(true, Ordering::Relaxed);
+                                enc_idr.store(true, Ordering::Relaxed);
                             }
+                            enc_notify.notify_one();
                             frame_id += 1;
                         }
                         Ok(Some(_)) => {
                             static_streak = 0;
+                            enc_static.store(0, Ordering::Relaxed);
                         }
                         Ok(None) => {
                             static_streak = static_streak.saturating_add(1);
-                            // 静止超过 250ms 后补发 1 帧高码率高清 IDR，消除运动编码残余模糊
+                            enc_static.store(static_streak, Ordering::Relaxed);
                             match encoder.encode_still_refinement_if_due(
                                 &captured.rgba,
                                 captured.width,
@@ -837,12 +813,13 @@ impl VideoPipeline {
                                         flags,
                                         payload_len: pkt.data.len() as u32,
                                     };
-                                    if cap_slot.push_and_report_drop(OutgoingVideoFrame {
+                                    if enc_out.push_and_report_drop(OutgoingVideoFrame {
                                         header,
                                         payload: pkt.data,
                                     }) {
-                                        cap_idr.store(true, Ordering::Relaxed);
+                                        enc_idr.store(true, Ordering::Relaxed);
                                     }
+                                    enc_notify.notify_one();
                                     frame_id += 1;
                                 }
                                 Ok(_) => {}
@@ -855,113 +832,19 @@ impl VideoPipeline {
                             warn!(%err, "H.264 encode failed");
                         }
                     }
-
-                    let target_interval = compute_capture_interval(cur_fps, static_streak);
-                    let elapsed = tick.elapsed();
-                    if elapsed < target_interval {
-                        std::thread::sleep(target_interval - elapsed);
-                    }
                 }
-                info!(dropped = cap_slot.dropped_count(), "capture/encode loop stopped");
+                info!(dropped = enc_out.dropped_count(), "encode loop stopped");
             })
             .ok();
 
-        let tx_conn = connection;
-        let tx_stop = Arc::clone(&stop_flag);
-        let tx_force_idr = Arc::clone(&force_idr);
-        let tx_slot = Arc::clone(&slot);
-        tokio::spawn(async move {
-            let mut health = SendHealthGuard::new(MAX_CONSECUTIVE_SEND_FAILURES);
-            while !tx_stop.load(Ordering::Relaxed) {
-                let slot_ref = Arc::clone(&tx_slot);
-                let next = tokio::task::spawn_blocking(move || {
-                    slot_ref.wait_take_timeout(Duration::from_millis(100))
-                })
-                .await
-                .ok()
-                .flatten();
-
-                let Some(frame) = next else {
-                    continue;
-                };
-
-                let open_res = tokio::time::timeout(VIDEO_SEND_TIMEOUT, tx_conn.open_uni()).await;
-                let mut uni = match open_res {
-                    Ok(Ok(u)) => u,
-                    Ok(Err(err)) => {
-                        debug!(%err, "failed to open video uni-stream");
-                        match health.on_failure(tx_conn.close_reason().is_some()) {
-                            SendRecoveryAction::ContinueForceIdr => {
-                                tx_force_idr.store(true, Ordering::Relaxed);
-                                continue;
-                            }
-                            SendRecoveryAction::StopPipeline => {
-                                warn!(%err, "stopping video sender after connection/open failure");
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        warn!("open_uni timed out after 1.5s; forcing IDR on next frame");
-                        match health.on_failure(tx_conn.close_reason().is_some()) {
-                            SendRecoveryAction::ContinueForceIdr => {
-                                tx_force_idr.store(true, Ordering::Relaxed);
-                                continue;
-                            }
-                            SendRecoveryAction::StopPipeline => {
-                                warn!("stopping video sender after repeated open_uni timeouts");
-                                break;
-                            }
-                        }
-                    }
-                };
-
-                match tokio::time::timeout(
-                    VIDEO_SEND_TIMEOUT,
-                    write_video_frame(&mut uni, &frame.header, &frame.payload),
-                )
-                .await
-                {
-                    Ok(Ok(())) => {
-                        let _ = uni.finish();
-                        health.on_success();
-                    }
-                    Ok(Err(err)) => {
-                        let _ = uni.reset(1u32.into());
-                        debug!(%err, frame_id = frame.header.frame_id, "transient video write error; forcing IDR");
-                        match health.on_failure(tx_conn.close_reason().is_some()) {
-                            SendRecoveryAction::ContinueForceIdr => {
-                                tx_force_idr.store(true, Ordering::Relaxed);
-                                continue;
-                            }
-                            SendRecoveryAction::StopPipeline => {
-                                warn!(%err, "stopping video sender after repeated write errors");
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        let _ = uni.reset(1u32.into());
-                        warn!(frame_id = frame.header.frame_id, "video frame send timed out (1.5s); resetting stream and forcing IDR");
-                        match health.on_failure(tx_conn.close_reason().is_some()) {
-                            SendRecoveryAction::ContinueForceIdr => {
-                                tx_force_idr.store(true, Ordering::Relaxed);
-                                continue;
-                            }
-                            SendRecoveryAction::StopPipeline => {
-                                warn!("stopping video sender after repeated send timeouts");
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            // 若发送协程因连续失败非正常退出，立即联动终止采图线程并关闭 QUIC 连接，杜绝“控制流活着、视频流死了”的半死状态
-            if !tx_stop.swap(true, Ordering::Relaxed) {
-                warn!("video sender exited unexpectedly; closing connection to trigger clean reconnect");
-                tx_conn.close(2u32.into(), b"video pipeline stopped");
-            }
-        });
+        // 3) 纯异步 QUIC 发送任务（tokio::sync::Notify 零 spawn_blocking 唤醒）
+        spawn_video_sender_task(
+            connection,
+            Arc::clone(&stop_flag),
+            Arc::clone(&force_idr),
+            outgoing_slot,
+            outgoing_notify,
+        );
 
         Self {
             stop_flag,
@@ -1051,19 +934,6 @@ impl Drop for VideoPipeline {
 mod tests {
     use super::*;
 
-    #[test]
-    fn send_health_guard_recovers_on_transient_errors_and_stops_on_close_or_limit() {
-        let mut guard = SendHealthGuard::new(3);
-        assert_eq!(guard.on_failure(false), SendRecoveryAction::ContinueForceIdr);
-        assert_eq!(guard.on_failure(false), SendRecoveryAction::ContinueForceIdr);
-        guard.on_success();
-        assert_eq!(guard.on_failure(false), SendRecoveryAction::ContinueForceIdr);
-        assert_eq!(guard.on_failure(false), SendRecoveryAction::ContinueForceIdr);
-        assert_eq!(guard.on_failure(false), SendRecoveryAction::StopPipeline);
-
-        let mut guard2 = SendHealthGuard::new(5);
-        assert_eq!(guard2.on_failure(true), SendRecoveryAction::StopPipeline);
-    }
 
     #[test]
     fn capturer_recreate_triggers_at_threshold_multiples() {

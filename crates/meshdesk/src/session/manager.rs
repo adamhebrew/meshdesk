@@ -114,6 +114,7 @@ impl SessionManager {
             video_paused: Arc::clone(&video_paused),
             frame_pool: Arc::clone(&self.frame_pool),
             latest_frame: Arc::clone(&latest_frame),
+            prio_tx: prio_tx.clone(),
             prio_rx,
             ctrl_rx,
             ev_tx: self.ev_tx.clone(),
