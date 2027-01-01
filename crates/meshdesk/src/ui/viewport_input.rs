@@ -145,7 +145,6 @@ impl ViewportInputTracker {
                     egui::Event::Key {
                         key,
                         pressed,
-                        repeat: _,
                         ..
                     } => {
                         if let Some(kc) = map_egui_key(*key) {
@@ -157,7 +156,7 @@ impl ViewportInputTracker {
                     }
                     egui::Event::Text(text) if !shortcut_mod && !text.is_empty() => {
                         // 仅对非 ASCII（如中文/日文 IME）走 Text 直通，避免与标准英文 Key 事件重复输入
-                        if text.chars().any(|c| !c.is_ascii()) {
+                        if !text.is_ascii() {
                             inputs_out.push(InputEvent::Text { text: text.clone() });
                         }
                     }
