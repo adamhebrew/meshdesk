@@ -252,14 +252,24 @@ impl MfH264Encoder {
 
         self.annex_b_scratch.clear();
         let mut clean_point = false;
-        match mft_try_process_output(
-            mft,
-            self.provides_samples,
-            self.min_out_bytes,
-            &mut self.annex_b_scratch,
-        )? {
-            OutputPoll::GotFrame { clean_point: cp } => clean_point = cp,
-            OutputPoll::NeedMoreInput | OutputPoll::StreamChange => {}
+        for _ in 0..4 {
+            match mft_try_process_output(
+                mft,
+                self.provides_samples,
+                self.min_out_bytes,
+                &mut self.annex_b_scratch,
+            )? {
+                OutputPoll::GotFrame { clean_point: cp } => {
+                    clean_point = cp;
+                    break;
+                }
+                OutputPoll::StreamChange => {
+                    let (provides, min_bytes) = query_output_stream_alloc(mft)?;
+                    self.provides_samples = provides;
+                    self.min_out_bytes = min_bytes;
+                }
+                OutputPoll::NeedMoreInput => break,
+            }
         }
 
         if self.annex_b_scratch.is_empty() {

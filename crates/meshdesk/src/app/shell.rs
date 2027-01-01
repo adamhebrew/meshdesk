@@ -124,6 +124,9 @@ impl MeshDeskShell {
                     let _ = self.workspace.apply(UiAction::ReceiveSessionChat(session_id, text));
                 }
                 SessionEvent::Disconnected { session_id, reason } => {
+                    if let Some(p) = self.presenters.get_mut(&session_id) {
+                        p.clear();
+                    }
                     if let Some(s) = self.workspace.remotes.get_mut(&session_id) {
                         s.status_banner = reason.clone();
                     }

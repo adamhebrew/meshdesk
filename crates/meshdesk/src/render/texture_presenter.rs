@@ -202,6 +202,15 @@ impl VideoTexturePresenter {
                 handle.set(image, opts);
             }
             slot => {
+                if slot.is_none() {
+                    tracing::debug!(
+                        tex_name,
+                        width = frame.width,
+                        height = frame.height,
+                        frame_id = frame.frame_id,
+                        "hop6: uploaded first GPU video texture"
+                    );
+                }
                 *slot = Some(ctx.load_texture(tex_name, image, opts));
             }
         }

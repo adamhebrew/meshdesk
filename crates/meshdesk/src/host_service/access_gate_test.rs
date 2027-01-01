@@ -166,3 +166,66 @@ fn auth_rate_limiter_is_bounded_against_forged_peer_dos() {
         "limiter map must never exceed MAX_TRACKED_AUTH_PEERS"
     );
 }
+
+#[tokio::test]
+async fn rapid_same_peer_reconnects_preempt_old_session_without_concurrency_error() {
+    let p = peer(30);
+    let gate = AccessGate::new(Arc::new(RwLock::new(base_cfg())));
+
+    let mut current = gate
+        .authorize_video_session_async(p, Some("secret-pass"), Duration::from_millis(500))
+        .await
+        .expect("initial permit");
+
+    // 连续 5 次快速重连：每次旧会话在收到 preempt_notify 后立即释放锁，新会话不得报错
+    for round in 1..=5 {
+        let old_permit = current;
+        let preempt = old_permit.preempt_notify();
+        let releaser = tokio::spawn(async move {
+            preempt.notified().await;
+            drop(old_permit);
+        });
+
+        let started = Instant::now();
+        current = gate
+            .authorize_video_session_async(p, Some("secret-pass"), Duration::from_millis(500))
+            .await
+            .unwrap_or_else(|e| panic!("round {round} reconnect should preempt cleanly: {e:?}"));
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "round {round} preemption took {:?}",
+            started.elapsed()
+        );
+        releaser.await.expect("releaser join");
+    }
+    drop(current);
+}
+
+#[tokio::test]
+async fn different_peer_is_rejected_immediately_while_session_active() {
+    let peer_a = peer(31);
+    let peer_b = peer(32);
+    let gate = AccessGate::new(Arc::new(RwLock::new(base_cfg())));
+
+    let active_a = gate
+        .authorize_video_session_async(peer_a, Some("secret-pass"), Duration::from_millis(500))
+        .await
+        .expect("peer A permit");
+    let preempt_a = active_a.preempt_notify();
+
+    let err = gate
+        .authorize_video_session_async(peer_b, Some("secret-pass"), Duration::from_millis(500))
+        .await
+        .expect_err("peer B must be rejected while peer A is active");
+    assert!(matches!(err, AccessDenial::ConcurrencyLimitReached(_)));
+    assert!(err.message().contains("其他控制端"));
+
+    // 确认 peer A 的抢占信号未被误触发
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), preempt_a.notified())
+            .await
+            .is_err(),
+        "different peer must not preempt active peer A"
+    );
+    drop(active_a);
+}

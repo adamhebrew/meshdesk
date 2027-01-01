@@ -178,31 +178,41 @@ pub fn update_ema_u32(prev: u32, sample: u32) -> u32 {
 /// 解码线程与 QUIC 遥测循环共享的无锁原子指标集合。
 pub(super) struct DecoderMetrics {
     pub decoded_frames: AtomicU64,
+    pub total_decoded_frames: AtomicU64,
     pub dropped_frames: AtomicU64,
     pub decode_ema_us: AtomicU32,
     pub decoded_dims: AtomicU32,
     pub active_backend: AtomicU8,
+    pub awaiting_idr: std::sync::atomic::AtomicBool,
 }
 
 impl DecoderMetrics {
     pub(super) fn shared() -> Arc<Self> {
         Arc::new(Self {
             decoded_frames: AtomicU64::new(0),
+            total_decoded_frames: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
             decode_ema_us: AtomicU32::new(0),
             decoded_dims: AtomicU32::new(0),
             active_backend: AtomicU8::new(CodecBackendKind::OpenH264Software.to_u8()),
+            awaiting_idr: std::sync::atomic::AtomicBool::new(true),
         })
     }
 
     pub(super) fn record_decoded(&self, width: usize, height: usize, elapsed: Duration) {
         self.decoded_frames.fetch_add(1, Ordering::Relaxed);
+        self.total_decoded_frames.fetch_add(1, Ordering::Relaxed);
+        self.awaiting_idr.store(false, Ordering::Relaxed);
         self.decoded_dims
             .store(pack_dims(width, height), Ordering::Relaxed);
         let sample_us = elapsed.as_micros().min(u32::MAX as u128) as u32;
         let prev = self.decode_ema_us.load(Ordering::Relaxed);
         self.decode_ema_us
             .store(update_ema_u32(prev, sample_us), Ordering::Relaxed);
+    }
+
+    pub(super) fn set_awaiting_idr(&self, awaiting: bool) {
+        self.awaiting_idr.store(awaiting, Ordering::Relaxed);
     }
 
     pub(super) fn record_drop(&self) {

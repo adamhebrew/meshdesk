@@ -11,6 +11,8 @@ use meshdesk_proto::{VideoFrameHeader, write_video_frame};
 use tokio::sync::Notify;
 use tracing::{debug, warn};
 
+use super::session_guard::PipelineExitSignal;
+
 /// 单帧 QUIC 单向流发送超时：超过 1.5s 立即 reset 该流并强补下一帧 IDR，杜绝队头永久卡死。
 pub(super) const VIDEO_SEND_TIMEOUT: Duration = Duration::from_millis(1500);
 /// 连续发送失败达到阈值才终止发送循环（瞬态丢包/切换路径不退出循环）。
@@ -66,9 +68,12 @@ pub(super) fn spawn_video_sender_task(
     tx_force_idr: Arc<AtomicBool>,
     tx_slot: Arc<FreshnessSlot<OutgoingVideoFrame>>,
     tx_notify: Arc<Notify>,
+    exit_signal: PipelineExitSignal,
 ) {
     tokio::spawn(async move {
         let mut health = SendHealthGuard::new(MAX_CONSECUTIVE_SEND_FAILURES);
+        let mut logged_first_sent = false;
+        let mut fatal_reason: Option<&'static str> = None;
         while !tx_stop.load(Ordering::Relaxed) {
             let frame = match tx_slot.try_take() {
                 Some(f) => f,
@@ -95,6 +100,7 @@ pub(super) fn spawn_video_sender_task(
                         }
                         SendRecoveryAction::StopPipeline => {
                             warn!(%err, "stopping video sender after connection/open failure");
+                            fatal_reason = Some("被控端视频单向流打开连续失败，连接已断开");
                             break;
                         }
                     }
@@ -108,6 +114,7 @@ pub(super) fn spawn_video_sender_task(
                         }
                         SendRecoveryAction::StopPipeline => {
                             warn!("stopping video sender after repeated open_uni timeouts");
+                            fatal_reason = Some("被控端视频单向流打开持续超时");
                             break;
                         }
                     }
@@ -123,6 +130,15 @@ pub(super) fn spawn_video_sender_task(
                 Ok(Ok(())) => {
                     let _ = uni.finish();
                     health.on_success();
+                    if !logged_first_sent {
+                        logged_first_sent = true;
+                        debug!(
+                            frame_id = frame.header.frame_id,
+                            bytes = frame.payload.len(),
+                            keyframe = frame.header.is_keyframe(),
+                            "hop3: sent first video frame over QUIC uni-stream"
+                        );
+                    }
                 }
                 Ok(Err(err)) => {
                     let _ = uni.reset(1u32.into());
@@ -134,6 +150,7 @@ pub(super) fn spawn_video_sender_task(
                         }
                         SendRecoveryAction::StopPipeline => {
                             warn!(%err, "stopping video sender after repeated write errors");
+                            fatal_reason = Some("被控端视频帧写入 QUIC 流连续失败");
                             break;
                         }
                     }
@@ -148,15 +165,18 @@ pub(super) fn spawn_video_sender_task(
                         }
                         SendRecoveryAction::StopPipeline => {
                             warn!("stopping video sender after repeated send timeouts");
+                            fatal_reason = Some("被控端视频帧发送持续超时");
                             break;
                         }
                     }
                 }
             }
         }
-        // 若发送协程因连续失败非正常退出，立即联动终止采图/编码线程并关闭 QUIC 连接
+        // 若发送协程因连续失败非正常退出，立即联动通知 SessionHandler 终止并关闭 QUIC 连接
         if !tx_stop.swap(true, Ordering::Relaxed) {
-            warn!("video sender exited unexpectedly; closing connection to trigger clean reconnect");
+            let reason = fatal_reason.unwrap_or("被控端视频发送协程意外终止");
+            warn!(reason, "video sender exited unexpectedly; notifying session guard");
+            exit_signal.notify_fatal(reason);
             tx_conn.close(2u32.into(), b"video pipeline stopped");
         }
     });

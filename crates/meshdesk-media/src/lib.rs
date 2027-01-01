@@ -4,6 +4,7 @@ pub mod capture;
 pub mod clipboard;
 pub mod codec;
 pub mod codec_backend;
+pub mod codec_fallback;
 #[cfg(target_os = "windows")]
 pub(crate) mod codec_mf_dec;
 #[cfg(target_os = "windows")]

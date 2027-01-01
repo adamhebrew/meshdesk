@@ -259,8 +259,12 @@ pub(super) async fn authorize_or_prompt_video_session(
     peer_id: EndpointId,
     provided_token: Option<&str>,
 ) -> Result<VideoSessionPermit, String> {
+    let preempt_wait = super::session_guard::SAME_PEER_PREEMPT_WAIT;
     let token_empty = provided_token.map(str::trim).unwrap_or("").is_empty();
-    match gate.authorize_video_session(peer_id, provided_token) {
+    match gate
+        .authorize_video_session_async(peer_id, provided_token, preempt_wait)
+        .await
+    {
         Ok(permit) => Ok(permit),
         Err(AccessDenial::InvalidToken) if token_empty => {
             let Some(bridge) = ui_bridge else {
@@ -277,7 +281,8 @@ pub(super) async fn authorize_or_prompt_video_session(
             snap.enable_audio = decision.allow_audio;
             snap.enable_file_transfer = decision.allow_file_transfer;
             snap.enable_clipboard = decision.allow_clipboard;
-            gate.authorize_approved_video_session(peer_id, snap)
+            gate.authorize_approved_video_session_async(peer_id, snap, preempt_wait)
+                .await
                 .map_err(|d| d.message().to_string())
         }
         Err(denial) => Err(denial.message().to_string()),

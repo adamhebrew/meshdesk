@@ -26,9 +26,10 @@ use meshdesk_proto::{
 };
 use meshdesk_transport::config::default_data_dir;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::datagram::CaptureWakeSignal;
+use super::session_guard::{PanicExitGuard, PipelineExitSignal};
 use super::video_sender::{OutgoingVideoFrame, spawn_video_sender_task};
 
 /// 输入注入线程接收的控制命令。
@@ -305,6 +306,7 @@ impl VideoPipeline {
         ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
         input_tx: Option<mpsc::SyncSender<InputCommand>>,
         capture_wake: Arc<CaptureWakeSignal>,
+        exit_signal: PipelineExitSignal,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_idr = Arc::new(AtomicBool::new(false));
@@ -347,10 +349,16 @@ impl VideoPipeline {
         let cap_static = Arc::clone(&static_streak_shared);
         let cap_enc_backend = Arc::clone(&active_encoder_backend);
         let cap_wake_sig = Arc::clone(&capture_wake);
+        let cap_exit_sig = exit_signal.clone();
 
         std::thread::Builder::new()
             .name("meshdesk-capture".to_string())
             .spawn(move || {
+                let _panic_guard = PanicExitGuard::new(
+                    Arc::clone(&cap_stop),
+                    cap_exit_sig.clone(),
+                    "被控端屏幕采集线程",
+                );
                 let _awake_guard = DisplayAwakeGuard::acquire();
                 let mut display_guard = DisplayModeGuard::new(default_data_dir());
                 let _ = attach_thread_to_active_input_desktop();
@@ -359,11 +367,13 @@ impl VideoPipeline {
                 let mut capturer = match ScreenCapturer::by_index(layout.monitor_index) {
                     Ok(c) => c,
                     Err(err) => {
+                        let reason = format!("被控端屏幕采集启动失败：{err}");
                         error!(%err, "failed to initialize screen capturer");
                         let _ = cap_ctrl_tx.try_send(ControlMessage::AuthFailed {
-                            reason: format!("被控端屏幕采集启动失败：{err}"),
+                            reason: reason.clone(),
                         });
                         cap_stop.store(true, Ordering::Relaxed);
+                        cap_exit_sig.notify_fatal(reason);
                         return;
                     }
                 };
@@ -599,6 +609,12 @@ impl VideoPipeline {
                                 f.height.min(u16::MAX as usize) as u16,
                             );
                             if last_frame_dims.is_none() {
+                                debug!(
+                                    width = f.width,
+                                    height = f.height,
+                                    monitor = cur_mon,
+                                    "hop1: captured first screen frame"
+                                );
                                 let prev_reported = cap_dims_shared.lock().ok().map(|d| *d);
                                 if prev_reported != Some(cap_u16) {
                                     if let Ok(mut d) = cap_dims_shared.lock() {
@@ -731,56 +747,58 @@ impl VideoPipeline {
         let enc_fps = Arc::clone(&cur_fps_shared);
         let enc_static = Arc::clone(&static_streak_shared);
         let enc_backend_shared = Arc::clone(&active_encoder_backend);
+        let enc_exit_sig = exit_signal.clone();
 
         std::thread::Builder::new()
             .name("meshdesk-encode".to_string())
             .spawn(move || {
+                let _panic_guard = PanicExitGuard::new(Arc::clone(&enc_stop), enc_exit_sig.clone(), "被控端视频编码线程");
+                let available_modes: Vec<RemoteDisplayModeInfo> = list_usable_display_modes(layout.monitor_bounds)
+                    .into_iter()
+                    .map(|m| RemoteDisplayModeInfo {
+                        width: m.logical_width.min(u16::MAX as u32) as u16,
+                        height: m.logical_height.min(u16::MAX as u32) as u16,
+                        refresh_hz: (m.refresh_hz_x100 / 100).min(u16::MAX as u32) as u16,
+                        hidpi: m.is_hidpi,
+                    })
+                    .collect();
+                let send_enc_info = |w: u16, h: u16, fps: u8, backend: CodecBackendKind| {
+                    let _ = enc_ctrl_tx.try_send(ControlMessage::StreamInfo {
+                        width: w, height: h, fps, codec: "h264".to_string(),
+                        screen_width: layout.screen_width, screen_height: layout.screen_height,
+                        capture_width: layout.capture_width, capture_height: layout.capture_height,
+                        monitor_index: layout.monitor_index, monitor_count: layout.monitor_count,
+                        host_os: PlatformOs::current(),
+                        input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
+                        display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
+                        available_modes: available_modes.clone(),
+                        encoder_backend: backend.as_str().to_string(),
+                    });
+                };
                 let mut encoder = match create_video_encoder_with_preference(
-                    layout.max_width as usize,
-                    layout.bitrate_kbps,
-                    layout.fps,
-                    layout.color_space,
-                    layout.codec_backend,
+                    layout.max_width as usize, layout.bitrate_kbps, layout.fps, layout.color_space, layout.codec_backend,
                 ) {
                     Ok(e) => {
                         let kind = e.backend_kind();
                         enc_backend_shared.store(kind.to_u8(), Ordering::Relaxed);
                         info!(backend = kind.as_str(), "initialized host video encoder backend");
-                        let _ = enc_ctrl_tx.try_send(ControlMessage::StreamInfo {
-                            width: layout.enc_width,
-                            height: layout.enc_height,
-                            fps: layout.fps,
-                            codec: "h264".to_string(),
-                            screen_width: layout.screen_width,
-                            screen_height: layout.screen_height,
-                            capture_width: layout.capture_width,
-                            capture_height: layout.capture_height,
-                            monitor_index: layout.monitor_index,
-                            monitor_count: layout.monitor_count,
-                            host_os: PlatformOs::current(),
-                            input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
-                            display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
-                            available_modes: Vec::new(),
-                            encoder_backend: kind.as_str().to_string(),
-                        });
+                        send_enc_info(layout.enc_width, layout.enc_height, layout.fps, kind);
                         e
                     }
                     Err(err) => {
+                        let reason = format!("被控端 H.264 编码器初始化失败：{err}");
                         error!(%err, "failed to create H.264 encoder");
-                        let _ = enc_ctrl_tx.try_send(ControlMessage::AuthFailed {
-                            reason: format!("被控端 H.264 编码器初始化失败：{err}"),
-                        });
+                        let _ = enc_ctrl_tx.try_send(ControlMessage::AuthFailed { reason: reason.clone() });
                         enc_stop.store(true, Ordering::Relaxed);
+                        enc_exit_sig.notify_fatal(reason);
                         return;
                     }
                 };
-                let color_flag = if layout.color_space == ColorSpace::Bt709Full {
-                    FLAG_COLOR_BT709_FULL
-                } else {
-                    0
-                };
+                let color_flag = if layout.color_space == ColorSpace::Bt709Full { FLAG_COLOR_BT709_FULL } else { 0 };
                 let mut frame_id = 1u64;
                 let mut static_streak: u32 = 0;
+                let mut encode_error_streak: u32 = 0;
+                let mut last_reported_backend = encoder.backend_kind();
 
                 while !enc_stop.load(Ordering::Relaxed) {
                     let (do_reconf, do_max_w, target_br, target_fps, target_max_w) = {
@@ -807,33 +825,29 @@ impl VideoPipeline {
                         }
                     }
 
-                    let Some(captured) = enc_in.wait_take_timeout(Duration::from_millis(120)) else {
-                        continue;
-                    };
+                    let Some(captured) = enc_in.wait_take_timeout(Duration::from_millis(120)) else { continue; };
                     let need_idr = enc_idr.swap(false, Ordering::Relaxed);
-                    match encoder.encode_rgba_if_changed(
-                        &captured.rgba,
-                        captured.width,
-                        captured.height,
-                        need_idr,
-                    ) {
+                    match encoder.encode_rgba_if_changed(&captured.rgba, captured.width, captured.height, need_idr) {
                         Ok(Some(pkt)) if !pkt.data.is_empty() => {
+                            encode_error_streak = 0;
                             static_streak = 0;
                             enc_static.store(0, Ordering::Relaxed);
+                            let cur_backend = encoder.backend_kind();
+                            if cur_backend != last_reported_backend {
+                                last_reported_backend = cur_backend;
+                                enc_backend_shared.store(cur_backend.to_u8(), Ordering::Relaxed);
+                                warn!(backend = cur_backend.as_str(), "hop2: encoder backend switched at runtime");
+                                send_enc_info(pkt.width, pkt.height, enc_fps.load(Ordering::Relaxed), cur_backend);
+                            }
+                            if frame_id == 1 {
+                                debug!(width = pkt.width, height = pkt.height, bytes = pkt.data.len(), keyframe = pkt.keyframe, backend = cur_backend.as_str(), "hop2: encoded first H.264 frame");
+                            }
                             let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
                             let header = VideoFrameHeader {
-                                frame_id,
-                                pts_us: now_us(),
-                                width: pkt.width,
-                                height: pkt.height,
-                                codec: CODEC_H264,
-                                flags,
-                                payload_len: pkt.data.len() as u32,
+                                frame_id, pts_us: now_us(), width: pkt.width, height: pkt.height,
+                                codec: CODEC_H264, flags, payload_len: pkt.data.len() as u32,
                             };
-                            if enc_out.push_and_report_drop(OutgoingVideoFrame {
-                                header,
-                                payload: pkt.data,
-                            }) {
+                            if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: pkt.data }) {
                                 enc_idr.store(true, Ordering::Relaxed);
                             }
                             enc_notify.notify_one();
@@ -846,41 +860,32 @@ impl VideoPipeline {
                         Ok(None) => {
                             static_streak = static_streak.saturating_add(1);
                             enc_static.store(static_streak, Ordering::Relaxed);
-                            match encoder.encode_still_refinement_if_due(
-                                &captured.rgba,
-                                captured.width,
-                                captured.height,
-                                Instant::now(),
-                            ) {
+                            match encoder.encode_still_refinement_if_due(&captured.rgba, captured.width, captured.height, Instant::now()) {
                                 Ok(Some(pkt)) if !pkt.data.is_empty() => {
-                                    let flags =
-                                        (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
+                                    let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
                                     let header = VideoFrameHeader {
-                                        frame_id,
-                                        pts_us: now_us(),
-                                        width: pkt.width,
-                                        height: pkt.height,
-                                        codec: CODEC_H264,
-                                        flags,
-                                        payload_len: pkt.data.len() as u32,
+                                        frame_id, pts_us: now_us(), width: pkt.width, height: pkt.height,
+                                        codec: CODEC_H264, flags, payload_len: pkt.data.len() as u32,
                                     };
-                                    if enc_out.push_and_report_drop(OutgoingVideoFrame {
-                                        header,
-                                        payload: pkt.data,
-                                    }) {
+                                    if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: pkt.data }) {
                                         enc_idr.store(true, Ordering::Relaxed);
                                     }
                                     enc_notify.notify_one();
                                     frame_id += 1;
                                 }
                                 Ok(_) => {}
-                                Err(err) => {
-                                    warn!(%err, "still-frame refinement encode failed");
-                                }
+                                Err(err) => warn!(%err, "still-frame refinement encode failed"),
                             }
                         }
                         Err(err) => {
-                            warn!(%err, "H.264 encode failed");
+                            encode_error_streak = encode_error_streak.saturating_add(1);
+                            warn!(%err, streak = encode_error_streak, "H.264 encode failed");
+                            if encode_error_streak >= 5 {
+                                let reason = format!("被控端 H.264 编码连续失败：{err}");
+                                enc_stop.store(true, Ordering::Relaxed);
+                                enc_exit_sig.notify_fatal(reason);
+                                break;
+                            }
                         }
                     }
                 }
@@ -895,6 +900,7 @@ impl VideoPipeline {
             Arc::clone(&force_idr),
             outgoing_slot,
             outgoing_notify,
+            exit_signal,
         );
 
         Self {

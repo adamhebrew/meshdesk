@@ -12,6 +12,8 @@ use anyhow::Result;
 use tracing::warn;
 
 use crate::codec::{H264Decoder, H264EncodedPacket, H264Encoder};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::codec_fallback::{AutoFallbackDecoder, AutoFallbackEncoder};
 use crate::convert::ColorSpace;
 
 /// 支持的视频编解码后端类型。
@@ -237,68 +239,7 @@ impl VideoDecoderBackend for H264Decoder {
     }
 }
 
-/// 具备运行时零断流回退能力的解码器包装器：
-/// 硬解首帧建链或解码失败时原地切换至 `OpenH264Software` 并立即重解当前帧。
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-struct AutoFallbackDecoder {
-    primary: Option<Box<dyn VideoDecoderBackend>>,
-    fallback: Option<H264Decoder>,
-    hw_succeeded_once: bool,
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-impl AutoFallbackDecoder {
-    fn new(primary: Box<dyn VideoDecoderBackend>) -> Self {
-        Self {
-            primary: Some(primary),
-            fallback: None,
-            hw_succeeded_once: false,
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-impl VideoDecoderBackend for AutoFallbackDecoder {
-    fn backend_kind(&self) -> CodecBackendKind {
-        if let Some(p) = &self.primary {
-            p.backend_kind()
-        } else {
-            CodecBackendKind::OpenH264Software
-        }
-    }
-
-    fn decode_to_rgba_reuse(
-        &mut self,
-        frame_id: u64,
-        annex_b: &[u8],
-        color_space: ColorSpace,
-        out_rgba: &mut Vec<u8>,
-    ) -> Result<Option<(usize, usize)>> {
-        if let Some(p) = &mut self.primary {
-            match p.decode_to_rgba_reuse(frame_id, annex_b, color_space, out_rgba) {
-                Ok(Some(dims)) => {
-                    self.hw_succeeded_once = true;
-                    return Ok(Some(dims));
-                }
-                Ok(None) => return Ok(None),
-                Err(err) if !self.hw_succeeded_once => {
-                    warn!(%err, backend = p.backend_kind().as_str(), "hardware decoder failed on initial frame; switching to OpenH264");
-                    self.primary = None;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        if self.fallback.is_none() {
-            self.fallback = Some(H264Decoder::new()?);
-        }
-        self.fallback
-            .as_mut()
-            .expect("fallback initialized")
-            .decode_to_rgba_with_color_reuse(frame_id, annex_b, color_space, out_rgba)
-    }
-}
-
-/// 按当前平台与环境变量偏好创建实时 H.264 编码器（默认硬件优先、自动回退软编）。
+/// 按当前平台与环境变量偏好创建实时 H.264 编码器（默认硬件优先、运行期异常自动回退软编）。
 pub fn create_video_encoder(
     max_width: usize,
     bitrate_kbps: u32,
@@ -324,7 +265,16 @@ pub fn create_video_encoder_with_preference(
     #[cfg(target_os = "macos")]
     if pref != CodecBackendPreference::SoftwareOnly {
         match crate::codec_vt_enc::VtH264Encoder::with_settings(max_width, bitrate_kbps, fps) {
-            Ok(vt) => return Ok(Box::new(vt)),
+            Ok(vt) if pref == CodecBackendPreference::HardwareOnly => return Ok(Box::new(vt)),
+            Ok(vt) => {
+                return Ok(Box::new(AutoFallbackEncoder::new(
+                    Box::new(vt),
+                    max_width,
+                    bitrate_kbps,
+                    fps,
+                    color_space,
+                )));
+            }
             Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
             Err(err) => {
                 warn!(%err, "macOS VideoToolbox encoder unavailable; falling back to OpenH264");
@@ -339,7 +289,16 @@ pub fn create_video_encoder_with_preference(
             fps,
             color_space,
         ) {
-            Ok(mf) => return Ok(Box::new(mf)),
+            Ok(mf) if pref == CodecBackendPreference::HardwareOnly => return Ok(Box::new(mf)),
+            Ok(mf) => {
+                return Ok(Box::new(AutoFallbackEncoder::new(
+                    Box::new(mf),
+                    max_width,
+                    bitrate_kbps,
+                    fps,
+                    color_space,
+                )));
+            }
             Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
             Err(err) => {
                 warn!(%err, "Windows Media Foundation HW encoder unavailable; falling back to OpenH264");

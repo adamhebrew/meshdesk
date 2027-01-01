@@ -1,5 +1,6 @@
 mod access_gate;
 mod datagram;
+mod session_guard;
 pub mod ui_bridge;
 mod video_pipeline;
 mod video_sender;
@@ -42,6 +43,10 @@ use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
 
 use self::access_gate::{AccessDenial, AccessGate, VideoSessionPermit};
+use self::session_guard::{
+    DEFAULT_CONTROL_IDLE_TIMEOUT, PipelineExitWatcher, SessionTermination, pipeline_exit_channel,
+    wait_control_or_terminate,
+};
 use self::video_pipeline::{InputCommand, VideoPipeline, VideoPipelineParams};
 
 /// 本机被控端服务运行参数（支持通过桌面控制台实时热更新）。
@@ -281,63 +286,42 @@ impl ProtocolHandler for SessionHandler {
         let clipboard_state = ClipboardState::shared();
         let mut clipboard_enabled = false;
         let mut clipboard_started = false;
-        let mut _video_permit: Option<VideoSessionPermit> = None;
+        let mut video_permit: Option<VideoSessionPermit> = None;
+        let mut preempt_notify: Option<Arc<tokio::sync::Notify>> = None;
+        let mut pipeline_exit: Option<PipelineExitWatcher> = None;
         let mut pipeline: Option<VideoPipeline> = None;
         let mut input_tx: Option<mpsc::SyncSender<InputCommand>> = None;
         let mut datagram_task: Option<tokio::task::JoinHandle<()>> = None;
         let kick_notify = Arc::new(tokio::sync::Notify::new());
         let mut rejected = false;
+        let mut termination: Option<SessionTermination> = None;
 
         loop {
-            let read_res = tokio::select! {
-                _ = kick_notify.notified() => { info!(%peer_id, "host user disconnected active session"); break; }
-                r = read_control_frame(protocol, &mut recv) => r,
-            };
-            let msg = match read_res {
-                Ok(Some(m)) => m,
-                Ok(None) => { info!(%peer_id, "control stream closed by remote peer"); break; }
-                Err(err) => { warn!(%peer_id, %err, "control stream read error"); break; }
+            let closed_fut = async { connection.closed().await.to_string() };
+            let msg = match wait_control_or_terminate(
+                read_control_frame(protocol, &mut recv), closed_fut, kick_notify.as_ref(),
+                preempt_notify.as_deref(), pipeline_exit.as_mut(), DEFAULT_CONTROL_IDLE_TIMEOUT,
+            ).await {
+                Ok(m) => m,
+                Err(term) => { info!(%peer_id, ?term, "host session loop terminating"); termination = Some(term); break; }
             };
 
             let path = inspect_active_path(&connection);
             if path.kind != last_kind {
-                info!(
-                    %peer_id,
-                    from = %last_kind,
-                    to = %path.kind,
-                    detail = %path,
-                    "transport path changed"
-                );
-                if path.kind == ActivePathKind::Direct {
-                    info!(%peer_id, "hole punch succeeded: video/control now flow DIRECT P2P");
-                }
+                info!(%peer_id, from = %last_kind, to = %path.kind, detail = %path, "transport path changed");
+                if path.kind == ActivePathKind::Direct { info!(%peer_id, "hole punch succeeded: video/control now flow DIRECT P2P"); }
                 last_kind = path.kind;
             }
 
             match msg {
-                ControlMessage::Ping {
-                    seq,
-                    sent_at_us,
-                    payload,
-                } => {
+                ControlMessage::Ping { seq, sent_at_us, payload } => {
                     if let Err(denial) = self.gate.check_peer(peer_id) {
                         warn!(%peer_id, reason = denial.message(), "rejected Ping from unauthorized peer");
-                        let _ = ctrl_tx
-                            .send(ControlMessage::AuthFailed {
-                                reason: denial.message().to_string(),
-                            })
-                            .await;
+                        let _ = ctrl_tx.send(ControlMessage::AuthFailed { reason: denial.message().to_string() }).await;
                         rejected = true;
                         break;
                     }
-                    let _ = ctrl_tx
-                        .send(ControlMessage::Pong {
-                            seq,
-                            sent_at_us,
-                            payload,
-                            host_note: format!("host_path={path}"),
-                        })
-                        .await;
+                    let _ = ctrl_tx.send(ControlMessage::Pong { seq, sent_at_us, payload, host_note: format!("host_path={path}") }).await;
                 }
                 ControlMessage::StartStream {
                     max_width,
@@ -363,7 +347,8 @@ impl ProtocolHandler for SessionHandler {
                     };
                     let snap = permit.config.clone();
                     clipboard_enabled = snap.enable_clipboard;
-                    _video_permit = Some(permit);
+                    preempt_notify = Some(permit.preempt_notify());
+                    video_permit = Some(permit);
                     if let Some(b) = &self.ui_bridge {
                         b.register_active_session(peer_id.to_string(), ctrl_tx.clone(), Arc::clone(&kick_notify));
                     }
@@ -477,12 +462,15 @@ impl ProtocolHandler for SessionHandler {
                         datagram::spawn_input_injector_thread(layout.monitor_bounds, rx);
                     }
 
+                    let (exit_sig, exit_watch) = pipeline_exit_channel();
+                    pipeline_exit = Some(exit_watch);
                     pipeline = Some(VideoPipeline::start(
                         layout,
                         connection.clone(),
                         ctrl_tx.clone(),
                         input_tx.clone(),
                         capture_wake,
+                        exit_sig,
                     ));
                 }
                 ControlMessage::StreamFeedback {
@@ -574,14 +562,23 @@ impl ProtocolHandler for SessionHandler {
         if let Some(b) = &self.ui_bridge { b.unregister_active_session(&peer_id.to_string()); }
         clipboard_stop.store(true, Ordering::Relaxed);
         if let Some(dt) = datagram_task.take() { dt.abort(); }
+        let should_flush = rejected || termination.as_ref().is_some_and(SessionTermination::should_wait_flush);
+        if let Some(reason) = termination.as_ref().and_then(SessionTermination::client_notice) {
+            let _ = ctrl_tx.try_send(ControlMessage::AuthFailed { reason });
+        }
+        // 优先终止管线并立即释放并发会话锁，确保快速重连/同端抢占在 < 50ms 内拿到槽位
         drop(pipeline);
+        drop(video_permit);
         drop(input_tx);
         drop(ctrl_tx);
-        let _ = send_task.await;
-        if rejected {
-            let _ = tokio::time::timeout(Duration::from_millis(500), connection.closed()).await;
+        let _ = tokio::time::timeout(Duration::from_millis(300), send_task).await;
+        if should_flush {
+            let _ = tokio::time::timeout(Duration::from_millis(250), connection.closed()).await;
         }
-        info!(%peer_id, "host session ended");
+        if connection.close_reason().is_none() {
+            connection.close(0u32.into(), b"host session ended");
+        }
+        info!(%peer_id, ?termination, "host session ended");
         Ok(())
     }
 }
