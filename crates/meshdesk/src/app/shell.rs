@@ -34,7 +34,7 @@ pub struct MeshDeskShell {
     pub(super) console: ConsoleState,
     pub(super) tasks: ConsoleTaskCoordinator,
     pub(super) workspace: WorkspaceState,
-    sessions: SessionManager,
+    pub(super) sessions: SessionManager,
     pub(super) presenters: HashMap<SessionId, VideoTexturePresenter>,
     input_trackers: HashMap<SessionId, ViewportInputTracker>,
     chat_drafts: HashMap<SessionId, String>,
@@ -344,6 +344,7 @@ impl eframe::App for MeshDeskShell {
                         }
                         self.sessions.recycle_frame(frame);
                     }
+                    self.sync_active_remote_viewport(ctx, ui.available_size(), sid);
                     if let (Some(sess), Some(pres)) =
                         (self.workspace.remotes.get(&sid), self.presenters.get(&sid))
                     {

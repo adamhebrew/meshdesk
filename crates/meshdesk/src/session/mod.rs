@@ -2,4 +2,5 @@
 
 mod aux_workers;
 pub mod manager;
+mod viewport_sync;
 mod worker;

@@ -52,6 +52,17 @@ impl WorkspaceState {
                     s.scale_mode = m;
                 }
             }
+            UiAction::ToggleSessionMatchHostDisplay(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.match_host_display = !s.match_host_display;
+                }
+            }
+            UiAction::RestoreSessionHostDisplay(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.match_host_display = false;
+                    effects.push(StateEffect::RestoreHostDisplay(id));
+                }
+            }
             UiAction::ToggleSessionKeymap(id) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.keymap_mode = match s.keymap_mode {

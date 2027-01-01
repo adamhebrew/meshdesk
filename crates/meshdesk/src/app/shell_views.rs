@@ -7,6 +7,7 @@ use eframe::egui;
 use crate::console_tasks::{ProbeOutcome, RelayProbeState};
 use crate::state::actions::UiAction;
 use crate::state::home::SettingsSection;
+use crate::state::session::SessionId;
 use crate::state::tabs::TabId;
 use crate::ui::home_devices::{
     DeviceCardItem, HomeDeviceCommand, PeerProbeView, render_home_devices,
@@ -24,6 +25,19 @@ const INFO_TOAST_TTL: Duration = Duration::from_millis(3500);
 const ERROR_TOAST_TTL: Duration = Duration::from_millis(7000);
 
 impl MeshDeskShell {
+    /// 动态视口同步：按当前远控区域逻辑尺寸与 DPI 防抖下发 `SetViewport`，不触发无条件重绘。
+    pub(super) fn sync_active_remote_viewport(&mut self, ctx: &egui::Context, avail: egui::Vec2, sid: SessionId) {
+        let Some(sess) = self.workspace.remotes.get(&sid) else { return; };
+        let lw = avail.x.round().clamp(0.0, u16::MAX as f32) as u16;
+        let lh = avail.y.round().clamp(0.0, u16::MAX as f32) as u16;
+        let scale_x100 = (ctx.pixels_per_point() * 100.0).round().clamp(50.0, 500.0) as u16;
+        if let Some(wait) = self.sessions.sync_viewport(
+            sid, lw, lh, scale_x100, sess.quality, sess.scale_mode, sess.match_host_display,
+        ) {
+            ctx.request_repaint_after(wait);
+        }
+    }
+
     /// 同步通知变更时间戳，确保每次新通知都能按 TTL 自动消隐。
     pub(super) fn sync_notice_timer(&mut self) {
         let cur = self

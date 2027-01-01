@@ -247,6 +247,11 @@ fn render_popover(
                     ui.label(format!("实际编码：{} × {}", t.encode_width, t.encode_height));
                     ui.label(format!("实时帧率：{} fps · 码率 {} kbps", t.decoded_fps, t.bitrate_kbps));
                     ui.label(format!(
+                        "解码耗时：{:.2} ms · 累计丢帧：{}",
+                        t.decode_us as f32 / 1000.0,
+                        t.dropped_frames
+                    ));
+                    ui.label(format!(
                         "色彩空间：{}",
                         if t.bt709_full { "BT.709 Full-Range" } else { "BT.601 Studio" }
                     ));
@@ -295,6 +300,23 @@ fn render_popover(
                         {
                             actions
                                 .push(UiAction::SetSessionScaleMode(sid, ViewportScaleMode::Original));
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(session.match_host_display, "匹配被控分辨率")
+                            .on_hover_text("按当前窗口比例动态匹配被控端显示器分辨率")
+                            .clicked()
+                        {
+                            actions.push(UiAction::ToggleSessionMatchHostDisplay(sid));
+                        }
+                        if ui
+                            .button("恢复原分辨率")
+                            .on_hover_text("立即恢复被控端显示器原始分辨率")
+                            .clicked()
+                        {
+                            actions.push(UiAction::RestoreSessionHostDisplay(sid));
                         }
                     });
                 }

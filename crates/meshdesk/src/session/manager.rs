@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
 use iroh::{Endpoint, EndpointAddr};
 use meshdesk_media::freshness::FreshnessSlot;
@@ -13,8 +14,9 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::console_tasks::RepaintHook;
 use crate::render::frame_pool::{FrameBufferPool, RgbaFrame};
 use crate::state::actions::StateEffect;
-use crate::state::session::{SessionId, SessionTelemetry};
+use crate::state::session::{QualityPreset, SessionId, SessionTelemetry, ViewportScaleMode};
 
+use super::viewport_sync::{ViewportPoll, ViewportSyncTracker};
 use super::worker::{RemoteWorkerConfig, spawn_remote_worker};
 
 /// 后台会话推送给主 UI 线程的轻量状态事件（严格事件驱动，不携带大帧像素）。
@@ -60,6 +62,7 @@ struct ActiveRemoteHandle {
     prio_tx: tokio_mpsc::Sender<ControlMessage>,
     ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
     latest_frame: Arc<FreshnessSlot<RgbaFrame>>,
+    viewport_sync: ViewportSyncTracker,
 }
 
 /// 统一管理所有打开中的远控会话，共享唯一 `iroh::Endpoint` 与全局 `FrameBufferPool`。
@@ -137,6 +140,7 @@ impl SessionManager {
                 prio_tx,
                 ctrl_tx,
                 latest_frame,
+                viewport_sync: ViewportSyncTracker::default(),
             },
         );
     }
@@ -155,6 +159,44 @@ impl SessionManager {
     pub fn send_input(&self, session_id: SessionId, event: InputEvent) {
         if let Some(h) = self.actives.get(&session_id) {
             let _ = h.ctrl_tx.try_send(ControlMessage::Input(event));
+        }
+    }
+
+    /// 按当前视口逻辑尺寸、DPI 与画质/缩放模式执行防抖动态 `SetViewport` 同步；
+    /// 若仍在防抖窗口内则返回剩余等待时长供 UI 安排单次事件驱动唤醒。
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_viewport(
+        &mut self,
+        session_id: SessionId,
+        logical_w: u16,
+        logical_h: u16,
+        scale_x100: u16,
+        quality: QualityPreset,
+        scale_mode: ViewportScaleMode,
+        match_host_display: bool,
+    ) -> Option<Duration> {
+        let h = self.actives.get_mut(&session_id)?;
+        match h.viewport_sync.poll(
+            logical_w,
+            logical_h,
+            scale_x100,
+            quality,
+            scale_mode,
+            match_host_display,
+            Instant::now(),
+        ) {
+            ViewportPoll::Send(sig) => {
+                let _ = h.prio_tx.try_send(ControlMessage::SetViewport {
+                    logical_width: sig.logical_w,
+                    logical_height: sig.logical_h,
+                    scale_factor_x100: sig.scale_x100,
+                    encode_max_width: sig.encode_max_width,
+                    request_host_mode_match: sig.match_host_display,
+                });
+                None
+            }
+            ViewportPoll::Wait(wait) => Some(wait),
+            ViewportPoll::Noop => None,
         }
     }
 
@@ -187,11 +229,13 @@ impl SessionManager {
                 max_width,
             } => {
                 if let Some(h) = self.actives.get(session_id) {
+                    // Crisp (max_width == 0) 显式发送 3840 解除被控端编码宽度上限，兼容旧版被控端
+                    let effective_w = if *max_width == 0 { 3840 } else { *max_width };
                     let _ = h.prio_tx.try_send(ControlMessage::SetViewport {
                         logical_width: 0,
                         logical_height: 0,
                         scale_factor_x100: 100,
-                        encode_max_width: *max_width,
+                        encode_max_width: effective_w,
                         request_host_mode_match: false,
                     });
                 }
@@ -214,6 +258,12 @@ impl SessionManager {
                     let _ = h.prio_tx.try_send(ControlMessage::SwitchMonitor {
                         monitor_index: *monitor_index,
                     });
+                }
+            }
+            StateEffect::RestoreHostDisplay(id) => {
+                if let Some(h) = self.actives.get_mut(id) {
+                    h.viewport_sync.reset();
+                    let _ = h.prio_tx.try_send(ControlMessage::RestoreHostDisplay);
                 }
             }
             StateEffect::SendKeyframeRequest(id) => {
