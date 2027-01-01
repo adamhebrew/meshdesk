@@ -2,6 +2,7 @@
 
 pub mod shell;
 mod shell_files;
+mod shell_host;
 mod shell_views;
 
 use std::path::PathBuf;
@@ -15,7 +16,7 @@ use tokio::runtime::Handle;
 use tracing::{info, warn};
 
 use crate::console_state::ConsoleState;
-use crate::host_service::HostRuntimeConfig;
+use crate::host_service::{HostRuntimeConfig, HostUiBridge};
 
 use self::shell::MeshDeskShell;
 
@@ -24,6 +25,7 @@ pub struct DesktopUiInit {
     pub rt_handle: Handle,
     pub endpoint: Endpoint,
     pub host_cfg: Arc<RwLock<HostRuntimeConfig>>,
+    pub host_bridge: Option<HostUiBridge>,
     pub app_cfg: AppConfig,
     pub config_path: PathBuf,
     pub active_relay_url: Option<RelayUrl>,
@@ -69,6 +71,7 @@ pub fn run_single_window_shell(init: DesktopUiInit) -> Result<()> {
                 console,
                 init.endpoint,
                 init.rt_handle,
+                init.host_bridge,
             );
             if let Some((target, view_only)) = init.initial_session {
                 app.open_initial_session(target, view_only);

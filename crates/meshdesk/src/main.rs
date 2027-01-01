@@ -42,7 +42,7 @@ use tracing::{info, warn};
 
 use crate::app::{DesktopUiInit, run_single_window_shell};
 use crate::cli_modes::{run_check_relay_from_config, run_diagnostic_mode, run_file_transfer_mode};
-use crate::host_service::{print_host_banner, spawn_host_router};
+use crate::host_service::{HostUiBridge, print_host_banner, spawn_host_router, spawn_host_router_with_bridge};
 use crate::runtime_config::{CliOverrides, resolve_runtime};
 
 /// meshdesk 统一原生 C/S 远控应用（Windows / macOS Apple Silicon）
@@ -407,29 +407,22 @@ fn main() -> Result<()> {
         .or(resolved.session.peer_id)
         .map(|target| (target, resolved.session.view_only));
 
+    let host_bridge = host_enabled.then(HostUiBridge::new);
     let (endpoint, router, shared_host_cfg) = rt.block_on(async {
         let alpns = if host_enabled { host_alpns() } else { vec![] };
         let transport_cfg = TransportConfig {
-            key_path: Some(key_path.clone()),
-            relay_url: relay_url.clone(),
-            relay_ca_cert: relay_ca_cert.clone(),
-            enable_n0_discovery: enable_n0,
-            alpns,
+            key_path: Some(key_path.clone()), relay_url: relay_url.clone(),
+            relay_ca_cert: relay_ca_cert.clone(), enable_n0_discovery: enable_n0, alpns,
         };
         let endpoint = bind_endpoint(&transport_cfg).await?;
-        if tokio::time::timeout(Duration::from_secs(6), endpoint.online())
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout(Duration::from_secs(6), endpoint.online()).await.is_err() {
             warn!("endpoint.online() timed out after 6s; opening desktop shell anyway");
         }
         let shared_host_cfg = Arc::new(RwLock::new(host_cfg.clone()));
         let router = if host_enabled {
             print_host_banner(&endpoint, relay_url.as_ref(), &host_cfg, "HOST+GUI");
-            Some(spawn_host_router(endpoint.clone(), Arc::clone(&shared_host_cfg)))
-        } else {
-            None
-        };
+            Some(spawn_host_router_with_bridge(endpoint.clone(), Arc::clone(&shared_host_cfg), host_bridge.clone()))
+        } else { None };
         anyhow::Ok((endpoint, router, shared_host_cfg))
     })?;
 
@@ -437,6 +430,7 @@ fn main() -> Result<()> {
         rt_handle: rt.handle().clone(),
         endpoint,
         host_cfg: shared_host_cfg,
+        host_bridge,
         app_cfg: file_cfg,
         config_path,
         active_relay_url: relay_url,

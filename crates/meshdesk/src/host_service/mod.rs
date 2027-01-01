@@ -1,7 +1,9 @@
 mod access_gate;
 mod datagram;
+pub mod ui_bridge;
 mod video_pipeline;
 mod video_sender;
+pub use self::ui_bridge::{HostApprovalDecision, HostUiBridge, HostUiEvent};
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -61,18 +63,16 @@ pub struct HostRuntimeConfig {
 
 /// 在给定 `iroh::Endpoint` 上挂载全套被控服务（桌面视频/控制 + 独立文件传输 + 独立实时音频）。
 pub fn spawn_host_router(endpoint: Endpoint, cfg: Arc<RwLock<HostRuntimeConfig>>) -> Router {
+    spawn_host_router_with_bridge(endpoint, cfg, None)
+}
+
+/// 挂载全套被控服务并附带桌面 UI 审批与双向聊天桥接。
+pub fn spawn_host_router_with_bridge(endpoint: Endpoint, cfg: Arc<RwLock<HostRuntimeConfig>>, ui_bridge: Option<HostUiBridge>) -> Router {
     let gate = AccessGate::new(cfg);
-    let session_v2 = SessionHandler {
-        gate: gate.clone(),
-        protocol: ControlProtocol::V2Binary,
-    };
-    let session_v1 = SessionHandler {
-        gate: gate.clone(),
-        protocol: ControlProtocol::V1Json,
-    };
+    let session_v2 = SessionHandler { gate: gate.clone(), protocol: ControlProtocol::V2Binary, ui_bridge: ui_bridge.clone() };
+    let session_v1 = SessionHandler { gate: gate.clone(), protocol: ControlProtocol::V1Json, ui_bridge };
     let file_handler = FileTransferHandler { gate: gate.clone() };
     let audio_handler = AudioHandler { gate };
-
     Router::builder(endpoint)
         .accept(ALPN_V2, session_v2)
         .accept(ALPN, session_v1.clone())
@@ -249,6 +249,7 @@ async fn collect_shared_files(
 struct SessionHandler {
     gate: AccessGate,
     protocol: ControlProtocol,
+    ui_bridge: Option<HostUiBridge>,
 }
 
 impl ProtocolHandler for SessionHandler {
@@ -284,19 +285,18 @@ impl ProtocolHandler for SessionHandler {
         let mut pipeline: Option<VideoPipeline> = None;
         let mut input_tx: Option<mpsc::SyncSender<InputCommand>> = None;
         let mut datagram_task: Option<tokio::task::JoinHandle<()>> = None;
+        let kick_notify = Arc::new(tokio::sync::Notify::new());
         let mut rejected = false;
 
         loop {
-            let msg = match read_control_frame(protocol, &mut recv).await {
+            let read_res = tokio::select! {
+                _ = kick_notify.notified() => { info!(%peer_id, "host user disconnected active session"); break; }
+                r = read_control_frame(protocol, &mut recv) => r,
+            };
+            let msg = match read_res {
                 Ok(Some(m)) => m,
-                Ok(None) => {
-                    info!(%peer_id, "control stream closed by remote peer");
-                    break;
-                }
-                Err(err) => {
-                    warn!(%peer_id, %err, "control stream read error");
-                    break;
-                }
+                Ok(None) => { info!(%peer_id, "control stream closed by remote peer"); break; }
+                Err(err) => { warn!(%peer_id, %err, "control stream read error"); break; }
             };
 
             let path = inspect_active_path(&connection);
@@ -352,18 +352,11 @@ impl ProtocolHandler for SessionHandler {
                         continue;
                     }
 
-                    let permit = match self
-                        .gate
-                        .authorize_video_session(peer_id, access_token.as_deref())
-                    {
+                    let permit = match ui_bridge::authorize_or_prompt_video_session(&self.gate, self.ui_bridge.as_ref(), peer_id, access_token.as_deref()).await {
                         Ok(p) => p,
-                        Err(denial) => {
-                            warn!(%peer_id, reason = denial.message(), "rejected StartStream");
-                            let _ = ctrl_tx
-                                .send(ControlMessage::AuthFailed {
-                                    reason: denial.message().to_string(),
-                                })
-                                .await;
+                        Err(reason) => {
+                            warn!(%peer_id, %reason, "rejected StartStream");
+                            let _ = ctrl_tx.send(ControlMessage::AuthFailed { reason }).await;
                             rejected = true;
                             break;
                         }
@@ -371,6 +364,9 @@ impl ProtocolHandler for SessionHandler {
                     let snap = permit.config.clone();
                     clipboard_enabled = snap.enable_clipboard;
                     _video_permit = Some(permit);
+                    if let Some(b) = &self.ui_bridge {
+                        b.register_active_session(peer_id.to_string(), ctrl_tx.clone(), Arc::clone(&kick_notify));
+                    }
 
                     if snap.enable_clipboard && !clipboard_started {
                         clipboard_started = true;
@@ -559,30 +555,25 @@ impl ProtocolHandler for SessionHandler {
                 ControlMessage::ChatText { text } => {
                     if pipeline.is_some() && !text.trim().is_empty() && text.len() <= MAX_CHAT_BYTES {
                         info!(%peer_id, len = text.len(), "received session chat text from peer");
+                        if let Some(b) = &self.ui_bridge { b.notify_chat_received(peer_id.to_string(), text); }
                     }
                 }
                 ControlMessage::Input(ev) => {
-                    if let Some(active) = &pipeline
-                        && let Some(tx) = &input_tx
-                    {
+                    if let Some(active) = &pipeline && let Some(tx) = &input_tx {
                         meshdesk_media::power::wake_display_throttled(5000);
                         active.notify_input_activity();
                         let _ = tx.try_send(InputCommand::Event(ev));
                     }
                 }
-                ControlMessage::Pong { .. }
-                | ControlMessage::StreamInfo { .. }
-                | ControlMessage::AuthFailed { .. }
-                | ControlMessage::HostStatus { .. } => {
+                ControlMessage::Pong { .. } | ControlMessage::StreamInfo { .. } | ControlMessage::AuthFailed { .. } | ControlMessage::HostStatus { .. } => {
                     debug!(%peer_id, "ignoring client-bound message on host");
                 }
             }
         }
 
+        if let Some(b) = &self.ui_bridge { b.unregister_active_session(&peer_id.to_string()); }
         clipboard_stop.store(true, Ordering::Relaxed);
-        if let Some(dt) = datagram_task.take() {
-            dt.abort();
-        }
+        if let Some(dt) = datagram_task.take() { dt.abort(); }
         drop(pipeline);
         drop(input_tx);
         drop(ctrl_tx);

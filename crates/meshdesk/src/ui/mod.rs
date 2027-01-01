@@ -4,6 +4,7 @@
 pub mod file_transfer_view;
 pub mod home_devices;
 pub mod home_identity;
+pub mod host_session_panel;
 #[cfg(test)]
 mod layout_tests;
 pub mod modals;

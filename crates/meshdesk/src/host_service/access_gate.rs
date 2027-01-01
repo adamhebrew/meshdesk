@@ -212,6 +212,27 @@ impl AccessGate {
         })
     }
 
+    /// 已通过本机交互式弹窗人工批准的视频会话：校验白名单并占用 1 路并发视频槽位。
+    pub fn authorize_approved_video_session(
+        &self,
+        peer_id: EndpointId,
+        mut snap: HostRuntimeConfig,
+    ) -> Result<VideoSessionPermit, AccessDenial> {
+        let _ = self.check_peer(peer_id)?;
+        let permit = Arc::clone(&self.video_sem)
+            .try_acquire_owned()
+            .map_err(|_| {
+                AccessDenial::ConcurrencyLimitReached(
+                    "被控端已有活跃远控会话（已限制最大并发为 1 以保护 CPU 与内存）",
+                )
+            })?;
+        snap.access_token = None;
+        Ok(VideoSessionPermit {
+            config: snap,
+            _permit: permit,
+        })
+    }
+
     /// 校验文件传输权限；上传请求（`is_push = true`）额外占用 1 路上传并发槽位。
     pub fn authorize_file_op(
         &self,

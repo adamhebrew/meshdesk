@@ -11,6 +11,7 @@ use tokio::runtime::Handle as TokioHandle;
 
 use crate::console_state::ConsoleState;
 use crate::console_tasks::{ConsoleTaskCoordinator, RepaintHook};
+use crate::host_service::HostUiBridge;
 use crate::remote_client::IrohRemoteClient;
 use crate::render::texture_presenter::VideoTexturePresenter;
 use crate::session::manager::{SessionEvent, SessionLaunchParams, SessionManager};
@@ -27,6 +28,8 @@ use crate::ui::settings_view::SettingsCommand;
 use crate::ui::tab_bar::render_tab_bar;
 use crate::ui::viewport_input::ViewportInputTracker;
 
+use super::shell_host::IncomingHostSessionUi;
+
 /// 单窗口多标签客户端主应用壳层。
 pub struct MeshDeskShell {
     pub(super) local_peer_id: String,
@@ -35,6 +38,8 @@ pub struct MeshDeskShell {
     pub(super) tasks: ConsoleTaskCoordinator,
     pub(super) workspace: WorkspaceState,
     pub(super) sessions: SessionManager,
+    pub(super) host_bridge: Option<HostUiBridge>,
+    pub(super) incoming_session: Option<IncomingHostSessionUi>,
     pub(super) presenters: HashMap<SessionId, VideoTexturePresenter>,
     input_trackers: HashMap<SessionId, ViewportInputTracker>,
     chat_drafts: HashMap<SessionId, String>,
@@ -53,28 +58,20 @@ impl MeshDeskShell {
         console: ConsoleState,
         endpoint: Endpoint,
         rt_handle: TokioHandle,
+        host_bridge: Option<HostUiBridge>,
     ) -> Self {
         let repaint_ctx = cc.egui_ctx.clone();
         let repaint_hook: RepaintHook = Arc::new(move || repaint_ctx.request_repaint());
+        if let Some(b) = &host_bridge { b.set_repaint_hook(Arc::clone(&repaint_hook)); }
         let remote_client = Arc::new(IrohRemoteClient::new(endpoint.clone()));
         let tasks = ConsoleTaskCoordinator::new(rt_handle.clone(), remote_client);
         tasks.refresh_autostart_async(Some(Arc::clone(&repaint_hook)));
         let sessions = SessionManager::new(endpoint, rt_handle, Arc::clone(&repaint_hook));
-
         Self {
-            local_peer_id,
-            local_ticket,
-            console,
-            tasks,
-            workspace: WorkspaceState::new(),
-            sessions,
-            presenters: HashMap::new(),
-            input_trackers: HashMap::new(),
-            chat_drafts: HashMap::new(),
-            notice_shown_at: None,
-            last_notice_key: None,
-            allow_peer_input: String::new(),
-            ca_pem_input: String::new(),
+            local_peer_id, local_ticket, console, tasks, workspace: WorkspaceState::new(),
+            sessions, host_bridge, incoming_session: None, presenters: HashMap::new(),
+            input_trackers: HashMap::new(), chat_drafts: HashMap::new(), notice_shown_at: None,
+            last_notice_key: None, allow_peer_input: String::new(), ca_pem_input: String::new(),
             repaint_hook,
         }
     }
@@ -89,6 +86,7 @@ impl MeshDeskShell {
     }
 
     fn drain_background_events(&mut self) {
+        self.drain_host_events();
         self.drain_file_events();
         let report = self.tasks.drain();
         for (message, is_error) in report.notices {
@@ -185,10 +183,11 @@ impl MeshDeskShell {
                     self.sessions.execute_effect(&eff);
                 }
                 StateEffect::CloseSession(id) => {
-                    self.presenters.remove(id);
-                    self.input_trackers.remove(id);
-                    self.chat_drafts.remove(id);
+                    self.presenters.remove(id); self.input_trackers.remove(id); self.chat_drafts.remove(id);
                     self.sessions.execute_effect(&eff);
+                }
+                StateEffect::ResolveIncomingApproval { request_id, accepted, allow_input, allow_audio, allow_file_transfer, allow_clipboard } => {
+                    self.resolve_incoming_approval(*request_id, *accepted, *allow_input, *allow_audio, *allow_file_transfer, *allow_clipboard);
                 }
                 _ => self.sessions.execute_effect(&eff),
             }
@@ -377,8 +376,8 @@ impl eframe::App for MeshDeskShell {
                 TabId::Files(sid) => self.render_files_tab(ctx, ui, theme, sid),
             });
 
+        self.render_host_session_overlay(ctx, theme);
         self.render_notice_toast(ctx, theme, &mut actions);
-
         if let Some(prompt) = self.workspace.home.incoming_prompt.as_mut() {
             render_incoming_approval_modal(ctx, prompt, theme, &mut actions);
         }
