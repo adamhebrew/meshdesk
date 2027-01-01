@@ -264,24 +264,13 @@ impl AccessGate {
     }
 
     /// 同步校验视频会话接入权限并占用 1 路并发视频槽位（不等待同端抢占）。
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn authorize_video_session(&self, peer_id: EndpointId, provided_token: Option<&str>) -> Result<VideoSessionPermit, AccessDenial> {
         let snap = self.check_peer(peer_id)?;
         self.verify_token_with_rate_limit(peer_id, snap.access_token.as_deref().map(String::as_str), provided_token)?;
         let permit = Arc::clone(&self.video_sem).try_acquire_owned().map_err(|_| {
             AccessDenial::ConcurrencyLimitReached("被控端已有活跃远控会话（已限制最大并发为 1 以保护 CPU 与内存）")
         })?;
-        Ok(self.register_video_permit(peer_id, snap, permit))
-    }
-
-    /// 已通过本机交互式弹窗人工批准的视频会话（同步版本）。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn authorize_approved_video_session(&self, peer_id: EndpointId, mut snap: HostRuntimeConfig) -> Result<VideoSessionPermit, AccessDenial> {
-        let _ = self.check_peer(peer_id)?;
-        let permit = Arc::clone(&self.video_sem).try_acquire_owned().map_err(|_| {
-            AccessDenial::ConcurrencyLimitReached("被控端已有活跃远控会话（已限制最大并发为 1 以保护 CPU 与内存）")
-        })?;
-        snap.access_token = None;
         Ok(self.register_video_permit(peer_id, snap, permit))
     }
 
