@@ -319,14 +319,12 @@ pub enum ControlMessage {
         /// 被控端支持的显示/视口协商协议版本（0 = 静态 StartStream；1 = 动态编码分辨率；2 = 原生模式匹配与列表）
         #[serde(default)]
         display_protocol_version: u8,
-        /// 被控端当前活跃显示器支持的桌面分辨率列表（向后兼容，旧版默认为空）
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         available_modes: Vec<RemoteDisplayModeInfo>,
-        /// 被控端实际物理采图分辨率（HiDPI/Retina 下大于逻辑 screen_width/height；旧版默认 0 表示回退到逻辑宽高）
-        #[serde(default)]
-        capture_width: u16,
-        #[serde(default)]
-        capture_height: u16,
+        #[serde(default)] capture_width: u16,
+        #[serde(default)] capture_height: u16,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        encoder_backend: String,
     },
     /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
     StreamFeedback {
@@ -736,6 +734,7 @@ mod tests {
                 display_protocol_version,
                 capture_width,
                 capture_height,
+                encoder_backend,
                 ..
             } => {
                 assert_eq!(host_os, PlatformOs::Unknown);
@@ -743,6 +742,7 @@ mod tests {
                 assert_eq!(display_protocol_version, 0);
                 assert_eq!(capture_width, 0);
                 assert_eq!(capture_height, 0);
+                assert!(encoder_backend.is_empty());
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -770,6 +770,7 @@ mod tests {
             }],
             capture_width: 3024,
             capture_height: 1964,
+            encoder_backend: "macos-videotoolbox".to_string(),
         };
         let json = serde_json::to_vec(&orig).expect("serialize");
         let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");
@@ -781,6 +782,7 @@ mod tests {
                 available_modes,
                 capture_width,
                 capture_height,
+                encoder_backend,
                 ..
             } => {
                 assert_eq!(host_os, PlatformOs::Macos);
@@ -790,6 +792,7 @@ mod tests {
                 assert_eq!(available_modes[0].width, 1920);
                 assert_eq!(capture_width, 3024);
                 assert_eq!(capture_height, 1964);
+                assert_eq!(encoder_backend, "macos-videotoolbox");
             }
             other => panic!("unexpected message: {other:?}"),
         }

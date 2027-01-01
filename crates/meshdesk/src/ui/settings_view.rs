@@ -148,7 +148,7 @@ pub fn render_settings_view(
                                 );
                             }
                             SettingsSection::Display => {
-                                render_display_section(ui, draft);
+                                render_display_section(ui, draft, theme);
                             }
                             SettingsSection::Storage => {
                                 render_storage_section(ui, draft, commands);

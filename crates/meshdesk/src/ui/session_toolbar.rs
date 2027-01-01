@@ -250,6 +250,12 @@ fn render_popover(
                         "色彩空间：{}",
                         if t.bt709_full { "BT.709 Full-Range" } else { "BT.601 Studio" }
                     ));
+                    ui.label(format!("编码后端：{}", format_codec_backend(&t.encoder_backend)));
+                    ui.label(format!("解码后端：{}", format_codec_backend(&t.decoder_backend)));
+                    ui.label(format!(
+                        "GPU 上传：局部 {} · 全量 {} · 静止跳过 {}",
+                        t.partial_uploads, t.full_uploads, t.skipped_static_frames
+                    ));
                 }
                 ToolbarPopover::Display => {
                     ui.label(egui::RichText::new("画质与视图模式").strong());
@@ -330,4 +336,14 @@ fn render_popover(
             }
         });
     frame.response.hovered()
+}
+
+fn format_codec_backend(raw: &str) -> &str {
+    match raw {
+        "macos-videotoolbox" => "VideoToolbox 硬件",
+        "windows-media-foundation" => "Media Foundation 硬件",
+        "openh264-sw" => "OpenH264 软件",
+        "" => "等待握手 / 旧版被控端",
+        other => other,
+    }
 }

@@ -18,6 +18,7 @@ use iroh::{
 use meshdesk_media::{
     audio::{EncodedAudioPacket, spawn_audio_capture_thread},
     clipboard::ClipboardState,
+    codec_backend::CodecBackendPreference,
     display_mode::list_usable_display_modes,
 };
 use meshdesk_proto::{
@@ -55,6 +56,7 @@ pub struct HostRuntimeConfig {
     pub enable_audio: bool,
     pub default_monitor: usize,
     pub default_bitrate_kbps: u32,
+    pub codec_backend: Option<String>,
 }
 
 /// 在给定 `iroh::Endpoint` 上挂载全套被控服务（桌面视频/控制 + 独立文件传输 + 独立实时音频）。
@@ -405,6 +407,7 @@ impl ProtocolHandler for SessionHandler {
                         default_monitor: snap.default_monitor,
                         default_bitrate_kbps: snap.default_bitrate_kbps,
                         color_bt709_full,
+                        codec_backend: CodecBackendPreference::resolve(snap.codec_backend.as_deref()),
                     }) {
                         Ok(l) => l,
                         Err(err) => {
@@ -432,6 +435,7 @@ impl ProtocolHandler for SessionHandler {
                         fps = layout.fps,
                         bitrate_kbps = layout.bitrate_kbps,
                         color_space = ?layout.color_space,
+                        codec_pref = layout.codec_backend.as_str(),
                         "starting adaptive screen stream"
                     );
 
@@ -460,6 +464,7 @@ impl ProtocolHandler for SessionHandler {
                             input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
                             display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
                             available_modes,
+                            encoder_backend: String::new(),
                         })
                         .await;
 

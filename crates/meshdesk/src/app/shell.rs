@@ -157,6 +157,7 @@ impl MeshDeskShell {
                                 bitrate_kbps: d.client_bitrate_kbps,
                                 monitor_index: d.client_monitor,
                                 view_only: *view_only,
+                                codec_backend: Some(d.codec_backend.clone()),
                             },
                         );
                         self.presenters
@@ -335,11 +336,11 @@ impl eframe::App for MeshDeskShell {
                 }
                 TabId::Remote(sid) => {
                     if let Some(frame) = self.sessions.take_latest_frame(sid) {
-                        if let (Some(sess), Some(pres)) =
-                            (self.workspace.remotes.get(&sid), self.presenters.get_mut(&sid))
-                        {
-                            let tex_name = format!("meshdesk_remote_{}", sid.0);
-                            pres.present_if_newer(ctx, &tex_name, &frame, sess.scale_mode);
+                        if let (Some(sess), Some(pres)) = (self.workspace.remotes.get_mut(&sid), self.presenters.get_mut(&sid)) {
+                            pres.present_if_newer(ctx, &format!("meshdesk_remote_{}", sid.0), &frame, sess.scale_mode);
+                            let st = pres.upload_stats();
+                            (sess.telemetry.partial_uploads, sess.telemetry.full_uploads, sess.telemetry.skipped_static_frames) =
+                                (st.partial_uploads, st.full_uploads, st.skipped_static);
                         }
                         self.sessions.recycle_frame(frame);
                     }

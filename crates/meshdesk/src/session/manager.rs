@@ -49,6 +49,7 @@ pub struct SessionLaunchParams {
     pub bitrate_kbps: u32,
     pub monitor_index: usize,
     pub view_only: bool,
+    pub codec_backend: Option<String>,
 }
 
 struct ActiveRemoteHandle {

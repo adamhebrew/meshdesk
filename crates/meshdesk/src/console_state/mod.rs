@@ -156,6 +156,11 @@ impl ConsoleState {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| DEFAULT_KEY_FILE.to_string());
         self.draft.access_token_str = cfg.access_token.clone().unwrap_or_default();
+        self.draft.codec_backend = cfg
+            .codec_backend
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "auto".to_string());
 
         let h = &cfg.host;
         self.draft.host_enabled = h.enabled.unwrap_or(true);
@@ -229,11 +234,17 @@ impl ConsoleState {
             Some(PathBuf::from(if t.is_empty() { default } else { t }))
         };
 
+        let codec_backend = match self.draft.codec_backend.trim().to_ascii_lowercase().as_str() {
+            "hw" | "hardware" => Some("hw".to_string()),
+            "sw" | "software" => Some("sw".to_string()),
+            _ => None,
+        };
         let mut cfg = AppConfig {
             relay_url: opt(&self.draft.relay_url_str),
             relay_ca_cert: opt(&self.draft.relay_ca_cert_str).map(PathBuf::from),
             key_path: opt_path(&self.draft.key_path_str, DEFAULT_KEY_FILE),
             access_token: opt(&self.draft.access_token_str),
+            codec_backend,
             ..AppConfig::default()
         };
 

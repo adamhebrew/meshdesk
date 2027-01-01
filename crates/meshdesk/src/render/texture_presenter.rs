@@ -81,6 +81,14 @@ pub fn compute_dirty_rect_rgba(
     Some([min_x, min_y, max_x - min_x + 1, max_y - min_y + 1])
 }
 
+/// GPU 纹理上传效率统计（局部脏矩形 / 全量上传 / 静止跳过计数）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadStats {
+    pub partial_uploads: u64,
+    pub full_uploads: u64,
+    pub skipped_static: u64,
+}
+
 /// 单个远控标签页对应的 GPU 视频纹理句柄包装器。
 pub struct VideoTexturePresenter {
     texture: Option<TextureHandle>,
@@ -90,6 +98,7 @@ pub struct VideoTexturePresenter {
     last_filter: TextureFilter,
     prev_rgba: Vec<u8>,
     sub_rgba_scratch: Vec<u8>,
+    stats: UploadStats,
 }
 
 impl Default for VideoTexturePresenter {
@@ -108,6 +117,7 @@ impl VideoTexturePresenter {
             last_filter: TextureFilter::Linear,
             prev_rgba: Vec::new(),
             sub_rgba_scratch: Vec::new(),
+            stats: UploadStats::default(),
         }
     }
 
@@ -117,6 +127,10 @@ impl VideoTexturePresenter {
 
     pub fn texture_id(&self) -> Option<egui::TextureId> {
         self.texture.as_ref().map(TextureHandle::id)
+    }
+
+    pub fn upload_stats(&self) -> UploadStats {
+        self.stats
     }
 
     /// 仅当新帧到达或采样模式变更时上传 GPU 纹理，返回是否发生了上传。
@@ -156,6 +170,7 @@ impl VideoTexturePresenter {
             match compute_dirty_rect_rgba(&self.prev_rgba, curr, frame.width, frame.height) {
                 None => {
                     self.last_frame_id = frame.frame_id;
+                    self.stats.skipped_static = self.stats.skipped_static.saturating_add(1);
                     return false;
                 }
                 Some([x0, y0, dw, dh]) if dw * dh * 2 < frame.width * frame.height => {
@@ -174,6 +189,7 @@ impl VideoTexturePresenter {
                         ColorImage::from_rgba_unmultiplied([dw, dh], &self.sub_rgba_scratch);
                     handle.set_partial([x0, y0], sub_image, opts);
                     self.last_frame_id = frame.frame_id;
+                    self.stats.partial_uploads = self.stats.partial_uploads.saturating_add(1);
                     return true;
                 }
                 Some(_) => {}
@@ -196,6 +212,7 @@ impl VideoTexturePresenter {
         self.width = frame.width;
         self.height = frame.height;
         self.last_filter = filter;
+        self.stats.full_uploads = self.stats.full_uploads.saturating_add(1);
         true
     }
 
@@ -209,5 +226,6 @@ impl VideoTexturePresenter {
         self.prev_rgba.shrink_to_fit();
         self.sub_rgba_scratch.clear();
         self.sub_rgba_scratch.shrink_to_fit();
+        self.stats = UploadStats::default();
     }
 }

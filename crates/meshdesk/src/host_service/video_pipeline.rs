@@ -7,7 +7,9 @@ use iroh::endpoint::Connection;
 use meshdesk_media::{
     abr::{AdaptiveController, recommended_bitrate_kbps},
     capture::{CapturedFrame, ScreenCapturer},
-    codec_backend::create_video_encoder,
+    codec_backend::{
+        CodecBackendKind, CodecBackendPreference, create_video_encoder_with_preference,
+    },
     convert::{ColorSpace, compute_target_dims},
     display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
     freshness::FreshnessSlot,
@@ -44,6 +46,7 @@ pub struct VideoPipelineParams {
     pub default_monitor: usize,
     pub default_bitrate_kbps: u32,
     pub color_bt709_full: bool,
+    pub codec_backend: CodecBackendPreference,
 }
 
 /// 探测本机显示器后确定的初始推流元信息。
@@ -62,6 +65,7 @@ pub struct InitialStreamLayout {
     pub monitor_index: usize,
     pub monitor_count: usize,
     pub max_width: u16,
+    pub codec_backend: CodecBackendPreference,
 }
 
 
@@ -173,6 +177,7 @@ fn emit_stream_info(
     capture_dims: Option<(u16, u16)>,
     max_width: usize,
     fps: u8,
+    encoder_backend: &AtomicU8,
 ) {
     let (sw, sh) = capturer.screen_dimensions();
     let (cap_w, cap_h) = capture_dims.unwrap_or_else(|| capturer.physical_dimensions());
@@ -189,6 +194,9 @@ fn emit_stream_info(
             hidpi: m.is_hidpi,
         })
         .collect();
+    let backend_str = CodecBackendKind::from_u8(encoder_backend.load(Ordering::Relaxed))
+        .as_str()
+        .to_string();
     let _ = ctrl_tx.try_send(ControlMessage::StreamInfo {
         width: ew as u16,
         height: eh as u16,
@@ -204,6 +212,7 @@ fn emit_stream_info(
         input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
         display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
         available_modes,
+        encoder_backend: backend_str,
     });
 }
 
@@ -283,6 +292,7 @@ impl VideoPipeline {
             monitor_index,
             monitor_count,
             max_width: params.max_width,
+            codec_backend: params.codec_backend,
         })
     }
 
@@ -318,6 +328,7 @@ impl VideoPipeline {
         let outgoing_notify = Arc::new(Notify::new());
         let cur_fps_shared = Arc::new(AtomicU8::new(layout.fps));
         let static_streak_shared = Arc::new(AtomicU32::new(0));
+        let active_encoder_backend = Arc::new(AtomicU8::new(CodecBackendKind::OpenH264Software.to_u8()));
 
         // 1) 独立采图线程：与 H.264 编码流水线重叠执行，通过容量=1 的 captured_slot 丢旧保新
         let cap_stop = Arc::clone(&stop_flag);
@@ -331,6 +342,7 @@ impl VideoPipeline {
         let cap_max_w = Arc::clone(&active_max_width);
         let cap_fps = Arc::clone(&cur_fps_shared);
         let cap_static = Arc::clone(&static_streak_shared);
+        let cap_enc_backend = Arc::clone(&active_encoder_backend);
 
         std::thread::Builder::new()
             .name("meshdesk-capture".to_string())
@@ -381,6 +393,7 @@ impl VideoPipeline {
                                     None,
                                     cap_max_w.load(Ordering::Relaxed),
                                     cur_fps,
+                                    &cap_enc_backend,
                                 );
                                 capturer = new_cap;
                                 info!(monitor = cur_mon, bounds = ?cur_bounds, "host wake refreshed capturer");
@@ -441,6 +454,7 @@ impl VideoPipeline {
                                     Some((cw, ch)),
                                     mw,
                                     cur_fps,
+                                    &cap_enc_backend,
                                 );
                                 cur_mon = new_cap.monitor_index();
                                 cur_bounds = new_cap.monitor_bounds();
@@ -470,6 +484,7 @@ impl VideoPipeline {
                                 None,
                                 cap_max_w.load(Ordering::Relaxed),
                                 cur_fps,
+                                &cap_enc_backend,
                             );
                             capturer = new_cap;
                             cap_idr.store(true, Ordering::Relaxed);
@@ -514,6 +529,7 @@ impl VideoPipeline {
                                     None,
                                     cap_max_w.load(Ordering::Relaxed),
                                     cur_fps,
+                                    &cap_enc_backend,
                                 );
                                 capturer = new_cap;
                                 cap_idr.store(true, Ordering::Relaxed);
@@ -551,6 +567,7 @@ impl VideoPipeline {
                                         None,
                                         cap_max_w.load(Ordering::Relaxed),
                                         cur_fps,
+                                        &cap_enc_backend,
                                     );
                                     capturer = new_cap;
                                     cap_idr.store(true, Ordering::Relaxed);
@@ -589,6 +606,7 @@ impl VideoPipeline {
                                         Some(cap_u16),
                                         cap_max_w.load(Ordering::Relaxed),
                                         cur_fps,
+                                        &cap_enc_backend,
                                     );
                                 }
                             } else if last_frame_dims.is_some_and(|prev| prev != dims) {
@@ -610,6 +628,7 @@ impl VideoPipeline {
                                         Some(cap_u16),
                                         cap_max_w.load(Ordering::Relaxed),
                                         cur_fps,
+                                        &cap_enc_backend,
                                     );
                                     capturer = new_cap;
                                 }
@@ -660,6 +679,7 @@ impl VideoPipeline {
                                             None,
                                             cap_max_w.load(Ordering::Relaxed),
                                             cur_fps,
+                                            &cap_enc_backend,
                                         );
                                         cur_mon = new_cap.monitor_index();
                                         cur_bounds = new_cap.monitor_bounds();
@@ -703,18 +723,39 @@ impl VideoPipeline {
         let enc_max_w = Arc::clone(&active_max_width);
         let enc_fps = Arc::clone(&cur_fps_shared);
         let enc_static = Arc::clone(&static_streak_shared);
+        let enc_backend_shared = Arc::clone(&active_encoder_backend);
 
         std::thread::Builder::new()
             .name("meshdesk-encode".to_string())
             .spawn(move || {
-                let mut encoder = match create_video_encoder(
+                let mut encoder = match create_video_encoder_with_preference(
                     layout.max_width as usize,
                     layout.bitrate_kbps,
                     layout.fps,
                     layout.color_space,
+                    layout.codec_backend,
                 ) {
                     Ok(e) => {
-                        info!(backend = e.backend_kind().as_str(), "initialized host video encoder backend");
+                        let kind = e.backend_kind();
+                        enc_backend_shared.store(kind.to_u8(), Ordering::Relaxed);
+                        info!(backend = kind.as_str(), "initialized host video encoder backend");
+                        let _ = enc_ctrl_tx.try_send(ControlMessage::StreamInfo {
+                            width: layout.enc_width,
+                            height: layout.enc_height,
+                            fps: layout.fps,
+                            codec: "h264".to_string(),
+                            screen_width: layout.screen_width,
+                            screen_height: layout.screen_height,
+                            capture_width: layout.capture_width,
+                            capture_height: layout.capture_height,
+                            monitor_index: layout.monitor_index,
+                            monitor_count: layout.monitor_count,
+                            host_os: PlatformOs::current(),
+                            input_protocol_version: INPUT_PROTOCOL_V2_SCANCODE,
+                            display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
+                            available_modes: Vec::new(),
+                            encoder_backend: kind.as_str().to_string(),
+                        });
                         e
                     }
                     Err(err) => {
@@ -986,6 +1027,7 @@ mod tests {
             default_monitor: 3,
             default_bitrate_kbps: 6000,
             color_bt709_full: true,
+            codec_backend: CodecBackendPreference::Auto,
         };
         let (mon, fps, br) = resolve_initial_stream_params(&params, 2);
         assert_eq!(mon, 1); // 3 % 2

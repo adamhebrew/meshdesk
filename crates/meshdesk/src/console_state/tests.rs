@@ -38,6 +38,7 @@ impl TestEnv {
             enable_audio: true,
             default_monitor: 0,
             default_bitrate_kbps: DEFAULT_BITRATE_KBPS,
+            codec_backend: None,
         }));
 
         let mut cfg = app_cfg;

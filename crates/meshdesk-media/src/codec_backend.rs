@@ -30,28 +30,74 @@ impl CodecBackendKind {
             Self::WindowsMediaFoundation => "windows-media-foundation",
         }
     }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::OpenH264Software => "OpenH264 软件",
+            Self::MacosVideoToolbox => "VideoToolbox 硬件",
+            Self::WindowsMediaFoundation => "Media Foundation 硬件",
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::OpenH264Software => 0,
+            Self::MacosVideoToolbox => 1,
+            Self::WindowsMediaFoundation => 2,
+        }
+    }
+
+    pub fn from_u8(val: u8) -> Self {
+        match val {
+            1 => Self::MacosVideoToolbox,
+            2 => Self::WindowsMediaFoundation,
+            _ => Self::OpenH264Software,
+        }
+    }
 }
 
-/// 编解码后端选择策略（可通过环境变量 `MESHDESK_CODEC_BACKEND` 覆盖）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 编解码后端选择策略（优先级：`MESHDESK_CODEC_BACKEND` 环境变量 > `meshdesk.toml` > `Auto`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CodecBackendPreference {
+    #[default]
     Auto,
     HardwareOnly,
     SoftwareOnly,
 }
 
 impl CodecBackendPreference {
-    pub fn from_env() -> Self {
-        match std::env::var("MESHDESK_CODEC_BACKEND")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
             "sw" | "software" | "openh264" => Self::SoftwareOnly,
             "hw" | "hardware" | "vt" | "videotoolbox" | "mf" => Self::HardwareOnly,
             _ => Self::Auto,
         }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::HardwareOnly => "hw",
+            Self::SoftwareOnly => "sw",
+        }
+    }
+
+    pub fn resolve(config_override: Option<&str>) -> Self {
+        if let Ok(env_val) = std::env::var("MESHDESK_CODEC_BACKEND")
+            && !env_val.trim().is_empty()
+        {
+            return Self::parse(&env_val);
+        }
+        if let Some(cfg_val) = config_override
+            && !cfg_val.trim().is_empty()
+        {
+            return Self::parse(cfg_val);
+        }
+        Self::Auto
+    }
+
+    pub fn from_env() -> Self {
+        Self::resolve(None)
     }
 }
 
@@ -64,9 +110,8 @@ pub struct CodecBackendCapabilities {
     pub supports_dynamic_bitrate: bool,
 }
 
-/// 探测当前平台首选可用后端（遵守 `MESHDESK_CODEC_BACKEND` 偏好）。
-pub fn detect_preferred_backend() -> CodecBackendCapabilities {
-    let pref = CodecBackendPreference::from_env();
+/// 按指定偏好探测当前平台首选可用后端。
+pub fn detect_preferred_backend_for(pref: CodecBackendPreference) -> CodecBackendCapabilities {
     #[cfg(target_os = "macos")]
     if pref != CodecBackendPreference::SoftwareOnly
         && crate::codec_vt_enc::VtH264Encoder::with_settings(64, 1000, 30).is_ok()
@@ -97,6 +142,11 @@ pub fn detect_preferred_backend() -> CodecBackendCapabilities {
         supports_bt709_full: true,
         supports_dynamic_bitrate: true,
     }
+}
+
+/// 探测当前平台首选可用后端（遵守 `MESHDESK_CODEC_BACKEND` 偏好）。
+pub fn detect_preferred_backend() -> CodecBackendCapabilities {
+    detect_preferred_backend_for(CodecBackendPreference::from_env())
 }
 
 /// 统一实时 H.264 编码后端接口。
@@ -352,6 +402,28 @@ mod tests {
             px[3] = 255;
         }
         buf
+    }
+
+    #[test]
+    fn codec_preference_parse_and_kind_u8_roundtrip() {
+        assert_eq!(CodecBackendPreference::parse("auto"), CodecBackendPreference::Auto);
+        assert_eq!(CodecBackendPreference::parse("HW"), CodecBackendPreference::HardwareOnly);
+        assert_eq!(CodecBackendPreference::parse("videotoolbox"), CodecBackendPreference::HardwareOnly);
+        assert_eq!(CodecBackendPreference::parse("mf"), CodecBackendPreference::HardwareOnly);
+        assert_eq!(CodecBackendPreference::parse("sw"), CodecBackendPreference::SoftwareOnly);
+        assert_eq!(CodecBackendPreference::parse("openh264"), CodecBackendPreference::SoftwareOnly);
+        assert_eq!(CodecBackendPreference::Auto.as_str(), "auto");
+        assert_eq!(CodecBackendPreference::HardwareOnly.as_str(), "hw");
+        assert_eq!(CodecBackendPreference::SoftwareOnly.as_str(), "sw");
+
+        for kind in [
+            CodecBackendKind::OpenH264Software,
+            CodecBackendKind::MacosVideoToolbox,
+            CodecBackendKind::WindowsMediaFoundation,
+        ] {
+            assert_eq!(CodecBackendKind::from_u8(kind.to_u8()), kind);
+            assert!(!kind.display_label().is_empty());
+        }
     }
 
     #[test]

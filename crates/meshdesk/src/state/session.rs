@@ -83,6 +83,11 @@ pub struct SessionTelemetry {
     pub bt709_full: bool,
     pub monitor_index: usize,
     pub monitor_count: usize,
+    pub encoder_backend: String,
+    pub decoder_backend: String,
+    pub partial_uploads: u64,
+    pub full_uploads: u64,
+    pub skipped_static_frames: u64,
 }
 
 /// 会话内文字聊天条目。

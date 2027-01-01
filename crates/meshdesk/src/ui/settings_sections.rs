@@ -1,6 +1,11 @@
 //! 设置页 5 个分组详情视图（常规 / 安全与授权 / 网络与中继 / 显示与画质 / 存储与维护）。
 
+use std::sync::OnceLock;
+
 use eframe::egui;
+use meshdesk_media::codec_backend::{
+    CodecBackendCapabilities, CodecBackendPreference, detect_preferred_backend_for,
+};
 
 use crate::console_state::ConfigDraft;
 
@@ -304,7 +309,12 @@ pub(super) fn render_network_section(
     test_btn_rect
 }
 
-pub(super) fn render_display_section(ui: &mut egui::Ui, draft: &mut ConfigDraft) {
+fn cached_platform_codec_caps() -> CodecBackendCapabilities {
+    static CAPS: OnceLock<CodecBackendCapabilities> = OnceLock::new();
+    *CAPS.get_or_init(|| detect_preferred_backend_for(CodecBackendPreference::Auto))
+}
+
+pub(super) fn render_display_section(ui: &mut egui::Ui, draft: &mut ConfigDraft, theme: UiTheme) {
     ui.label(egui::RichText::new("显示与画质默认值").size(15.0).strong());
     ui.add_space(6.0);
     ui.horizontal(|ui| {
@@ -317,15 +327,38 @@ pub(super) fn render_display_section(ui: &mut egui::Ui, draft: &mut ConfigDraft)
     });
     ui.horizontal(|ui| {
         ui.label("目标码率 (kbps)：");
-        ui.add(egui::Slider::new(
-            &mut draft.client_bitrate_kbps,
-            1500..=16000,
-        ));
+        ui.add(egui::Slider::new(&mut draft.client_bitrate_kbps, 1500..=16000));
     });
     ui.checkbox(&mut draft.client_auto_aspect_snap, "窗口自动贴合远端纵横比");
-    ui.checkbox(
-        &mut draft.client_match_host_display_mode,
-        "自动匹配被控端原生分辨率模式",
+    ui.checkbox(&mut draft.client_match_host_display_mode, "自动匹配被控端原生分辨率模式");
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("硬件编解码加速 (H.264)").size(14.0).strong());
+    let caps = cached_platform_codec_caps();
+    ui.horizontal_wrapped(|ui| {
+        let (col, badge) = if caps.hardware_accelerated {
+            (theme.ok, format!("可用：{}", caps.kind.display_label()))
+        } else {
+            (theme.text_muted, format!("当前：{}", caps.kind.display_label()))
+        };
+        status_pill(ui, &badge, col.gamma_multiply(0.18), col);
+        ui.label(egui::RichText::new("（优先硬编/硬解，异常自动回退 OpenH264）").size(11.5).color(theme.text_muted));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("编解码后端策略：");
+        let active = CodecBackendPreference::parse(&draft.codec_backend).as_str();
+        for (val, label) in [("auto", "自动（硬件优先）"), ("hw", "仅硬件加速"), ("sw", "强制软件 OpenH264")] {
+            if ui.selectable_label(active == val, label).clicked() {
+                draft.codec_backend = val.to_string();
+            }
+        }
+    });
+    ui.label(
+        egui::RichText::new("保存后对新会话生效；环境变量 MESHDESK_CODEC_BACKEND 优先级高于此处配置。")
+            .size(11.5)
+            .color(theme.text_muted),
     );
 }
 

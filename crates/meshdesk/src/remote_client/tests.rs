@@ -45,6 +45,7 @@ impl LoopbackHarness {
             enable_audio: false,
             default_monitor: 0,
             default_bitrate_kbps: 2000,
+            codec_backend: None,
         };
 
         let router = spawn_host_router(host_ep, Arc::new(RwLock::new(host_cfg)));
@@ -249,6 +250,7 @@ async fn loopback_allowlist_denial_surfaces_structured_reason() -> Result<()> {
         enable_audio: false,
         default_monitor: 0,
         default_bitrate_kbps: 2000,
+        codec_backend: None,
     };
     let router = spawn_host_router(host_ep, Arc::new(RwLock::new(host_cfg)));
 
