@@ -124,7 +124,7 @@ impl MeshDeskShell {
                 let closable = self
                     .workspace
                     .tabs
-                    .items()
+                    .tabs()
                     .iter()
                     .any(|t| t.id == active && t.closable);
                 if closable {
