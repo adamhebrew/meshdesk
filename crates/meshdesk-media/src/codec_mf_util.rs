@@ -275,10 +275,11 @@ pub(crate) fn mft_try_process_output(
     }];
     let mut status: u32 = 0;
 
-    // SAFETY: 调用 MFT ProcessOutput 并随后接管 ManuallyDrop 内 COM 对象防止泄漏。
+    // SAFETY: 调用 MFT ProcessOutput 并通过数组解构接管 ManuallyDrop 内 COM 对象防止泄漏。
     let res = unsafe { mft.ProcessOutput(0, &mut out_buf, &raw mut status) };
-    let got_sample = ManuallyDrop::into_inner(out_buf[0].pSample);
-    let _events = ManuallyDrop::into_inner(out_buf[0].pEvents);
+    let [out_item] = out_buf;
+    let got_sample = ManuallyDrop::into_inner(out_item.pSample);
+    let _events = ManuallyDrop::into_inner(out_item.pEvents);
 
     match res {
         Ok(()) => {

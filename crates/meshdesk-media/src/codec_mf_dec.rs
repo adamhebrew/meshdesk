@@ -11,8 +11,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFVideoFormat_H264,
     MFVideoFormat_NV12,
 };
-use windows::Win32::System::Variant::VARIANT;
-use windows::core::Interface;
+use windows::core::{Interface, VARIANT};
 
 use crate::codec_backend::{CodecBackendKind, VideoDecoderBackend};
 use crate::codec_mf_util::{
