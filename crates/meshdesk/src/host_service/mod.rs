@@ -468,12 +468,14 @@ impl ProtocolHandler for SessionHandler {
                         })
                         .await;
 
+                    let capture_wake = Arc::new(datagram::CaptureWakeSignal::new());
                     if snap.allow_input {
                         let (tx, rx) = mpsc::sync_channel::<InputCommand>(256);
                         datagram_task = Some(datagram::spawn_datagram_input_loop(
                             connection.clone(),
                             tx.clone(),
                             Arc::clone(&clipboard_stop),
+                            Arc::clone(&capture_wake),
                         ));
                         input_tx = Some(tx);
                         datagram::spawn_input_injector_thread(layout.monitor_bounds, rx);
@@ -484,6 +486,7 @@ impl ProtocolHandler for SessionHandler {
                         connection.clone(),
                         ctrl_tx.clone(),
                         input_tx.clone(),
+                        capture_wake,
                     ));
                 }
                 ControlMessage::StreamFeedback {
@@ -554,10 +557,11 @@ impl ProtocolHandler for SessionHandler {
                     }
                 }
                 ControlMessage::Input(ev) => {
-                    if pipeline.is_some()
+                    if let Some(active) = &pipeline
                         && let Some(tx) = &input_tx
                     {
                         meshdesk_media::power::wake_display_throttled(5000);
+                        active.notify_input_activity();
                         let _ = tx.try_send(InputCommand::Event(ev));
                     }
                 }

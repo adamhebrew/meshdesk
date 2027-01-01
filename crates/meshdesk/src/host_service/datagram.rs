@@ -1,11 +1,13 @@
-//! 被控端输入注入线程与 QUIC 不可靠数据报（Datagram）高频鼠标移动接收任务。
+//! 被控端输入注入线程、采集线程输入唤醒信号与 QUIC 不可靠数据报（Datagram）高频鼠标移动接收任务。
 //!
 //! 仅在 `StartStream` 鉴权通过并启用输入注入后启动：
 //! - `MouseMove` 走 10 字节不可靠 Datagram，彻底消除与控制流按键/点击之间的队头阻塞；
-//! - 点击、按键、滚轮等需要严格可靠投递的事件继续走控制双向流。
+//! - 点击、按键、滚轮等需要严格可靠投递的事件继续走控制双向流；
+//! - 任一输入到达时通过 `CaptureWakeSignal` 立即唤醒深度静止降频中的采集线程，将首帧响应压低至 <5ms。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::Duration;
 
 use iroh::endpoint::Connection;
 use meshdesk_media::input::{InputInjector, MonitorBounds};
@@ -14,10 +16,52 @@ use tracing::{debug, warn};
 
 use super::video_pipeline::InputCommand;
 
+/// 采集线程输入/控制事件即时唤醒信号（`Condvar` 替代死等 `sleep`，零轮询开销）。
+pub(super) struct CaptureWakeSignal {
+    seq: Mutex<u64>,
+    cv: Condvar,
+}
+
+impl CaptureWakeSignal {
+    pub(super) fn new() -> Self {
+        Self {
+            seq: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> u64 {
+        *self.seq.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn notify(&self) {
+        let mut seq = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        self.cv.notify_one();
+    }
+
+    /// 最多等待 `timeout`；若期间收到 `notify()` 立即提前返回 `true`。
+    pub(super) fn wait_for(&self, seen_seq: u64, timeout: Duration) -> bool {
+        if timeout.is_zero() {
+            return false;
+        }
+        let guard = self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != seen_seq {
+            return true;
+        }
+        let (guard, _) = self
+            .cv
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard != seen_seq
+    }
+}
+
 pub(super) fn spawn_datagram_input_loop(
     connection: Connection,
     input_tx: mpsc::SyncSender<InputCommand>,
     stop_flag: Arc<AtomicBool>,
+    capture_wake: Arc<CaptureWakeSignal>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while !stop_flag.load(Ordering::Relaxed) {
@@ -30,6 +74,7 @@ pub(super) fn spawn_datagram_input_loop(
             };
             if let Some(ev) = decode_mouse_move_datagram(&bytes) {
                 meshdesk_media::power::wake_display_throttled(5000);
+                capture_wake.notify();
                 let _ = input_tx.try_send(InputCommand::Event(ev));
             }
         }
@@ -76,4 +121,29 @@ pub(super) fn spawn_input_injector_thread(
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn capture_wake_signal_wakes_immediately_on_notify() {
+        let sig = Arc::new(CaptureWakeSignal::new());
+        let seen = sig.snapshot();
+        let notifier = Arc::clone(&sig);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            notifier.notify();
+        });
+        let start = Instant::now();
+        let woken = sig.wait_for(seen, Duration::from_millis(300));
+        assert!(woken, "signal should wake early on notify");
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "wake took too long: {:?}",
+            start.elapsed()
+        );
+    }
 }

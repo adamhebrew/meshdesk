@@ -28,6 +28,7 @@ use meshdesk_transport::config::default_data_dir;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use tracing::{error, info, warn};
 
+use super::datagram::CaptureWakeSignal;
 use super::video_sender::{OutgoingVideoFrame, spawn_video_sender_task};
 
 /// 输入注入线程接收的控制命令。
@@ -244,6 +245,7 @@ pub struct VideoPipeline {
     stop_flag: Arc<AtomicBool>,
     force_idr: Arc<AtomicBool>,
     wake_requested: Arc<AtomicBool>,
+    capture_wake: Arc<CaptureWakeSignal>,
     abr: AdaptiveController,
     settings: Arc<Mutex<DynamicStreamSettings>>,
     capture_dims: Arc<Mutex<(u16, u16)>>,
@@ -302,6 +304,7 @@ impl VideoPipeline {
         connection: Connection,
         ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
         input_tx: Option<mpsc::SyncSender<InputCommand>>,
+        capture_wake: Arc<CaptureWakeSignal>,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_idr = Arc::new(AtomicBool::new(false));
@@ -343,6 +346,7 @@ impl VideoPipeline {
         let cap_fps = Arc::clone(&cur_fps_shared);
         let cap_static = Arc::clone(&static_streak_shared);
         let cap_enc_backend = Arc::clone(&active_encoder_backend);
+        let cap_wake_sig = Arc::clone(&capture_wake);
 
         std::thread::Builder::new()
             .name("meshdesk-capture".to_string())
@@ -373,6 +377,7 @@ impl VideoPipeline {
 
                 while !cap_stop.load(Ordering::Relaxed) {
                     let tick = Instant::now();
+                    let wake_seq = cap_wake_sig.snapshot();
                     let cur_fps = cap_fps.load(Ordering::Relaxed).max(5);
 
                     if cap_wake.swap(false, Ordering::Relaxed) {
@@ -704,8 +709,10 @@ impl VideoPipeline {
                         cap_static.load(Ordering::Relaxed),
                     );
                     let elapsed = tick.elapsed();
-                    if elapsed < target_interval {
-                        std::thread::sleep(target_interval - elapsed);
+                    if elapsed < target_interval
+                        && cap_wake_sig.wait_for(wake_seq, target_interval - elapsed)
+                    {
+                        cap_static.store(0, Ordering::Relaxed);
                     }
                 }
                 info!(dropped = cap_out.dropped_count(), "capture loop stopped");
@@ -894,6 +901,7 @@ impl VideoPipeline {
             stop_flag,
             force_idr,
             wake_requested,
+            capture_wake,
             abr,
             settings,
             capture_dims,
@@ -910,9 +918,14 @@ impl VideoPipeline {
         }
     }
 
+    pub fn notify_input_activity(&self) {
+        self.capture_wake.notify();
+    }
+
     pub fn switch_monitor(&self, monitor_index: usize) {
         let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         guard.request_monitor_switch(monitor_index);
+        self.capture_wake.notify();
     }
 
     pub fn apply_viewport(
@@ -945,6 +958,7 @@ impl VideoPipeline {
         }
         if guard.update_max_width || guard.update_host_mode {
             self.force_idr.store(true, Ordering::Relaxed);
+            self.capture_wake.notify();
         }
     }
 
@@ -952,6 +966,7 @@ impl VideoPipeline {
         let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         guard.request_restore_host_mode();
         self.force_idr.store(true, Ordering::Relaxed);
+        self.capture_wake.notify();
     }
 
     pub fn request_keyframe(&self) {
@@ -961,10 +976,12 @@ impl VideoPipeline {
     pub fn request_wake(&self) {
         self.wake_requested.store(true, Ordering::Relaxed);
         self.force_idr.store(true, Ordering::Relaxed);
+        self.capture_wake.notify();
     }
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        self.capture_wake.notify();
     }
 }
 

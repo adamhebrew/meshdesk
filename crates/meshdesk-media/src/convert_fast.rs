@@ -5,12 +5,12 @@
 
 use crate::convert::ColorSpace;
 
-struct YuvDecodeLut {
-    y_c: [i32; 256],
-    v_r: [i32; 256],
-    u_g: [i32; 256],
-    v_g: [i32; 256],
-    u_b: [i32; 256],
+pub(crate) struct YuvDecodeLut {
+    pub(crate) y_c: [i32; 256],
+    pub(crate) v_r: [i32; 256],
+    pub(crate) u_g: [i32; 256],
+    pub(crate) v_g: [i32; 256],
+    pub(crate) u_b: [i32; 256],
 }
 
 const fn build_bt601_lut() -> YuvDecodeLut {
@@ -55,6 +55,14 @@ const fn build_bt709_full_lut() -> YuvDecodeLut {
 
 static BT601_LUT: YuvDecodeLut = build_bt601_lut();
 static BT709_FULL_LUT: YuvDecodeLut = build_bt709_full_lut();
+
+#[inline(always)]
+pub(crate) fn yuv_decode_lut(color_space: ColorSpace) -> &'static YuvDecodeLut {
+    match color_space {
+        ColorSpace::Bt709Full => &BT709_FULL_LUT,
+        ColorSpace::Bt601Studio => &BT601_LUT,
+    }
+}
 
 #[inline(always)]
 fn clamp_u8(v: i32) -> u8 {
@@ -233,7 +241,7 @@ pub(crate) fn rgba_to_i420_2x(
 }
 
 #[inline(always)]
-fn write_rgba_px_lut(dst: &mut [u8], y_c: i32, r_cr: i32, g_cbcr: i32, b_cb: i32) {
+pub(crate) fn write_rgba_px_lut(dst: &mut [u8], y_c: i32, r_cr: i32, g_cbcr: i32, b_cb: i32) {
     dst[0] = clamp_u8((y_c + r_cr) >> 8);
     dst[1] = clamp_u8((y_c - g_cbcr) >> 8);
     dst[2] = clamp_u8((y_c + b_cb) >> 8);

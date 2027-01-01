@@ -32,6 +32,10 @@ impl WorkspaceState {
             UiAction::ToggleSessionClipboard(id) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.clipboard_sync = !s.clipboard_sync;
+                    effects.push(StateEffect::ApplySessionClipboard {
+                        session_id: id,
+                        enabled: s.clipboard_sync,
+                    });
                 }
             }
             UiAction::SetSessionQuality(id, q) => {

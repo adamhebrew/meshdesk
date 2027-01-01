@@ -19,8 +19,8 @@ use crate::codec_mf_util::{
     create_sample_from_bytes, mft_try_process_output, query_output_stream_alloc,
     read_output_video_layout, select_output_subtype,
 };
-use crate::convert::{ColorSpace, i420_to_rgba8_with_color_into};
-use crate::nv12::nv12_to_i420_planes;
+use crate::convert::ColorSpace;
+use crate::nv12::nv12_to_rgba8_with_color_into;
 
 /// Windows Media Foundation H.264 解码器。
 pub struct MfH264Decoder {
@@ -31,8 +31,6 @@ pub struct MfH264Decoder {
     min_out_bytes: u32,
     out_layout: (usize, usize, usize), // (width, height, stride)
     nv12_scratch: Vec<u8>,
-    u_scratch: Vec<u8>,
-    v_scratch: Vec<u8>,
 }
 
 // SAFETY: MfH264Decoder 独占持有其 COM MFT 实例（COINIT_MULTITHREADED），仅在单解码线程内访问。
@@ -89,8 +87,6 @@ impl MfH264Decoder {
             min_out_bytes,
             out_layout,
             nv12_scratch: Vec::new(),
-            u_scratch: Vec::new(),
-            v_scratch: Vec::new(),
         })
     }
 
@@ -173,28 +169,16 @@ impl VideoDecoderBackend for MfH264Decoder {
             self.out_layout = read_output_video_layout(mft)?;
         }
         let (w, h, stride) = self.out_layout;
-        let Some((y_plane, y_stride, uv_stride)) = nv12_to_i420_planes(
+        if !nv12_to_rgba8_with_color_into(
             &self.nv12_scratch,
             w,
             h,
             stride,
-            &mut self.u_scratch,
-            &mut self.v_scratch,
-        ) else {
-            return Ok(None);
-        };
-        i420_to_rgba8_with_color_into(
-            y_plane,
-            &self.u_scratch,
-            &self.v_scratch,
-            y_stride,
-            uv_stride,
-            uv_stride,
-            w,
-            h,
             color_space,
             out_rgba,
-        );
+        ) {
+            return Ok(None);
+        }
         Ok(Some((w, h)))
     }
 }

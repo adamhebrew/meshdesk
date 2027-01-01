@@ -56,6 +56,7 @@ struct ActiveRemoteHandle {
     stop_flag: Arc<AtomicBool>,
     video_paused: Arc<AtomicBool>,
     muted_flag: Arc<AtomicBool>,
+    clipboard_enabled: Arc<AtomicBool>,
     prio_tx: tokio_mpsc::Sender<ControlMessage>,
     ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
     latest_frame: Arc<FreshnessSlot<RgbaFrame>>,
@@ -102,6 +103,7 @@ impl SessionManager {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let video_paused = Arc::new(AtomicBool::new(false));
         let muted_flag = Arc::new(AtomicBool::new(false));
+        let clipboard_enabled = Arc::new(AtomicBool::new(true));
         let latest_frame = FreshnessSlot::<RgbaFrame>::shared();
         let (prio_tx, prio_rx) = tokio_mpsc::channel::<ControlMessage>(64);
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ControlMessage>(256);
@@ -113,10 +115,13 @@ impl SessionManager {
             params,
             stop_flag: Arc::clone(&stop_flag),
             video_paused: Arc::clone(&video_paused),
+            muted_flag: Arc::clone(&muted_flag),
+            clipboard_enabled: Arc::clone(&clipboard_enabled),
             frame_pool: Arc::clone(&self.frame_pool),
             latest_frame: Arc::clone(&latest_frame),
             prio_tx: prio_tx.clone(),
             prio_rx,
+            ctrl_tx: ctrl_tx.clone(),
             ctrl_rx,
             ev_tx: self.ev_tx.clone(),
             repaint: Arc::clone(&self.repaint),
@@ -128,6 +133,7 @@ impl SessionManager {
                 stop_flag,
                 video_paused,
                 muted_flag,
+                clipboard_enabled,
                 prio_tx,
                 ctrl_tx,
                 latest_frame,
@@ -193,6 +199,11 @@ impl SessionManager {
             StateEffect::ApplySessionMute { session_id, muted } => {
                 if let Some(h) = self.actives.get(session_id) {
                     h.muted_flag.store(*muted, Ordering::Relaxed);
+                }
+            }
+            StateEffect::ApplySessionClipboard { session_id, enabled } => {
+                if let Some(h) = self.actives.get(session_id) {
+                    h.clipboard_enabled.store(*enabled, Ordering::Relaxed);
                 }
             }
             StateEffect::SwitchRemoteMonitor {

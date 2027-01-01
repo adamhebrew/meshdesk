@@ -80,9 +80,93 @@ pub fn nv12_to_i420_planes<'a>(
     Some((&nv12[..y_bytes], stride, uv_w))
 }
 
+/// 将带任意行步长 `stride` 的 NV12 帧单遍查表直接转换为紧凑 RGBA8（零中间 U/V 拷贝、零乘法）。
+pub fn nv12_to_rgba8_with_color_into(
+    nv12: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    color_space: crate::convert::ColorSpace,
+    out_rgba: &mut Vec<u8>,
+) -> bool {
+    let stride = stride.max(width);
+    let uv_w = width / 2;
+    let uv_h = height / 2;
+    if width < 2 || height < 2 {
+        return false;
+    }
+    let y_bytes = stride.saturating_mul(height);
+    let uv_bytes = stride.saturating_mul(uv_h);
+    if nv12.len() < y_bytes.saturating_add(uv_bytes) {
+        return false;
+    }
+
+    let row_bytes = width * 4;
+    let out_len = row_bytes.saturating_mul(height);
+    if out_rgba.len() != out_len {
+        out_rgba.resize(out_len, 0);
+    }
+
+    let lut = crate::convert_fast::yuv_decode_lut(color_space);
+    let y_plane = &nv12[..y_bytes];
+    let uv_plane = &nv12[y_bytes..y_bytes + uv_bytes];
+
+    for by in 0..uv_h {
+        let dy0 = by * 2;
+        let yrow0 = &y_plane[dy0 * stride..dy0 * stride + width];
+        let yrow1 = &y_plane[(dy0 + 1) * stride..(dy0 + 1) * stride + width];
+        let uvrow = &uv_plane[by * stride..by * stride + uv_w * 2];
+        let (out_top, out_bot) =
+            out_rgba[dy0 * row_bytes..(dy0 + 2) * row_bytes].split_at_mut(row_bytes);
+
+        for ((((y0, y1), uv), top), bot) in yrow0
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(yrow1.as_chunks::<2>().0.iter())
+            .zip(uvrow.as_chunks::<2>().0.iter())
+            .zip(out_top.as_chunks_mut::<8>().0.iter_mut())
+            .zip(out_bot.as_chunks_mut::<8>().0.iter_mut())
+        {
+            let u = uv[0] as usize;
+            let v = uv[1] as usize;
+            let r_cr = lut.v_r[v];
+            let g_cbcr = lut.u_g[u] + lut.v_g[v];
+            let b_cb = lut.u_b[u];
+
+            crate::convert_fast::write_rgba_px_lut(&mut top[0..4], lut.y_c[y0[0] as usize], r_cr, g_cbcr, b_cb);
+            crate::convert_fast::write_rgba_px_lut(&mut top[4..8], lut.y_c[y0[1] as usize], r_cr, g_cbcr, b_cb);
+            crate::convert_fast::write_rgba_px_lut(&mut bot[0..4], lut.y_c[y1[0] as usize], r_cr, g_cbcr, b_cb);
+            crate::convert_fast::write_rgba_px_lut(&mut bot[4..8], lut.y_c[y1[1] as usize], r_cr, g_cbcr, b_cb);
+        }
+    }
+
+    if (height & 1) != 0 {
+        let dy = height - 1;
+        let uy = (dy / 2).min(uv_h.saturating_sub(1));
+        let yrow = &y_plane[dy * stride..dy * stride + width];
+        let uvrow = &uv_plane[uy * stride..uy * stride + uv_w * 2];
+        let orow = &mut out_rgba[dy * row_bytes..(dy + 1) * row_bytes];
+        for (dx, (&y, dst)) in yrow.iter().zip(orow.as_chunks_mut::<4>().0.iter_mut()).enumerate() {
+            let ux = (dx / 2).min(uv_w.saturating_sub(1));
+            let u = uvrow[ux * 2] as usize;
+            let v = uvrow[ux * 2 + 1] as usize;
+            crate::convert_fast::write_rgba_px_lut(
+                dst,
+                lut.y_c[y as usize],
+                lut.v_r[v],
+                lut.u_g[u] + lut.v_g[v],
+                lut.u_b[u],
+            );
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::{ColorSpace, i420_to_rgba8_with_color_into};
 
     #[test]
     fn i420_nv12_roundtrip_handles_compact_and_padded_strides() {
@@ -104,7 +188,7 @@ mod tests {
         i420_to_nv12_into(&i420, w, h, &mut nv12);
         assert_eq!(nv12.len(), i420.len());
 
-        // 构造带 16 字节对齐填充步长的 NV12 验证 stride 反交错
+        // 构造带 16 字节对齐填充步长的 NV12 验证 stride 反交错与单遍直出 RGBA8 比特级一致
         let stride = w + 16;
         let mut padded = vec![0u8; stride * (h + uv_h)];
         for r in 0..h {
@@ -129,5 +213,31 @@ mod tests {
         }
         assert_eq!(u_out.as_slice(), &i420[y_size..y_size + uv_size]);
         assert_eq!(v_out.as_slice(), &i420[y_size + uv_size..]);
+
+        for cs in [ColorSpace::Bt709Full, ColorSpace::Bt601Studio] {
+            let mut ref_rgba = Vec::new();
+            i420_to_rgba8_with_color_into(
+                y_slice,
+                &u_out,
+                &v_out,
+                y_stride,
+                uv_stride,
+                uv_stride,
+                w,
+                h,
+                cs,
+                &mut ref_rgba,
+            );
+            let mut direct_rgba = Vec::new();
+            assert!(nv12_to_rgba8_with_color_into(
+                &padded,
+                w,
+                h,
+                stride,
+                cs,
+                &mut direct_rgba
+            ));
+            assert_eq!(direct_rgba, ref_rgba);
+        }
     }
 }

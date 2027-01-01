@@ -97,6 +97,10 @@ pub enum StateEffect {
         session_id: SessionId,
         muted: bool,
     },
+    ApplySessionClipboard {
+        session_id: SessionId,
+        enabled: bool,
+    },
     SwitchRemoteMonitor {
         session_id: SessionId,
         monitor_index: usize,
