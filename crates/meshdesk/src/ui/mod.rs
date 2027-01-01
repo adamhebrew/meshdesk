@@ -1,6 +1,7 @@
 //! 纯视图展示层（无状态 egui 组件）。
 //! 门禁强制：严禁在本目录下直接 `use iroh` / `meshdesk_transport` / `tokio`。
 
+pub mod file_transfer_view;
 pub mod home_devices;
 pub mod home_identity;
 #[cfg(test)]

@@ -205,15 +205,37 @@ impl RemoteSessionState {
     }
 }
 
+/// 远端共享目录中的单个文件展示条目（无头纯数据）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteFileRow {
+    pub name: String,
+    pub size: u64,
+}
+
+/// 当前正在进行中的上传/下载进度快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTransferProgress {
+    pub label: String,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+}
+
 /// 单个文件传输标签页的无头状态。
 #[derive(Debug, Clone)]
 pub struct FileSessionState {
     pub id: SessionId,
     pub peer_id: String,
     pub display_name: String,
+    pub path: LinkPathKind,
     pub remote_dir: String,
+    pub remote_files: Vec<RemoteFileRow>,
+    pub filter_keyword: String,
+    pub local_download_dir: String,
+    pub upload_path_input: String,
     pub busy: bool,
+    pub progress: Option<FileTransferProgress>,
     pub status_message: String,
+    pub last_error: Option<String>,
 }
 
 impl FileSessionState {
@@ -222,9 +244,16 @@ impl FileSessionState {
             id,
             peer_id,
             display_name,
+            path: LinkPathKind::Connecting,
             remote_dir: String::new(),
+            remote_files: Vec::new(),
+            filter_keyword: String::new(),
+            local_download_dir: String::new(),
+            upload_path_input: String::new(),
             busy: false,
-            status_message: "就绪".to_string(),
+            progress: None,
+            status_message: "正在连接远端共享目录...".to_string(),
+            last_error: None,
         }
     }
 }

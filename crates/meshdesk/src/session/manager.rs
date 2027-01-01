@@ -16,6 +16,7 @@ use crate::render::frame_pool::{FrameBufferPool, RgbaFrame};
 use crate::state::actions::StateEffect;
 use crate::state::session::{QualityPreset, SessionId, SessionTelemetry, ViewportScaleMode};
 
+use super::file_worker::FileSessionManager;
 use super::viewport_sync::{ViewportPoll, ViewportSyncTracker};
 use super::worker::{RemoteWorkerConfig, spawn_remote_worker};
 
@@ -65,7 +66,7 @@ struct ActiveRemoteHandle {
     viewport_sync: ViewportSyncTracker,
 }
 
-/// 统一管理所有打开中的远控会话，共享唯一 `iroh::Endpoint` 与全局 `FrameBufferPool`。
+/// 统一管理所有打开中的远控会话与文件传输会话，共享唯一 `iroh::Endpoint` 与全局 `FrameBufferPool`。
 pub struct SessionManager {
     endpoint: Endpoint,
     rt_handle: TokioHandle,
@@ -74,11 +75,13 @@ pub struct SessionManager {
     ev_tx: std_mpsc::Sender<SessionEvent>,
     ev_rx: std_mpsc::Receiver<SessionEvent>,
     actives: HashMap<SessionId, ActiveRemoteHandle>,
+    pub files: FileSessionManager,
 }
 
 impl SessionManager {
     pub fn new(endpoint: Endpoint, rt_handle: TokioHandle, repaint: RepaintHook) -> Self {
         let (ev_tx, ev_rx) = std_mpsc::channel();
+        let files = FileSessionManager::new(endpoint.clone(), rt_handle.clone(), Arc::clone(&repaint));
         Self {
             endpoint,
             rt_handle,
@@ -88,6 +91,7 @@ impl SessionManager {
             ev_tx,
             ev_rx,
             actives: HashMap::new(),
+            files,
         }
     }
 

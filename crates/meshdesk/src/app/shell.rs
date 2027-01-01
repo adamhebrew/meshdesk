@@ -89,6 +89,7 @@ impl MeshDeskShell {
     }
 
     fn drain_background_events(&mut self) {
+        self.drain_file_events();
         let report = self.tasks.drain();
         for (message, is_error) in report.notices {
             let _ = self.workspace.apply(UiAction::SetNotice { message, is_error });
@@ -170,6 +171,9 @@ impl MeshDeskShell {
                         });
                     }
                 },
+                StateEffect::StartFileSession { session_id, peer_id } => {
+                    self.start_file_session(*session_id, peer_id);
+                }
                 StateEffect::PauseSessionVideo(id) => {
                     if let Some(p) = self.presenters.get_mut(id) {
                         p.clear();
@@ -367,16 +371,7 @@ impl eframe::App for MeshDeskShell {
                         render_session_toolbar(ctx, sess, theme, &mut actions);
                     }
                 }
-                TabId::Files(sid) => {
-                    if let Some(fs) = self.workspace.file_sessions.get(&sid) {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(format!(
-                                "文件传输会话：{}（{}）",
-                                fs.display_name, fs.status_message
-                            ));
-                        });
-                    }
-                }
+                TabId::Files(sid) => self.render_files_tab(ctx, ui, theme, sid),
             });
 
         self.render_notice_toast(ctx, theme, &mut actions);
