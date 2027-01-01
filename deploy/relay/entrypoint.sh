@@ -3,14 +3,20 @@ set -eu
 
 # 纯中继模式配置路径解析：
 # 1. 显式指定 RELAY_CONFIG_PATH 时优先使用
-# 2. 若用户手动挂载了 /app/relay.toml 则只读沿用
-# 3. 默认自动生成并写入 /app/data/relay.toml
+# 2. 若用户手动挂载了 /app/relay.toml 或 /app/data/relay.toml 则直接沿用
+# 3. 若 /app/data 可写则自动生成 /app/data/relay.toml；
+#    当宿主机 bind-mount ./data 属主为 root:root (0755) 导致非 root 用户 relay 不可写时，
+#    自动回退到可写 tmpfs (/tmp/relay.toml)，避免 Permission denied 启动失败。
 if [ -n "${RELAY_CONFIG_PATH:-}" ]; then
     CONFIG_PATH="$RELAY_CONFIG_PATH"
 elif [ -f /app/relay.toml ]; then
     CONFIG_PATH="/app/relay.toml"
-else
+elif [ -f /app/data/relay.toml ]; then
     CONFIG_PATH="/app/data/relay.toml"
+elif [ -w /app/data ]; then
+    CONFIG_PATH="/app/data/relay.toml"
+else
+    CONFIG_PATH="/tmp/relay.toml"
 fi
 
 RELAY_ALLOWLIST="${RELAY_ALLOWLIST:-}"

@@ -75,22 +75,24 @@ services:
         COPY --from=builder /out/bin/iroh-relay /usr/local/bin/iroh-relay
 
         RUN printf '%s' \
-          'H4sIAAAAAAAC/+2V327TSBTGe+2nOJigtBJOnLShS6BI1dJCpWhT0UirVRpZE3tCRuvY3pkxtNrl' \
-          'Bm2h/FnBBdIWLkArQFRItNJewEJbeJnaCVe8AmMnTRNHhRuEtNL8IsXjM985nu/MxPEZzdquiexs' \
-          'nThZ7HC66rnE4RnWHPtW6ILpQiG+CpLXfKFw6mDcjecKei4/BvrYd8BnHFHxeOq6/Eu6r83/Tzl+' \
-          'LN541lQY5qBhX1GOQ/vd9v5/r9o7L8LNf4Ldex/X/mrvbXXebAfv/+y8eBo+vv9p95GQ5TIQbrwX' \
-          'gvDuzWDrEVyaK83+YvxY/ml+4YKxOFu5COHfr/d3N4K19f29D+0HmyInn4HOnediHK6/CW/dCW5v' \
-          'hnevd/b29t/dgCzyvCzFNlrNcLdlQ7D+MLj3srO9E/7by57MwMedjc7Ws87NlyK1/eBJuH4/ePs6' \
-          'uPEwWHveLWAhjgaqKKQBVdAcUFO/jyywqF1ToXYGeBM7CggG5mbU1IheVbDdrdcYWe2RZRLCqAbD' \
-          'R8gSi1eVBlGU7jJmS6Xyz6WFpcpM30k/FPnoyS5WKovGYvnSgKwfKmqTk1O6kHabciyyoaYG/Q25' \
-          'aP1qEQqaJzTjYuSgFk7IJ9RYaCIO55KVzp6dK8+LPVv0KQbGMbJ5Ewh1m1rsD0zXaZDLPkWcuA6M' \
-          '13GTOBZMTU1CpbQEFF/BlGHwqLuyOqFgB9VtbHQzZ4BTHx/EfvOJaSDLooZFmOmKtEjRQFGTm5x7' \
-          'hjjfViwQYVXPxJ/iSG9EV3oFW5hTYrJ+EaVqkxbhLGPaRLwgM3SlptRXOWaGh6nBsDBiCXFOn/qh' \
-          'MH1KV1poxaj7lHEjVompvH56OlfI60rUkbhjh4cysZPDOxDhUfE6bkB62aki08SM1ZYdZNvuVZsw' \
-          'LopXl500nEu2v59eLp03FuaXxGkQ34fhKJQ+me7fN1wKxALiQHJFZ8By+7II0Z1WC1szqfGDpZ1g' \
-          'afF4Yqnwh5gFzYJ0tcg8ZOJiLT0xlHxovFdm1HDSeDRWTzD1ZGR0IO9oz7Eh0r+1XAcPGVdTva6o' \
-          'I12uHd1NUTH6NeIVbELWH/rfHDjWmtY92JqHxHlPlBmTSCQSiUQikUgkEolEIpFIJBKJRCKRSCQS' \
-          'iUQi+eZ8BrR8YWUAKAAA' \
+          'H4sIAAAAAAAC/+2W/WvbRhjH87P+iqeqi2Oo/JKXZXObQtiaNWBm0xjGSIJQpPN8TG/TndeEbZCV' \
+          'pfHWZA2sbG2zZYwtNAwWryOsIXWaP6aW7PyUf2EnyfGL3HQMxmDjPgbrdPe9793z3CPLFeKkdEtV' \
+          '9NQiNlPIpM6ybWGTJkl56J8izZgYHw+ujOh1dHRs4qwd9mfG05nMEKSH/gUqhCoOW96xLPoq3V+N' \
+          '/0e5eCE4eFIWCKIgoYogXITmYa1x8Gvz2WNv90e3fu9kdaN5tNd6WnOff956/JO3vXlaf8RkmSR4' \
+          'D54zgbe+5u49gpvXc1PvyW/m35meeVsuTBVvgPftH436A3e12jg6bt7fZXNGktC6u8PaXvWp98Vd' \
+          '98tdb/126+iocXgHUoptpxykK8tJahk6eNVvwj5NoUrvgFt92Nza977a8X5v244Gtl01uPdq7p2H' \
+          'TNha+4Ut0rz/g1fdfKnbaX2LGTDco6/dvePGwTPvu0NgSdEkw6qYFJJtxyfbbKxxcAh+KWT9Lxj2' \
+          '6zoBbq3eWts/+X47GIIwOgiWgMbBRrgXlovT+nq4VLgpd2v7ZGXFrf4WCoAadonAcIpde/aXYLNO' \
+          'Pjt2VzeggBwDE4ItEzRkYqSBu1nzjX5+0trfebFyW8AlmAPJBDH28cBpZKVPRVi4ArSMTMHfRc/Y' \
+          'pBgb0IsC0kO/0sDRnGsTEQ54RI/y1UYRddftVs9R/20Lgl6i7U+6KJSwIIQpmcrl8u/mZmaLk52s' \
+          'drr8nLZlN4rFglzI3+yRdbqyEvuRSzNpeEAX/HSIsd5c90VhfKBhBySbaYZZy1QMFJEnxECoKhSu' \
+          'RZ2uXr2en2Z1Vqg4CAhFik7LgB2rLIUVqVpmCb9fcRTqF9LwIiqzWoexsVEo5mZZ1X6EHILAdqyl' \
+          '5YSATGVRR3I4cxKoU0FnfR9WsCormubIGiaqxab5ipLi57dMqS37z1AgYN1iOhl8sgO5YVlpGxqI' \
+          'OlglHRNhTscGpiSp6pi9mZLO0oKwuEwRkW3kyASxQDQmzqTHXh+feC0tGMqSvFhxCJUDFRsaSb8x' \
+          'kRkfSQt+RoKMdR+QyEn2n4CP7bD3YAni8+acoqqIkIV5U9F165aOCWXmc/NmHK5F09+Zns+9Jc9M' \
+          'z7JqYN/dbr8rfjneuS9ZDmANsAnRHV0BzerIfFh2DANpk7Hhs61dInG2PNZE+ISNgqRBfC5LbEVF' \
+          '2YV4om9yN/C2zWDA0cD9tniJiJf9QHvmnR9zEBDu3GqWifoCF2PtrIgDWV44P5vM0X8a0RJSIVXp' \
+          '+8PSU9aSFBa2ZCus3iM2QxwOh8PhcDgcDofD4XA4HA6Hw+FwOBwOh8Ph/J/5E6c4bscAKAAA' \
           | base64 -d | tar -xz -C / \
           && chmod +x /usr/local/bin/entrypoint.sh
 

@@ -29,6 +29,8 @@ class PureRelaySecurityBaselineTests(unittest.TestCase):
         self.assertNotIn("admin_server", script)
         self.assertNotIn("python3", script)
         self.assertIn("RELAY_ALLOWLIST", script)
+        self.assertIn('elif [ -w /app/data ]; then', script)
+        self.assertIn('CONFIG_PATH="/tmp/relay.toml"', script)
 
     def test_all_caddyfiles_enforce_stealth_and_ws_only_routing(self) -> None:
         for name in ("Caddyfile", "Caddyfile.ip-acme", "Caddyfile.private-ca"):
