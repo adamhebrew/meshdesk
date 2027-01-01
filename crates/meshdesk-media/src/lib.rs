@@ -4,6 +4,12 @@ pub mod capture;
 pub mod clipboard;
 pub mod codec;
 pub mod codec_backend;
+#[cfg(target_os = "windows")]
+pub(crate) mod codec_mf_dec;
+#[cfg(target_os = "windows")]
+pub(crate) mod codec_mf_enc;
+#[cfg(target_os = "windows")]
+pub(crate) mod codec_mf_util;
 #[cfg(target_os = "macos")]
 pub(crate) mod codec_vt_dec;
 #[cfg(target_os = "macos")]
@@ -16,4 +22,5 @@ pub mod display_mode;
 pub mod freshness;
 pub mod h264_nal;
 pub mod input;
+pub mod nv12;
 pub mod power;

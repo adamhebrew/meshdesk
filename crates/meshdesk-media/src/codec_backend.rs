@@ -1,14 +1,14 @@
-//! Phase 2 硬件编解码后端抽象与工厂路由（macOS VideoToolbox 优先 + OpenH264 零故障回退）。
+//! Phase 2 硬件编解码后端抽象与工厂路由（macOS VideoToolbox / Windows Media Foundation 优先 + OpenH264 零故障回退）。
 //!
 //! - 通过 `MESHDESK_CODEC_BACKEND=auto|hw|sw` 控制后端选择（默认 `auto`）；
-//! - macOS 优先启用 `VideoToolbox`（`VTCompressionSession` / `VTDecompressionSession`），
+//! - macOS 优先启用 `VideoToolbox`，Windows 优先启用 `Media Foundation` GPU 硬件 MFT（NVENC / QSV / AMF），
 //!   在无硬编环境（如无 GPU 虚拟化 CI 节点）自动无缝回退至 `OpenH264Software`；
 //! - `AutoFallbackDecoder` 在首帧 SPS/PPS 触发硬解建链失败时原地切换至 `OpenH264` 并重解当前帧，零断流。
 
 use std::time::Instant;
 
 use anyhow::Result;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use tracing::warn;
 
 use crate::codec::{H264Decoder, H264EncodedPacket, H264Encoder};
@@ -73,6 +73,18 @@ pub fn detect_preferred_backend() -> CodecBackendCapabilities {
     {
         return CodecBackendCapabilities {
             kind: CodecBackendKind::MacosVideoToolbox,
+            hardware_accelerated: true,
+            supports_bt709_full: true,
+            supports_dynamic_bitrate: true,
+        };
+    }
+    #[cfg(target_os = "windows")]
+    if pref != CodecBackendPreference::SoftwareOnly
+        && crate::codec_mf_enc::MfH264Encoder::with_settings(64, 1000, 30, ColorSpace::Bt709Full)
+            .is_ok()
+    {
+        return CodecBackendCapabilities {
+            kind: CodecBackendKind::WindowsMediaFoundation,
             hardware_accelerated: true,
             supports_bt709_full: true,
             supports_dynamic_bitrate: true,
@@ -177,14 +189,14 @@ impl VideoDecoderBackend for H264Decoder {
 
 /// 具备运行时零断流回退能力的解码器包装器：
 /// 硬解首帧建链或解码失败时原地切换至 `OpenH264Software` 并立即重解当前帧。
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 struct AutoFallbackDecoder {
     primary: Option<Box<dyn VideoDecoderBackend>>,
     fallback: Option<H264Decoder>,
     hw_succeeded_once: bool,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl AutoFallbackDecoder {
     fn new(primary: Box<dyn VideoDecoderBackend>) -> Self {
         Self {
@@ -195,7 +207,7 @@ impl AutoFallbackDecoder {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl VideoDecoderBackend for AutoFallbackDecoder {
     fn backend_kind(&self) -> CodecBackendKind {
         if let Some(p) = &self.primary {
@@ -269,6 +281,21 @@ pub fn create_video_encoder_with_preference(
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    if pref != CodecBackendPreference::SoftwareOnly {
+        match crate::codec_mf_enc::MfH264Encoder::with_settings(
+            max_width,
+            bitrate_kbps,
+            fps,
+            color_space,
+        ) {
+            Ok(mf) => return Ok(Box::new(mf)),
+            Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
+            Err(err) => {
+                warn!(%err, "Windows Media Foundation HW encoder unavailable; falling back to OpenH264");
+            }
+        }
+    }
     let _ = pref;
     Ok(Box::new(H264Encoder::with_settings_and_color(
         max_width,
@@ -294,6 +321,17 @@ pub fn create_video_decoder_with_preference(
             Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
             Err(err) => {
                 warn!(%err, "macOS VideoToolbox decoder unavailable; falling back to OpenH264");
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if pref != CodecBackendPreference::SoftwareOnly {
+        match crate::codec_mf_dec::MfH264Decoder::new() {
+            Ok(mf) if pref == CodecBackendPreference::HardwareOnly => return Ok(Box::new(mf)),
+            Ok(mf) => return Ok(Box::new(AutoFallbackDecoder::new(Box::new(mf)))),
+            Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
+            Err(err) => {
+                warn!(%err, "Windows Media Foundation HW decoder unavailable; falling back to OpenH264");
             }
         }
     }
@@ -410,5 +448,45 @@ mod tests {
             .decode_to_rgba_reuse(1, &sw_pkt.data, ColorSpace::Bt709Full, &mut auto_out)
             .expect("auto decode sw stream");
         assert_eq!(auto_dims, Some((320, 180)));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn media_foundation_and_openh264_cross_interop_roundtrip() {
+        let Ok(mut mf_enc) = crate::codec_mf_enc::MfH264Encoder::with_settings_sw_mft(
+            320,
+            1500,
+            30,
+            ColorSpace::Bt709Full,
+        ) else {
+            return;
+        };
+        let mut sw_dec = H264Decoder::new().expect("sw dec");
+        let rgba = synthetic_rgba(320, 180, 77);
+        let mf_pkt = mf_enc
+            .encode_rgba_if_changed(&rgba, 320, 180, true)
+            .expect("mf encode")
+            .expect("mf packet");
+        if !mf_pkt.data.is_empty() {
+            let mut sw_out = Vec::new();
+            let sw_dims = sw_dec
+                .decode_to_rgba_with_color_reuse(1, &mf_pkt.data, ColorSpace::Bt709Full, &mut sw_out)
+                .expect("sw decode mf stream");
+            assert_eq!(sw_dims, Some((320, 180)));
+        }
+
+        if let Ok(mut mf_dec) = crate::codec_mf_dec::MfH264Decoder::new_sw_mft() {
+            let mut sw_enc =
+                H264Encoder::with_settings_and_color(320, 1500, 30, ColorSpace::Bt709Full)
+                    .expect("sw enc");
+            let sw_pkt = sw_enc
+                .encode_rgba_if_changed(&rgba, 320, 180, true)
+                .expect("sw encode")
+                .expect("sw packet");
+            let mut mf_out = Vec::new();
+            let _ = mf_dec
+                .decode_to_rgba_reuse(1, &sw_pkt.data, ColorSpace::Bt709Full, &mut mf_out)
+                .expect("mf decode sw stream");
+        }
     }
 }
