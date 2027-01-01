@@ -99,7 +99,7 @@ pub fn render_file_transfer_view(
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("上传文件/目录：").size(12.5).color(theme.text_secondary));
+                ui.label(RichText::new("上传文件/目录：").size(12.5).color(theme.text_muted));
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut session.upload_path_input)
                         .hint_text("输入本地路径，或直接从访达/资源管理器拖拽文件到此处")
@@ -123,7 +123,7 @@ pub fn render_file_transfer_view(
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("本地下载目录：").size(12.5).color(theme.text_secondary));
+                ui.label(RichText::new("本地下载目录：").size(12.5).color(theme.text_muted));
                 ui.add(
                     egui::TextEdit::singleline(&mut session.local_download_dir)
                         .hint_text("默认使用已配置的共享目录")
