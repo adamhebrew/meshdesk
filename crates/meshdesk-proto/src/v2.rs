@@ -74,6 +74,7 @@ const TAG_AUTH_FAILED: u16 = 0x0032;
 const TAG_HOST_STATUS: u16 = 0x0033;
 const TAG_CLIPBOARD_TEXT: u16 = 0x0034;
 const TAG_SET_VIEWPORT: u16 = 0x0035;
+const TAG_CHAT_TEXT: u16 = 0x0036;
 
 /// 协商后的控制流线协议版本（支持 v2 二进制与 v1 JSON 双栈兼容）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +164,9 @@ fn encode_v2_message(msg: &ControlMessage) -> Result<(u8, u16, Vec<u8>)> {
         }
         ControlMessage::ClipboardText { text } => {
             Ok((V2_FLAG_BINARY, TAG_CLIPBOARD_TEXT, text.as_bytes().to_vec()))
+        }
+        ControlMessage::ChatText { text } => {
+            Ok((V2_FLAG_BINARY, TAG_CHAT_TEXT, text.as_bytes().to_vec()))
         }
         ControlMessage::SetViewport {
             logical_width,
@@ -262,6 +266,9 @@ fn decode_v2_payload(version: u8, flags: u8, tag: u16, payload: &[u8]) -> Result
         TAG_RESTORE_HOST_DISPLAY => ControlMessage::RestoreHostDisplay,
         TAG_CLIPBOARD_TEXT => ControlMessage::ClipboardText {
             text: String::from_utf8(payload.to_vec()).context("invalid utf-8 in v2 clipboard")?,
+        },
+        TAG_CHAT_TEXT => ControlMessage::ChatText {
+            text: String::from_utf8(payload.to_vec()).context("invalid utf-8 in v2 chat")?,
         },
         TAG_SET_VIEWPORT if payload.len() >= 9 => ControlMessage::SetViewport {
             logical_width: u16::from_be_bytes(payload[0..2].try_into().unwrap()),
@@ -449,6 +456,23 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(next, Some(ControlMessage::WakeHost)));
+    }
+
+    #[tokio::test]
+    async fn v2_chat_text_roundtrip() {
+        let mut wire = Vec::new();
+        let msg = ControlMessage::ChatText {
+            text: "远控会话测试消息".to_string(),
+        };
+        write_frame_v2(&mut wire, &msg).await.unwrap();
+        let mut cursor = wire.as_slice();
+        match read_control_frame(ControlProtocol::V2Binary, &mut cursor)
+            .await
+            .unwrap()
+        {
+            Some(ControlMessage::ChatText { text }) => assert_eq!(text, "远控会话测试消息"),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

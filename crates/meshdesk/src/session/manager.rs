@@ -36,6 +36,10 @@ pub enum SessionEvent {
         locked: bool,
         message: String,
     },
+    ChatMessage {
+        session_id: SessionId,
+        text: String,
+    },
     Disconnected {
         session_id: SessionId,
         reason: String,
@@ -283,6 +287,13 @@ impl SessionManager {
             StateEffect::SendSas(id) => {
                 if let Some(h) = self.actives.get(id) {
                     let _ = h.prio_tx.try_send(ControlMessage::SendSas);
+                }
+            }
+            StateEffect::SendChatText { session_id, text } => {
+                if let Some(h) = self.actives.get(session_id) {
+                    let _ = h.ctrl_tx.try_send(ControlMessage::ChatText {
+                        text: text.clone(),
+                    });
                 }
             }
             _ => {}

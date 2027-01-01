@@ -25,7 +25,7 @@ use meshdesk_proto::{
     ALPN, ALPN_AUDIO, ALPN_AUDIO_LEGACY, ALPN_FILE, ALPN_FILE_LEGACY, ALPN_LEGACY, ALPN_V2,
     AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest, AudioStartResponse, ControlMessage,
     ControlProtocol, Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE, FileRequest,
-    FileResponse, INPUT_PROTOCOL_V2_SCANCODE, MAX_CLIPBOARD_BYTES, MAX_FILE_PATH_DEPTH, PlatformOs,
+    FileResponse, INPUT_PROTOCOL_V2_SCANCODE, MAX_CHAT_BYTES, MAX_CLIPBOARD_BYTES, MAX_FILE_PATH_DEPTH, PlatformOs,
     RemoteDisplayModeInfo, RemoteFileEntry, read_control_frame, read_frame, sanitize_relative_path,
     write_audio_frame, write_control_frame, write_frame,
 };
@@ -554,6 +554,11 @@ impl ProtocolHandler for SessionHandler {
                         && let Err(err) = clipboard_state.apply_remote_text(text)
                     {
                         debug!(%err, "failed to apply remote clipboard text");
+                    }
+                }
+                ControlMessage::ChatText { text } => {
+                    if pipeline.is_some() && !text.trim().is_empty() && text.len() <= MAX_CHAT_BYTES {
+                        info!(%peer_id, len = text.len(), "received session chat text from peer");
                     }
                 }
                 ControlMessage::Input(ev) => {

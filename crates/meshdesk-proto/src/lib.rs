@@ -52,21 +52,17 @@ pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 /// 单包音频数据最大长度（8 KiB，20ms IMA ADPCM 仅约 500 字节）。
 const MAX_AUDIO_FRAME_LEN: usize = 8 * 1024;
 
-/// 音频帧头固定字节长度：
-/// seq(8) + pts_us(8) + sample_rate(4) + channels(1) + codec(1) + payload_len(2) = 24 bytes
+/// 音频帧头固定字节长度：seq(8)+pts_us(8)+sample_rate(4)+channels(1)+codec(1)+payload_len(2) = 24B
 pub const AUDIO_HEADER_LEN: usize = 24;
-
 pub const AUDIO_CODEC_PCM_I16: u8 = 1;
 pub const AUDIO_CODEC_ADPCM_IMA: u8 = 2;
-
 /// 单条控制消息最大长度（512 KiB）。
 const MAX_CONTROL_FRAME_LEN: usize = 512 * 1024;
-
 /// 单帧视频数据包最大长度（4 MiB），防止异常大包导致 OOM。
 const MAX_VIDEO_FRAME_LEN: usize = 4 * 1024 * 1024;
-
-/// 剪贴板单次同步文本上限（256 KiB）。
+/// 剪贴板单次同步文本上限（256 KiB）与会话聊天单条文本上限（8 KiB）。
 pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+pub const MAX_CHAT_BYTES: usize = 8 * 1024;
 
 /// 视频帧头固定字节长度：
 /// frame_id(8) + pts_us(8) + width(2) + height(2) + codec(1) + flags(1) + payload_len(4) = 26 bytes
@@ -349,6 +345,8 @@ pub enum ControlMessage {
     },
     /// 双向剪贴板纯文本同步
     ClipboardText { text: String },
+    /// 双向会话内文字聊天消息
+    ChatText { text: String },
     /// 客户端发送键鼠输入事件
     Input(InputEvent),
     /// 客户端通知被控端主控视口尺寸与动态编码宽度上限（向后兼容：仅对支持 DISPLAY_PROTOCOL_V1_VIEWPORT 的节点发送）
@@ -950,6 +948,15 @@ mod tests {
                 assert_eq!(state, HostDesktopState::LockedOrSecureDesktop);
                 assert_eq!(message, "locked");
             }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let chat = ControlMessage::ChatText {
+            text: "你好 MeshDesk".to_string(),
+        };
+        let chat_json = serde_json::to_vec(&chat).expect("serialize chat");
+        match serde_json::from_slice::<ControlMessage>(&chat_json).expect("parse chat") {
+            ControlMessage::ChatText { text } => assert_eq!(text, "你好 MeshDesk"),
             other => panic!("unexpected message: {other:?}"),
         }
     }

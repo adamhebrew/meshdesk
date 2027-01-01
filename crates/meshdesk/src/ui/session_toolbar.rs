@@ -177,6 +177,16 @@ pub fn render_session_toolbar(
                             actions.push(UiAction::ToggleSessionChat(sid));
                         }
                         if ui
+                            .selectable_label(false, "文件")
+                            .on_hover_text("打开该设备的文件传输标签页")
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenFiles {
+                                peer_id: session.peer_id.clone(),
+                                display_name: session.display_name.clone(),
+                            });
+                        }
+                        if ui
                             .selectable_label(
                                 session.fullscreen,
                                 if session.fullscreen { "退出全屏" } else { "全屏" },

@@ -13,8 +13,8 @@ use meshdesk_media::convert::ColorSpace;
 use meshdesk_media::freshness::FreshnessSlot;
 use meshdesk_proto::{
     ALPN, ALPN_V2, ControlMessage, ControlProtocol, HostDesktopState, InputEvent,
-    MAX_CLIPBOARD_BYTES, encode_mouse_move_datagram, read_control_frame, read_video_frame,
-    write_control_frame,
+    MAX_CHAT_BYTES, MAX_CLIPBOARD_BYTES, encode_mouse_move_datagram, read_control_frame,
+    read_video_frame, write_control_frame,
 };
 use meshdesk_transport::path::{ActivePathKind, inspect_active_path};
 use tokio::runtime::Handle as TokioHandle;
@@ -311,6 +311,11 @@ async fn run_quic_session_loop(
                             && let Err(err) = clipboard_state.apply_remote_text(text)
                         {
                             debug!(%err, session = sid.0, "failed to apply remote clipboard text");
+                        }
+                    }
+                    Ok(Some(ControlMessage::ChatText { text })) => {
+                        if !text.trim().is_empty() && text.len() <= MAX_CHAT_BYTES {
+                            notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::ChatMessage { session_id: sid, text });
                         }
                     }
                     Ok(None) | Err(_) => break,
