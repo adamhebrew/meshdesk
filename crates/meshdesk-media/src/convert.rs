@@ -88,29 +88,16 @@ fn rgb_to_uv(r: i32, g: i32, b: i32, color_space: ColorSpace) -> (u8, u8) {
     }
 }
 
-#[inline(always)]
-fn box2x2_avg(srow0: &[u8], srow1: &[u8], off0: usize) -> (i32, i32, i32) {
-    let off1 = off0 + 4;
-    let r = (srow0[off0] as i32
-        + srow0[off1] as i32
-        + srow1[off0] as i32
-        + srow1[off1] as i32
-        + 2)
-        >> 2;
-    let g = (srow0[off0 + 1] as i32
-        + srow0[off1 + 1] as i32
-        + srow1[off0 + 1] as i32
-        + srow1[off1 + 1] as i32
-        + 2)
-        >> 2;
-    let b = (srow0[off0 + 2] as i32
-        + srow0[off1 + 2] as i32
-        + srow1[off0 + 2] as i32
-        + srow1[off1 + 2] as i32
-        + 2)
-        >> 2;
-    (r, g, b)
-}
+
+const RECIP16_LUT: [u32; 65] = {
+    let mut lut = [0u32; 65];
+    let mut i = 1usize;
+    while i <= 64 {
+        lut[i] = ((1u32 << 16) + (i as u32 / 2)) / (i as u32);
+        i += 1;
+    }
+    lut
+};
 
 #[inline(always)]
 fn sample_box_rgb(
@@ -121,26 +108,53 @@ fn sample_box_rgb(
     y0: usize,
     y1: usize,
 ) -> (i32, i32, i32) {
-    let mut r_sum = 0i32;
-    let mut g_sum = 0i32;
-    let mut b_sum = 0i32;
-    let mut count = 0i32;
+    let w = x1 - x0;
+    let h = y1 - y0;
+    let count = w * h;
+    if count == 1 {
+        let off = y0 * src_stride + x0 * 4;
+        return (rgba[off] as i32, rgba[off + 1] as i32, rgba[off + 2] as i32);
+    }
+    let mut r_sum = 0u32;
+    let mut g_sum = 0u32;
+    let mut b_sum = 0u32;
     for sy in y0..y1 {
-        let row = &rgba[sy * src_stride..(sy + 1) * src_stride];
-        for sx in x0..x1 {
-            let off = sx * 4;
-            r_sum += row[off] as i32;
-            g_sum += row[off + 1] as i32;
-            b_sum += row[off + 2] as i32;
-            count += 1;
+        let row = &rgba[sy * src_stride + x0 * 4..sy * src_stride + x1 * 4];
+        for px in row.as_chunks::<4>().0 {
+            r_sum += px[0] as u32;
+            g_sum += px[1] as u32;
+            b_sum += px[2] as u32;
         }
     }
-    let half = count >> 1;
-    (
-        (r_sum + half) / count,
-        (g_sum + half) / count,
-        (b_sum + half) / count,
-    )
+    match count {
+        2 => (
+            ((r_sum + 1) >> 1) as i32,
+            ((g_sum + 1) >> 1) as i32,
+            ((b_sum + 1) >> 1) as i32,
+        ),
+        4 => (
+            ((r_sum + 2) >> 2) as i32,
+            ((g_sum + 2) >> 2) as i32,
+            ((b_sum + 2) >> 2) as i32,
+        ),
+        n if n <= 64 => {
+            let inv = RECIP16_LUT[n];
+            (
+                ((r_sum * inv + 32_768) >> 16) as i32,
+                ((g_sum * inv + 32_768) >> 16) as i32,
+                ((b_sum * inv + 32_768) >> 16) as i32,
+            )
+        }
+        n => {
+            let c = n as u32;
+            let half = c >> 1;
+            (
+                ((r_sum + half) / c) as i32,
+                ((g_sum + half) / c) as i32,
+                ((b_sum + half) / c) as i32,
+            )
+        }
+    }
 }
 
 /// 缩放查找表复用缓存，消除非 1:1 / 非 2× 缩放路径每帧 `Vec` 堆分配与重复除法。
@@ -259,88 +273,29 @@ pub fn rgba_to_i420_scaled_with_color_cached_into(
     let src_stride = src_w * 4;
 
     if src_w == dst_w && src_h == dst_h {
-        // 1:1 无缩放快路径：2×2 块顺序扫描 + 2×2 均值 UV，消除彩色文字半像素色度偏移
-        for by in 0..uv_h {
-            let dy0 = by * 2;
-            let dy1 = dy0 + 1;
-            let srow0 = &rgba[dy0 * src_stride..(dy0 + 1) * src_stride];
-            let srow1 = &rgba[dy1 * src_stride..(dy1 + 1) * src_stride];
-            let (yrow0, yrow1) = y_plane[dy0 * dst_w..(dy1 + 1) * dst_w].split_at_mut(dst_w);
-            let urow = &mut u_plane[by * uv_w..(by + 1) * uv_w];
-            let vrow = &mut v_plane[by * uv_w..(by + 1) * uv_w];
-
-            for bx in 0..uv_w {
-                let dx0 = bx * 2;
-                let off0 = dx0 * 4;
-                let off1 = off0 + 4;
-
-                let r00 = srow0[off0] as i32;
-                let g00 = srow0[off0 + 1] as i32;
-                let b00 = srow0[off0 + 2] as i32;
-                let r01 = srow0[off1] as i32;
-                let g01 = srow0[off1 + 1] as i32;
-                let b01 = srow0[off1 + 2] as i32;
-                let r10 = srow1[off0] as i32;
-                let g10 = srow1[off0 + 1] as i32;
-                let b10 = srow1[off0 + 2] as i32;
-                let r11 = srow1[off1] as i32;
-                let g11 = srow1[off1 + 1] as i32;
-                let b11 = srow1[off1 + 2] as i32;
-
-                yrow0[dx0] = rgb_to_y(r00, g00, b00, color_space);
-                yrow0[dx0 + 1] = rgb_to_y(r01, g01, b01, color_space);
-                yrow1[dx0] = rgb_to_y(r10, g10, b10, color_space);
-                yrow1[dx0 + 1] = rgb_to_y(r11, g11, b11, color_space);
-
-                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-                let (u, v) = rgb_to_uv(r_avg, g_avg, b_avg, color_space);
-                urow[bx] = u;
-                vrow[bx] = v;
-            }
-        }
+        crate::convert_fast::rgba_to_i420_1to1(
+            rgba,
+            dst_w,
+            dst_h,
+            color_space,
+            y_plane,
+            u_plane,
+            v_plane,
+        );
         return;
     }
 
     if src_w == dst_w * 2 && src_h == dst_h * 2 {
-        // 2× 精确整倍下采样快路径（Retina 2.0×）：每目标像素 2×2 移位均值，零除法
-        for by in 0..uv_h {
-            let dy0 = by * 2;
-            let dy1 = dy0 + 1;
-            let sy0 = dy0 * 2;
-            let srow0 = &rgba[sy0 * src_stride..(sy0 + 1) * src_stride];
-            let srow1 = &rgba[(sy0 + 1) * src_stride..(sy0 + 2) * src_stride];
-            let srow2 = &rgba[(sy0 + 2) * src_stride..(sy0 + 3) * src_stride];
-            let srow3 = &rgba[(sy0 + 3) * src_stride..(sy0 + 4) * src_stride];
-
-            let (yrow0, yrow1) = y_plane[dy0 * dst_w..(dy1 + 1) * dst_w].split_at_mut(dst_w);
-            let urow = &mut u_plane[by * uv_w..(by + 1) * uv_w];
-            let vrow = &mut v_plane[by * uv_w..(by + 1) * uv_w];
-
-            for bx in 0..uv_w {
-                let dx0 = bx * 2;
-                let sx0_off = (dx0 * 2) * 4;
-                let sx1_off = sx0_off + 8;
-
-                let (r00, g00, b00) = box2x2_avg(srow0, srow1, sx0_off);
-                let (r01, g01, b01) = box2x2_avg(srow0, srow1, sx1_off);
-                let (r10, g10, b10) = box2x2_avg(srow2, srow3, sx0_off);
-                let (r11, g11, b11) = box2x2_avg(srow2, srow3, sx1_off);
-
-                yrow0[dx0] = rgb_to_y(r00, g00, b00, color_space);
-                yrow0[dx0 + 1] = rgb_to_y(r01, g01, b01, color_space);
-                yrow1[dx0] = rgb_to_y(r10, g10, b10, color_space);
-                yrow1[dx0 + 1] = rgb_to_y(r11, g11, b11, color_space);
-
-                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-                let (u, v) = rgb_to_uv(r_avg, g_avg, b_avg, color_space);
-                urow[bx] = u;
-                vrow[bx] = v;
-            }
-        }
+        crate::convert_fast::rgba_to_i420_2x(
+            rgba,
+            src_w,
+            dst_w,
+            dst_h,
+            color_space,
+            y_plane,
+            u_plane,
+            v_plane,
+        );
         return;
     }
 
@@ -467,24 +422,6 @@ pub fn rgba_to_i420_scaled(
     yuv
 }
 
-#[inline(always)]
-fn yuv_to_xrgb_bt601(y: u8, r_cr: i32, g_cbcr: i32, b_cb: i32) -> u32 {
-    let c = 298 * ((y as i32) - 16);
-    let r = ((c + r_cr + 128) >> 8).clamp(0, 255) as u32;
-    let g = ((c - g_cbcr + 128) >> 8).clamp(0, 255) as u32;
-    let b = ((c + b_cb + 128) >> 8).clamp(0, 255) as u32;
-    (r << 16) | (g << 8) | b
-}
-
-#[inline(always)]
-fn yuv_to_xrgb_bt709_full(y: u8, r_cr: i32, g_cbcr: i32, b_cb: i32) -> u32 {
-    let c = (y as i32) << 8;
-    let r = ((c + r_cr + 128) >> 8).clamp(0, 255) as u32;
-    let g = ((c - g_cbcr + 128) >> 8).clamp(0, 255) as u32;
-    let b = ((c + b_cb + 128) >> 8).clamp(0, 255) as u32;
-    (r << 16) | (g << 8) | b
-}
-
 /// 将解码后的 I420 (YUV420p，支持任意步长 stride) 按指定色彩空间单遍直接转换为 `0x00RRGGBB` 缓冲。
 #[allow(clippy::too_many_arguments)]
 pub fn i420_to_xrgb_u32_with_color_into(
@@ -504,102 +441,24 @@ pub fn i420_to_xrgb_u32_with_color_into(
         out.clear();
         return;
     }
-
     if out.len() != total {
         out.resize(total, 0);
         if out.capacity() > total.saturating_mul(2) {
             out.shrink_to(total);
         }
     }
-
-    let uv_w = width / 2;
-    let uv_h = height / 2;
-
-    match color_space {
-        ColorSpace::Bt601Studio => {
-            for by in 0..uv_h {
-                let dy0 = by * 2;
-                let dy1 = dy0 + 1;
-                let yrow0 = &y_plane[dy0 * y_stride..dy0 * y_stride + width];
-                let yrow1 = &y_plane[dy1 * y_stride..dy1 * y_stride + width];
-                let urow = &u_plane[by * u_stride..by * u_stride + uv_w];
-                let vrow = &v_plane[by * v_stride..by * v_stride + uv_w];
-
-                let (out_top, out_bot) = out[dy0 * width..(dy1 + 1) * width].split_at_mut(width);
-
-                for bx in 0..uv_w {
-                    let d = (urow[bx] as i32) - 128;
-                    let e = (vrow[bx] as i32) - 128;
-                    let r_cr = 409 * e;
-                    let g_cbcr = 100 * d + 208 * e;
-                    let b_cb = 516 * d;
-
-                    let dx0 = bx * 2;
-                    out_top[dx0] = yuv_to_xrgb_bt601(yrow0[dx0], r_cr, g_cbcr, b_cb);
-                    out_top[dx0 + 1] = yuv_to_xrgb_bt601(yrow0[dx0 + 1], r_cr, g_cbcr, b_cb);
-                    out_bot[dx0] = yuv_to_xrgb_bt601(yrow1[dx0], r_cr, g_cbcr, b_cb);
-                    out_bot[dx0 + 1] = yuv_to_xrgb_bt601(yrow1[dx0 + 1], r_cr, g_cbcr, b_cb);
-                }
-            }
-
-            if (height & 1) != 0 {
-                let dy = height - 1;
-                let uy = (dy / 2).min(uv_h.saturating_sub(1));
-                let yrow = &y_plane[dy * y_stride..dy * y_stride + width];
-                let urow = &u_plane[uy * u_stride..];
-                let vrow = &v_plane[uy * v_stride..];
-                let orow = &mut out[dy * width..(dy + 1) * width];
-                for dx in 0..width {
-                    let ux = (dx / 2).min(uv_w.saturating_sub(1));
-                    let d = (urow[ux] as i32) - 128;
-                    let e = (vrow[ux] as i32) - 128;
-                    orow[dx] = yuv_to_xrgb_bt601(yrow[dx], 409 * e, 100 * d + 208 * e, 516 * d);
-                }
-            }
-        }
-        ColorSpace::Bt709Full => {
-            for by in 0..uv_h {
-                let dy0 = by * 2;
-                let dy1 = dy0 + 1;
-                let yrow0 = &y_plane[dy0 * y_stride..dy0 * y_stride + width];
-                let yrow1 = &y_plane[dy1 * y_stride..dy1 * y_stride + width];
-                let urow = &u_plane[by * u_stride..by * u_stride + uv_w];
-                let vrow = &v_plane[by * v_stride..by * v_stride + uv_w];
-
-                let (out_top, out_bot) = out[dy0 * width..(dy1 + 1) * width].split_at_mut(width);
-
-                for bx in 0..uv_w {
-                    let d = (urow[bx] as i32) - 128;
-                    let e = (vrow[bx] as i32) - 128;
-                    let r_cr = 403 * e;
-                    let g_cbcr = 48 * d + 120 * e;
-                    let b_cb = 475 * d;
-
-                    let dx0 = bx * 2;
-                    out_top[dx0] = yuv_to_xrgb_bt709_full(yrow0[dx0], r_cr, g_cbcr, b_cb);
-                    out_top[dx0 + 1] = yuv_to_xrgb_bt709_full(yrow0[dx0 + 1], r_cr, g_cbcr, b_cb);
-                    out_bot[dx0] = yuv_to_xrgb_bt709_full(yrow1[dx0], r_cr, g_cbcr, b_cb);
-                    out_bot[dx0 + 1] = yuv_to_xrgb_bt709_full(yrow1[dx0 + 1], r_cr, g_cbcr, b_cb);
-                }
-            }
-
-            if (height & 1) != 0 {
-                let dy = height - 1;
-                let uy = (dy / 2).min(uv_h.saturating_sub(1));
-                let yrow = &y_plane[dy * y_stride..dy * y_stride + width];
-                let urow = &u_plane[uy * u_stride..];
-                let vrow = &v_plane[uy * v_stride..];
-                let orow = &mut out[dy * width..(dy + 1) * width];
-                for dx in 0..width {
-                    let ux = (dx / 2).min(uv_w.saturating_sub(1));
-                    let d = (urow[ux] as i32) - 128;
-                    let e = (vrow[ux] as i32) - 128;
-                    orow[dx] =
-                        yuv_to_xrgb_bt709_full(yrow[dx], 403 * e, 48 * d + 120 * e, 475 * d);
-                }
-            }
-        }
-    }
+    crate::convert_fast::i420_to_xrgb_u32_lut(
+        y_plane,
+        u_plane,
+        v_plane,
+        y_stride,
+        u_stride,
+        v_stride,
+        width,
+        height,
+        color_space,
+        out,
+    );
 }
 
 /// 将解码后的 I420 (YUV420p，支持任意步长 stride) 单遍直接转换为渲染表面所需的 `0x00RRGGBB` 缓冲
@@ -630,24 +489,6 @@ pub fn i420_to_xrgb_u32_into(
     );
 }
 
-#[inline(always)]
-fn write_yuv_rgba_bt601(dst: &mut [u8], y: u8, r_cr: i32, g_cbcr: i32, b_cb: i32) {
-    let c = 298 * ((y as i32) - 16);
-    dst[0] = ((c + r_cr + 128) >> 8).clamp(0, 255) as u8;
-    dst[1] = ((c - g_cbcr + 128) >> 8).clamp(0, 255) as u8;
-    dst[2] = ((c + b_cb + 128) >> 8).clamp(0, 255) as u8;
-    dst[3] = 255;
-}
-
-#[inline(always)]
-fn write_yuv_rgba_bt709_full(dst: &mut [u8], y: u8, r_cr: i32, g_cbcr: i32, b_cb: i32) {
-    let c = (y as i32) << 8;
-    dst[0] = ((c + r_cr + 128) >> 8).clamp(0, 255) as u8;
-    dst[1] = ((c - g_cbcr + 128) >> 8).clamp(0, 255) as u8;
-    dst[2] = ((c + b_cb + 128) >> 8).clamp(0, 255) as u8;
-    dst[3] = 255;
-}
-
 /// 将解码后的 I420 (YUV420p，支持任意步长 stride) 单遍直接写入紧凑 RGBA8 缓冲（`[R, G, B, 255]`），
 /// 彻底消除 `I420 → XRGB u32 → RGBA8` 二次内存遍历与额外 16~33MB/帧 带宽开销。
 #[allow(clippy::too_many_arguments)]
@@ -674,115 +515,18 @@ pub fn i420_to_rgba8_with_color_into(
             out.shrink_to(byte_len);
         }
     }
-
-    let uv_w = width / 2;
-    let uv_h = height / 2;
-    let row_bytes = width * 4;
-
-    match color_space {
-        ColorSpace::Bt601Studio => {
-            for by in 0..uv_h {
-                let dy0 = by * 2;
-                let dy1 = dy0 + 1;
-                let yrow0 = &y_plane[dy0 * y_stride..dy0 * y_stride + width];
-                let yrow1 = &y_plane[dy1 * y_stride..dy1 * y_stride + width];
-                let urow = &u_plane[by * u_stride..by * u_stride + uv_w];
-                let vrow = &v_plane[by * v_stride..by * v_stride + uv_w];
-
-                let (out_top, out_bot) =
-                    out[dy0 * row_bytes..(dy1 + 1) * row_bytes].split_at_mut(row_bytes);
-
-                for bx in 0..uv_w {
-                    let d = (urow[bx] as i32) - 128;
-                    let e = (vrow[bx] as i32) - 128;
-                    let r_cr = 409 * e;
-                    let g_cbcr = 100 * d + 208 * e;
-                    let b_cb = 516 * d;
-
-                    let dx0 = bx * 2;
-                    let off0 = dx0 * 4;
-                    let off1 = off0 + 4;
-                    write_yuv_rgba_bt601(&mut out_top[off0..off0 + 4], yrow0[dx0], r_cr, g_cbcr, b_cb);
-                    write_yuv_rgba_bt601(&mut out_top[off1..off1 + 4], yrow0[dx0 + 1], r_cr, g_cbcr, b_cb);
-                    write_yuv_rgba_bt601(&mut out_bot[off0..off0 + 4], yrow1[dx0], r_cr, g_cbcr, b_cb);
-                    write_yuv_rgba_bt601(&mut out_bot[off1..off1 + 4], yrow1[dx0 + 1], r_cr, g_cbcr, b_cb);
-                }
-            }
-
-            if (height & 1) != 0 {
-                let dy = height - 1;
-                let uy = (dy / 2).min(uv_h.saturating_sub(1));
-                let yrow = &y_plane[dy * y_stride..dy * y_stride + width];
-                let urow = &u_plane[uy * u_stride..];
-                let vrow = &v_plane[uy * v_stride..];
-                let orow = &mut out[dy * row_bytes..(dy + 1) * row_bytes];
-                for (dx, &y) in yrow.iter().enumerate() {
-                    let ux = (dx / 2).min(uv_w.saturating_sub(1));
-                    let d = (urow[ux] as i32) - 128;
-                    let e = (vrow[ux] as i32) - 128;
-                    let off = dx * 4;
-                    write_yuv_rgba_bt601(
-                        &mut orow[off..off + 4],
-                        y,
-                        409 * e,
-                        100 * d + 208 * e,
-                        516 * d,
-                    );
-                }
-            }
-        }
-        ColorSpace::Bt709Full => {
-            for by in 0..uv_h {
-                let dy0 = by * 2;
-                let dy1 = dy0 + 1;
-                let yrow0 = &y_plane[dy0 * y_stride..dy0 * y_stride + width];
-                let yrow1 = &y_plane[dy1 * y_stride..dy1 * y_stride + width];
-                let urow = &u_plane[by * u_stride..by * u_stride + uv_w];
-                let vrow = &v_plane[by * v_stride..by * v_stride + uv_w];
-
-                let (out_top, out_bot) =
-                    out[dy0 * row_bytes..(dy1 + 1) * row_bytes].split_at_mut(row_bytes);
-
-                for bx in 0..uv_w {
-                    let d = (urow[bx] as i32) - 128;
-                    let e = (vrow[bx] as i32) - 128;
-                    let r_cr = 403 * e;
-                    let g_cbcr = 48 * d + 120 * e;
-                    let b_cb = 475 * d;
-
-                    let dx0 = bx * 2;
-                    let off0 = dx0 * 4;
-                    let off1 = off0 + 4;
-                    write_yuv_rgba_bt709_full(&mut out_top[off0..off0 + 4], yrow0[dx0], r_cr, g_cbcr, b_cb);
-                    write_yuv_rgba_bt709_full(&mut out_top[off1..off1 + 4], yrow0[dx0 + 1], r_cr, g_cbcr, b_cb);
-                    write_yuv_rgba_bt709_full(&mut out_bot[off0..off0 + 4], yrow1[dx0], r_cr, g_cbcr, b_cb);
-                    write_yuv_rgba_bt709_full(&mut out_bot[off1..off1 + 4], yrow1[dx0 + 1], r_cr, g_cbcr, b_cb);
-                }
-            }
-
-            if (height & 1) != 0 {
-                let dy = height - 1;
-                let uy = (dy / 2).min(uv_h.saturating_sub(1));
-                let yrow = &y_plane[dy * y_stride..dy * y_stride + width];
-                let urow = &u_plane[uy * u_stride..];
-                let vrow = &v_plane[uy * v_stride..];
-                let orow = &mut out[dy * row_bytes..(dy + 1) * row_bytes];
-                for (dx, &y) in yrow.iter().enumerate() {
-                    let ux = (dx / 2).min(uv_w.saturating_sub(1));
-                    let d = (urow[ux] as i32) - 128;
-                    let e = (vrow[ux] as i32) - 128;
-                    let off = dx * 4;
-                    write_yuv_rgba_bt709_full(
-                        &mut orow[off..off + 4],
-                        y,
-                        403 * e,
-                        48 * d + 120 * e,
-                        475 * d,
-                    );
-                }
-            }
-        }
-    }
+    crate::convert_fast::i420_to_rgba8_lut(
+        y_plane,
+        u_plane,
+        v_plane,
+        y_stride,
+        u_stride,
+        v_stride,
+        width,
+        height,
+        color_space,
+        out,
+    );
 }
 
 /// 将 RGBA8 字节流转换为渲染表面所需的 `0x00RRGGBB` u32 帧缓冲。
@@ -1019,5 +763,36 @@ mod tests {
             &mut yuv2,
         );
         assert_eq!(yuv1, yuv2);
+    }
+
+    #[test]
+    #[ignore = "run with --release -- --ignored --nocapture"]
+    fn bench_1440p_to_1080p_downscale_i420() {
+        let (sw, sh, dw, dh) = (2560usize, 1440usize, 1920usize, 1080usize);
+        let mut rgba = vec![0u8; sw * sh * 4];
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i % 251) as u8;
+            px[1] = ((i * 5) % 251) as u8;
+            px[2] = ((i * 11) % 251) as u8;
+            px[3] = 255;
+        }
+        let mut lut = ScaleLutCache::default();
+        let mut yuv = Vec::new();
+        let iters = 20u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            rgba_to_i420_scaled_with_color_cached_into(
+                &rgba,
+                sw,
+                sh,
+                dw,
+                dh,
+                ColorSpace::Bt709Full,
+                &mut lut,
+                &mut yuv,
+            );
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        println!("[BENCH downscale 1440p->1080p BT.709] avg={avg_ms:.2}ms");
     }
 }

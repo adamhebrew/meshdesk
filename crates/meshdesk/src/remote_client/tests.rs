@@ -45,6 +45,7 @@ impl LoopbackHarness {
             enable_audio: false,
             default_monitor: 0,
             default_bitrate_kbps: 2000,
+            codec_backend: None,
         };
 
         let router = spawn_host_router(host_ep, Arc::new(RwLock::new(host_cfg)));
@@ -249,6 +250,7 @@ async fn loopback_allowlist_denial_surfaces_structured_reason() -> Result<()> {
         enable_audio: false,
         default_monitor: 0,
         default_bitrate_kbps: 2000,
+        codec_backend: None,
     };
     let router = spawn_host_router(host_ep, Arc::new(RwLock::new(host_cfg)));
 
@@ -397,5 +399,180 @@ async fn loopback_recursive_directory_push_list_and_pull() -> Result<()> {
     assert_eq!(tokio::fs::read(&saved).await?, b_bytes);
 
     h.shutdown().await;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct DatagramProbeHandler {
+    tx: tokio::sync::mpsc::Sender<meshdesk_proto::InputEvent>,
+}
+
+impl iroh::protocol::ProtocolHandler for DatagramProbeHandler {
+    async fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+        while let Ok(bytes) = connection.read_datagram().await {
+            if let Some(ev) = meshdesk_proto::decode_mouse_move_datagram(&bytes) {
+                let _ = self.tx.send(ev).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn loopback_quic_datagram_mouse_move_roundtrip() -> Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let server_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .transport_config(meshdesk_transport::default_quic_transport_config())
+        .alpns(vec![meshdesk_proto::ALPN_V2.to_vec()])
+        .bind()
+        .await?;
+    let server_addr = server_ep.addr();
+    let router = Router::builder(server_ep)
+        .accept(meshdesk_proto::ALPN_V2, DatagramProbeHandler { tx })
+        .spawn();
+
+    let client_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .transport_config(meshdesk_transport::default_quic_transport_config())
+        .bind()
+        .await?;
+    let conn = client_ep.connect(server_addr, meshdesk_proto::ALPN_V2).await?;
+    let dg = meshdesk_proto::encode_mouse_move_datagram(0.75, 0.25);
+    conn.send_datagram(bytes::Bytes::copy_from_slice(&dg))?;
+
+    let received = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("datagram should arrive within 3s")
+        .expect("channel should yield event");
+    assert!(matches!(
+        received,
+        meshdesk_proto::InputEvent::MouseMove { x, y }
+            if (x - 0.75).abs() < 1e-6 && (y - 0.25).abs() < 1e-6
+    ));
+
+    conn.close(0u32.into(), b"done");
+    client_ep.close().await;
+    let _ = router.shutdown().await;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct VideoLoopbackBenchHandler {
+    done_tx: tokio::sync::mpsc::UnboundedSender<(u64, std::time::Instant)>,
+}
+
+impl iroh::protocol::ProtocolHandler for VideoLoopbackBenchHandler {
+    async fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+        let mut decoder = match meshdesk_media::codec::H264Decoder::new() {
+            Ok(d) => d,
+            Err(_) => return Ok(()),
+        };
+        let mut reuse_rgba = Vec::new();
+        while let Ok(mut uni) = connection.accept_uni().await {
+            if let Ok((hdr, payload)) = meshdesk_proto::read_video_frame(&mut uni).await {
+                let cs = if hdr.is_bt709_full() {
+                    meshdesk_media::convert::ColorSpace::Bt709Full
+                } else {
+                    meshdesk_media::convert::ColorSpace::Bt601Studio
+                };
+                if let Ok(Some(_)) = decoder.decode_to_rgba_with_color_reuse(
+                    hdr.frame_id,
+                    &payload,
+                    cs,
+                    &mut reuse_rgba,
+                ) {
+                    let _ = self.done_tx.send((hdr.frame_id, std::time::Instant::now()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "run with --release -- --ignored --nocapture"]
+async fn bench_loopback_quic_video_and_datagram_latency() -> Result<()> {
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .transport_config(meshdesk_transport::default_quic_transport_config())
+        .alpns(vec![meshdesk_proto::ALPN_V2.to_vec()])
+        .bind()
+        .await?;
+    let server_addr = server_ep.addr();
+    let router = Router::builder(server_ep)
+        .accept(meshdesk_proto::ALPN_V2, VideoLoopbackBenchHandler { done_tx })
+        .spawn();
+
+    let client_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .transport_config(meshdesk_transport::default_quic_transport_config())
+        .bind()
+        .await?;
+    let conn = client_ep.connect(server_addr, meshdesk_proto::ALPN_V2).await?;
+
+    let (w, h) = (1280usize, 720usize);
+    let mut enc = meshdesk_media::codec::H264Encoder::with_settings_and_color(
+        w,
+        4000,
+        30,
+        meshdesk_media::convert::ColorSpace::Bt709Full,
+    )?;
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut latencies_ms = Vec::with_capacity(20);
+
+    for i in 1..=20u64 {
+        for (idx, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((idx + i as usize * 17) & 0xFF) as u8;
+            px[1] = ((idx * 3 + i as usize * 7) & 0xFF) as u8;
+            px[2] = ((idx * 5) & 0xFF) as u8;
+            px[3] = 255;
+        }
+        let t0 = std::time::Instant::now();
+        let pkt = enc.encode_rgba(&rgba, w, h, i == 1)?;
+        let flags = (if pkt.keyframe {
+            meshdesk_proto::FLAG_KEYFRAME
+        } else {
+            0
+        }) | meshdesk_proto::FLAG_COLOR_BT709_FULL;
+        let hdr = meshdesk_proto::VideoFrameHeader {
+            frame_id: i,
+            pts_us: i * 33_333,
+            width: pkt.width,
+            height: pkt.height,
+            codec: meshdesk_proto::CODEC_H264,
+            flags,
+            payload_len: pkt.data.len() as u32,
+        };
+        let mut uni = conn.open_uni().await?;
+        meshdesk_proto::write_video_frame(&mut uni, &hdr, &pkt.data).await?;
+        let _ = uni.finish();
+
+        let (ack_id, t_done) = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+            .await
+            .expect("decoded frame timeout")
+            .expect("channel open");
+        assert_eq!(ack_id, i);
+        latencies_ms.push(t_done.saturating_duration_since(t0).as_secs_f64() * 1000.0);
+    }
+
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50 = latencies_ms[latencies_ms.len() / 2];
+    let p95 = latencies_ms[(latencies_ms.len() * 95) / 100];
+    println!(
+        "[BENCH loopback QUIC 720p E2E] frames={} | P50={p50:.2}ms | P95={p95:.2}ms",
+        latencies_ms.len()
+    );
+
+    conn.close(0u32.into(), b"bench done");
+    client_ep.close().await;
+    let _ = router.shutdown().await;
     Ok(())
 }

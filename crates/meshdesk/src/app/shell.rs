@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use iroh::Endpoint;
@@ -11,6 +11,7 @@ use tokio::runtime::Handle as TokioHandle;
 
 use crate::console_state::ConsoleState;
 use crate::console_tasks::{ConsoleTaskCoordinator, RepaintHook};
+use crate::host_service::HostUiBridge;
 use crate::remote_client::IrohRemoteClient;
 use crate::render::texture_presenter::VideoTexturePresenter;
 use crate::session::manager::{SessionEvent, SessionLaunchParams, SessionManager};
@@ -22,9 +23,12 @@ use crate::ui::home_devices::HomeDeviceCommand;
 use crate::ui::modals::render_incoming_approval_modal;
 use crate::ui::palette::UiTheme;
 use crate::ui::session_toolbar::render_session_toolbar;
-use crate::ui::session_viewport::render_session_viewport;
+use crate::ui::session_viewport::{coalesce_input_events, render_session_viewport};
 use crate::ui::settings_view::SettingsCommand;
 use crate::ui::tab_bar::render_tab_bar;
+use crate::ui::viewport_input::ViewportInputTracker;
+
+use super::shell_host::IncomingHostSessionUi;
 
 /// 单窗口多标签客户端主应用壳层。
 pub struct MeshDeskShell {
@@ -33,9 +37,14 @@ pub struct MeshDeskShell {
     pub(super) console: ConsoleState,
     pub(super) tasks: ConsoleTaskCoordinator,
     pub(super) workspace: WorkspaceState,
-    sessions: SessionManager,
-    presenters: HashMap<SessionId, VideoTexturePresenter>,
+    pub(super) sessions: SessionManager,
+    pub(super) host_bridge: Option<HostUiBridge>,
+    pub(super) incoming_session: Option<IncomingHostSessionUi>,
+    pub(super) presenters: HashMap<SessionId, VideoTexturePresenter>,
+    input_trackers: HashMap<SessionId, ViewportInputTracker>,
     chat_drafts: HashMap<SessionId, String>,
+    pub(super) notice_shown_at: Option<Instant>,
+    pub(super) last_notice_key: Option<(String, bool)>,
     pub(super) allow_peer_input: String,
     pub(super) ca_pem_input: String,
     repaint_hook: RepaintHook,
@@ -49,25 +58,20 @@ impl MeshDeskShell {
         console: ConsoleState,
         endpoint: Endpoint,
         rt_handle: TokioHandle,
+        host_bridge: Option<HostUiBridge>,
     ) -> Self {
         let repaint_ctx = cc.egui_ctx.clone();
         let repaint_hook: RepaintHook = Arc::new(move || repaint_ctx.request_repaint());
+        if let Some(b) = &host_bridge { b.set_repaint_hook(Arc::clone(&repaint_hook)); }
         let remote_client = Arc::new(IrohRemoteClient::new(endpoint.clone()));
         let tasks = ConsoleTaskCoordinator::new(rt_handle.clone(), remote_client);
         tasks.refresh_autostart_async(Some(Arc::clone(&repaint_hook)));
         let sessions = SessionManager::new(endpoint, rt_handle, Arc::clone(&repaint_hook));
-
         Self {
-            local_peer_id,
-            local_ticket,
-            console,
-            tasks,
-            workspace: WorkspaceState::new(),
-            sessions,
-            presenters: HashMap::new(),
-            chat_drafts: HashMap::new(),
-            allow_peer_input: String::new(),
-            ca_pem_input: String::new(),
+            local_peer_id, local_ticket, console, tasks, workspace: WorkspaceState::new(),
+            sessions, host_bridge, incoming_session: None, presenters: HashMap::new(),
+            input_trackers: HashMap::new(), chat_drafts: HashMap::new(), notice_shown_at: None,
+            last_notice_key: None, allow_peer_input: String::new(), ca_pem_input: String::new(),
             repaint_hook,
         }
     }
@@ -82,6 +86,8 @@ impl MeshDeskShell {
     }
 
     fn drain_background_events(&mut self) {
+        self.drain_host_events();
+        self.drain_file_events();
         let report = self.tasks.drain();
         for (message, is_error) in report.notices {
             let _ = self.workspace.apply(UiAction::SetNotice { message, is_error });
@@ -113,6 +119,9 @@ impl MeshDeskShell {
                         .workspace
                         .apply(UiAction::SetSessionHostLocked(session_id, locked, message));
                     self.run_effects(effects);
+                }
+                SessionEvent::ChatMessage { session_id, text } => {
+                    let _ = self.workspace.apply(UiAction::ReceiveSessionChat(session_id, text));
                 }
                 SessionEvent::Disconnected { session_id, reason } => {
                     if let Some(s) = self.workspace.remotes.get_mut(&session_id) {
@@ -150,6 +159,7 @@ impl MeshDeskShell {
                                 bitrate_kbps: d.client_bitrate_kbps,
                                 monitor_index: d.client_monitor,
                                 view_only: *view_only,
+                                codec_backend: Some(d.codec_backend.clone()),
                             },
                         );
                         self.presenters
@@ -162,16 +172,22 @@ impl MeshDeskShell {
                         });
                     }
                 },
+                StateEffect::StartFileSession { session_id, peer_id } => {
+                    self.start_file_session(*session_id, peer_id);
+                }
                 StateEffect::PauseSessionVideo(id) => {
                     if let Some(p) = self.presenters.get_mut(id) {
                         p.clear();
                     }
+                    self.input_trackers.remove(id);
                     self.sessions.execute_effect(&eff);
                 }
                 StateEffect::CloseSession(id) => {
-                    self.presenters.remove(id);
-                    self.chat_drafts.remove(id);
+                    self.presenters.remove(id); self.input_trackers.remove(id); self.chat_drafts.remove(id);
                     self.sessions.execute_effect(&eff);
+                }
+                StateEffect::ResolveIncomingApproval { request_id, accepted, allow_input, allow_audio, allow_file_transfer, allow_clipboard } => {
+                    self.resolve_incoming_approval(*request_id, *accepted, *allow_input, *allow_audio, *allow_file_transfer, *allow_clipboard);
                 }
                 _ => self.sessions.execute_effect(&eff),
             }
@@ -289,16 +305,13 @@ impl eframe::App for MeshDeskShell {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_background_events();
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            let eff = self.workspace.apply(UiAction::ExitFullscreenIfActive);
-            self.run_effects(eff);
-        }
-
         let theme = UiTheme::for_dark(self.workspace.home.dark_mode);
         let mut actions = Vec::new();
         let mut home_cmds = Vec::new();
         let mut settings_cmds = Vec::new();
         let mut pending_inputs: Vec<(SessionId, InputEvent)> = Vec::new();
+
+        self.handle_global_shortcuts(ctx, &mut actions, &mut settings_cmds);
 
         if !self.workspace.is_immersive_fullscreen() {
             render_tab_bar(
@@ -308,62 +321,63 @@ impl eframe::App for MeshDeskShell {
                 theme,
                 &mut actions,
             );
-            self.render_notice_bar(ctx, theme, &mut actions);
         }
 
+        let active_tab = self.workspace.tabs.active();
+        let central_margin = if matches!(active_tab, TabId::Remote(_)) {
+            egui::Margin::same(0)
+        } else {
+            egui::Margin::same(12)
+        };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(theme.bg_canvas)
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(central_margin),
             )
-            .show(ctx, |ui| match self.workspace.tabs.active() {
+            .show(ctx, |ui| match active_tab {
                 TabId::Home => self.render_home_tab(ui, theme, &mut actions, &mut home_cmds),
                 TabId::Settings => {
                     self.render_settings_tab(ui, theme, &mut actions, &mut settings_cmds);
                 }
                 TabId::Remote(sid) => {
                     if let Some(frame) = self.sessions.take_latest_frame(sid) {
-                        if let (Some(sess), Some(pres)) =
-                            (self.workspace.remotes.get(&sid), self.presenters.get_mut(&sid))
-                        {
-                            let tex_name = format!("meshdesk_remote_{}", sid.0);
-                            pres.present_if_newer(ctx, &tex_name, &frame, sess.scale_mode);
+                        if let (Some(sess), Some(pres)) = (self.workspace.remotes.get_mut(&sid), self.presenters.get_mut(&sid)) {
+                            pres.present_if_newer(ctx, &format!("meshdesk_remote_{}", sid.0), &frame, sess.scale_mode);
+                            let st = pres.upload_stats();
+                            (sess.telemetry.partial_uploads, sess.telemetry.full_uploads, sess.telemetry.skipped_static_frames) =
+                                (st.partial_uploads, st.full_uploads, st.skipped_static);
                         }
                         self.sessions.recycle_frame(frame);
                     }
+                    self.sync_active_remote_viewport(ctx, ui.available_size(), sid);
                     if let (Some(sess), Some(pres)) =
                         (self.workspace.remotes.get(&sid), self.presenters.get(&sid))
                     {
+                        let tracker = self.input_trackers.entry(sid).or_default();
                         let draft = self.chat_drafts.entry(sid).or_default();
                         let mut sess_inputs = Vec::new();
                         render_session_viewport(
                             ui,
                             sess,
                             pres,
+                            tracker,
                             draft,
                             theme,
                             &mut actions,
                             &mut sess_inputs,
                         );
-                        for ev in sess_inputs {
+                        for ev in coalesce_input_events(sess_inputs) {
                             pending_inputs.push((sid, ev));
                         }
                         render_session_toolbar(ctx, sess, theme, &mut actions);
                     }
                 }
-                TabId::Files(sid) => {
-                    if let Some(fs) = self.workspace.file_sessions.get(&sid) {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(format!(
-                                "文件传输会话：{}（{}）",
-                                fs.display_name, fs.status_message
-                            ));
-                        });
-                    }
-                }
+                TabId::Files(sid) => self.render_files_tab(ctx, ui, theme, sid),
             });
 
+        self.render_host_session_overlay(ctx, theme);
+        self.render_notice_toast(ctx, theme, &mut actions);
         if let Some(prompt) = self.workspace.home.incoming_prompt.as_mut() {
             render_incoming_approval_modal(ctx, prompt, theme, &mut actions);
         }
@@ -377,5 +391,6 @@ impl eframe::App for MeshDeskShell {
         }
         self.handle_home_commands(home_cmds);
         self.handle_settings_commands(settings_cmds);
+        self.sync_notice_timer();
     }
 }

@@ -11,6 +11,9 @@
 key_path = "meshdesk.key"
 # 可选：会话访问口令（保存时自动托管至 macOS Keychain / Windows DPAPI，落盘仅保留 "__KEYSTORE__" 哨兵）
 # access_token = "replace-with-a-strong-passphrase"
+# H.264 编解码后端策略："auto"（默认，优先 macOS VideoToolbox / Windows Media Foundation 硬件加速，自动回退 OpenH264）| "hw" | "sw"
+# 可通过环境变量 MESHDESK_CODEC_BACKEND 覆盖
+codec_backend = "auto"
 
 # ================= 本机被控服务配置 =================
 [host]

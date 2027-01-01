@@ -47,6 +47,8 @@ pub struct AppConfig {
     pub key_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec_backend: Option<String>,
     #[serde(default)]
     pub host: HostProfile,
     #[serde(default)]

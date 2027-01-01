@@ -32,6 +32,10 @@ impl WorkspaceState {
             UiAction::ToggleSessionClipboard(id) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.clipboard_sync = !s.clipboard_sync;
+                    effects.push(StateEffect::ApplySessionClipboard {
+                        session_id: id,
+                        enabled: s.clipboard_sync,
+                    });
                 }
             }
             UiAction::SetSessionQuality(id, q) => {
@@ -46,6 +50,17 @@ impl WorkspaceState {
             UiAction::SetSessionScaleMode(id, m) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.scale_mode = m;
+                }
+            }
+            UiAction::ToggleSessionMatchHostDisplay(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.match_host_display = !s.match_host_display;
+                }
+            }
+            UiAction::RestoreSessionHostDisplay(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.match_host_display = false;
+                    effects.push(StateEffect::RestoreHostDisplay(id));
                 }
             }
             UiAction::ToggleSessionKeymap(id) => {
@@ -97,6 +112,27 @@ impl WorkspaceState {
             UiAction::ToggleToolbarPopover(id, pop) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.toggle_popover(pop);
+                }
+            }
+            UiAction::CloseToolbarPopover(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.open_popover = None;
+                }
+            }
+            UiAction::ReconnectSession(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.host_locked = false;
+                    s.open_popover = None;
+                    s.status_banner = "正在重新建立 QUIC 连接...".to_string();
+                    let peer_id = s.peer_id.clone();
+                    let view_only = s.view_only;
+                    self.tabs.set_tab_path(TabId::Remote(id), super::session::LinkPathKind::Connecting);
+                    effects.push(StateEffect::CloseSession(id));
+                    effects.push(StateEffect::StartRemoteSession {
+                        session_id: id,
+                        peer_id,
+                        view_only,
+                    });
                 }
             }
             UiAction::SwitchSessionMonitor(id, idx) => {

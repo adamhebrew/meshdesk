@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
 use iroh::{Endpoint, EndpointAddr};
 use meshdesk_media::freshness::FreshnessSlot;
@@ -13,8 +14,10 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::console_tasks::RepaintHook;
 use crate::render::frame_pool::{FrameBufferPool, RgbaFrame};
 use crate::state::actions::StateEffect;
-use crate::state::session::{SessionId, SessionTelemetry};
+use crate::state::session::{QualityPreset, SessionId, SessionTelemetry, ViewportScaleMode};
 
+use super::file_worker::FileSessionManager;
+use super::viewport_sync::{ViewportPoll, ViewportSyncTracker};
 use super::worker::{RemoteWorkerConfig, spawn_remote_worker};
 
 /// 后台会话推送给主 UI 线程的轻量状态事件（严格事件驱动，不携带大帧像素）。
@@ -33,6 +36,10 @@ pub enum SessionEvent {
         locked: bool,
         message: String,
     },
+    ChatMessage {
+        session_id: SessionId,
+        text: String,
+    },
     Disconnected {
         session_id: SessionId,
         reason: String,
@@ -49,18 +56,21 @@ pub struct SessionLaunchParams {
     pub bitrate_kbps: u32,
     pub monitor_index: usize,
     pub view_only: bool,
+    pub codec_backend: Option<String>,
 }
 
 struct ActiveRemoteHandle {
     stop_flag: Arc<AtomicBool>,
     video_paused: Arc<AtomicBool>,
     muted_flag: Arc<AtomicBool>,
+    clipboard_enabled: Arc<AtomicBool>,
     prio_tx: tokio_mpsc::Sender<ControlMessage>,
     ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
     latest_frame: Arc<FreshnessSlot<RgbaFrame>>,
+    viewport_sync: ViewportSyncTracker,
 }
 
-/// 统一管理所有打开中的远控会话，共享唯一 `iroh::Endpoint` 与全局 `FrameBufferPool`。
+/// 统一管理所有打开中的远控会话与文件传输会话，共享唯一 `iroh::Endpoint` 与全局 `FrameBufferPool`。
 pub struct SessionManager {
     endpoint: Endpoint,
     rt_handle: TokioHandle,
@@ -69,11 +79,13 @@ pub struct SessionManager {
     ev_tx: std_mpsc::Sender<SessionEvent>,
     ev_rx: std_mpsc::Receiver<SessionEvent>,
     actives: HashMap<SessionId, ActiveRemoteHandle>,
+    pub files: FileSessionManager,
 }
 
 impl SessionManager {
     pub fn new(endpoint: Endpoint, rt_handle: TokioHandle, repaint: RepaintHook) -> Self {
         let (ev_tx, ev_rx) = std_mpsc::channel();
+        let files = FileSessionManager::new(endpoint.clone(), rt_handle.clone(), Arc::clone(&repaint));
         Self {
             endpoint,
             rt_handle,
@@ -83,6 +95,7 @@ impl SessionManager {
             ev_tx,
             ev_rx,
             actives: HashMap::new(),
+            files,
         }
     }
 
@@ -101,6 +114,7 @@ impl SessionManager {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let video_paused = Arc::new(AtomicBool::new(false));
         let muted_flag = Arc::new(AtomicBool::new(false));
+        let clipboard_enabled = Arc::new(AtomicBool::new(true));
         let latest_frame = FreshnessSlot::<RgbaFrame>::shared();
         let (prio_tx, prio_rx) = tokio_mpsc::channel::<ControlMessage>(64);
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ControlMessage>(256);
@@ -112,9 +126,13 @@ impl SessionManager {
             params,
             stop_flag: Arc::clone(&stop_flag),
             video_paused: Arc::clone(&video_paused),
+            muted_flag: Arc::clone(&muted_flag),
+            clipboard_enabled: Arc::clone(&clipboard_enabled),
             frame_pool: Arc::clone(&self.frame_pool),
             latest_frame: Arc::clone(&latest_frame),
+            prio_tx: prio_tx.clone(),
             prio_rx,
+            ctrl_tx: ctrl_tx.clone(),
             ctrl_rx,
             ev_tx: self.ev_tx.clone(),
             repaint: Arc::clone(&self.repaint),
@@ -126,9 +144,11 @@ impl SessionManager {
                 stop_flag,
                 video_paused,
                 muted_flag,
+                clipboard_enabled,
                 prio_tx,
                 ctrl_tx,
                 latest_frame,
+                viewport_sync: ViewportSyncTracker::default(),
             },
         );
     }
@@ -147,6 +167,44 @@ impl SessionManager {
     pub fn send_input(&self, session_id: SessionId, event: InputEvent) {
         if let Some(h) = self.actives.get(&session_id) {
             let _ = h.ctrl_tx.try_send(ControlMessage::Input(event));
+        }
+    }
+
+    /// 按当前视口逻辑尺寸、DPI 与画质/缩放模式执行防抖动态 `SetViewport` 同步；
+    /// 若仍在防抖窗口内则返回剩余等待时长供 UI 安排单次事件驱动唤醒。
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_viewport(
+        &mut self,
+        session_id: SessionId,
+        logical_w: u16,
+        logical_h: u16,
+        scale_x100: u16,
+        quality: QualityPreset,
+        scale_mode: ViewportScaleMode,
+        match_host_display: bool,
+    ) -> Option<Duration> {
+        let h = self.actives.get_mut(&session_id)?;
+        match h.viewport_sync.poll(
+            logical_w,
+            logical_h,
+            scale_x100,
+            quality,
+            scale_mode,
+            match_host_display,
+            Instant::now(),
+        ) {
+            ViewportPoll::Send(sig) => {
+                let _ = h.prio_tx.try_send(ControlMessage::SetViewport {
+                    logical_width: sig.logical_w,
+                    logical_height: sig.logical_h,
+                    scale_factor_x100: sig.scale_x100,
+                    encode_max_width: sig.encode_max_width,
+                    request_host_mode_match: sig.match_host_display,
+                });
+                None
+            }
+            ViewportPoll::Wait(wait) => Some(wait),
+            ViewportPoll::Noop => None,
         }
     }
 
@@ -179,11 +237,13 @@ impl SessionManager {
                 max_width,
             } => {
                 if let Some(h) = self.actives.get(session_id) {
+                    // Crisp (max_width == 0) 显式发送 3840 解除被控端编码宽度上限，兼容旧版被控端
+                    let effective_w = if *max_width == 0 { 3840 } else { *max_width };
                     let _ = h.prio_tx.try_send(ControlMessage::SetViewport {
                         logical_width: 0,
                         logical_height: 0,
                         scale_factor_x100: 100,
-                        encode_max_width: *max_width,
+                        encode_max_width: effective_w,
                         request_host_mode_match: false,
                     });
                 }
@@ -191,6 +251,11 @@ impl SessionManager {
             StateEffect::ApplySessionMute { session_id, muted } => {
                 if let Some(h) = self.actives.get(session_id) {
                     h.muted_flag.store(*muted, Ordering::Relaxed);
+                }
+            }
+            StateEffect::ApplySessionClipboard { session_id, enabled } => {
+                if let Some(h) = self.actives.get(session_id) {
+                    h.clipboard_enabled.store(*enabled, Ordering::Relaxed);
                 }
             }
             StateEffect::SwitchRemoteMonitor {
@@ -201,6 +266,12 @@ impl SessionManager {
                     let _ = h.prio_tx.try_send(ControlMessage::SwitchMonitor {
                         monitor_index: *monitor_index,
                     });
+                }
+            }
+            StateEffect::RestoreHostDisplay(id) => {
+                if let Some(h) = self.actives.get_mut(id) {
+                    h.viewport_sync.reset();
+                    let _ = h.prio_tx.try_send(ControlMessage::RestoreHostDisplay);
                 }
             }
             StateEffect::SendKeyframeRequest(id) => {
@@ -216,6 +287,13 @@ impl SessionManager {
             StateEffect::SendSas(id) => {
                 if let Some(h) = self.actives.get(id) {
                     let _ = h.prio_tx.try_send(ControlMessage::SendSas);
+                }
+            }
+            StateEffect::SendChatText { session_id, text } => {
+                if let Some(h) = self.actives.get(session_id) {
+                    let _ = h.ctrl_tx.try_send(ControlMessage::ChatText {
+                        text: text.clone(),
+                    });
                 }
             }
             _ => {}

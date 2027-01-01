@@ -1,8 +1,8 @@
 pub mod v2;
-
 pub use self::v2::{
-    ALPN_V2, ControlProtocol, PROTO_V2_VERSION, V2Frame, read_control_frame, read_frame_v2,
-    write_control_frame, write_frame_v2,
+    ALPN_V2, ControlProtocol, DATAGRAM_MOUSE_MOVE_LEN, DATAGRAM_MOUSE_MOVE_MAGIC, PROTO_V2_VERSION,
+    V2Frame, decode_mouse_move_datagram, encode_mouse_move_datagram, read_control_frame,
+    read_frame_v2, write_control_frame, write_frame_v2,
 };
 
 use anyhow::{Context, Result, bail};
@@ -52,21 +52,17 @@ pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
 /// 单包音频数据最大长度（8 KiB，20ms IMA ADPCM 仅约 500 字节）。
 const MAX_AUDIO_FRAME_LEN: usize = 8 * 1024;
 
-/// 音频帧头固定字节长度：
-/// seq(8) + pts_us(8) + sample_rate(4) + channels(1) + codec(1) + payload_len(2) = 24 bytes
+/// 音频帧头固定字节长度：seq(8)+pts_us(8)+sample_rate(4)+channels(1)+codec(1)+payload_len(2) = 24B
 pub const AUDIO_HEADER_LEN: usize = 24;
-
 pub const AUDIO_CODEC_PCM_I16: u8 = 1;
 pub const AUDIO_CODEC_ADPCM_IMA: u8 = 2;
-
 /// 单条控制消息最大长度（512 KiB）。
 const MAX_CONTROL_FRAME_LEN: usize = 512 * 1024;
-
 /// 单帧视频数据包最大长度（4 MiB），防止异常大包导致 OOM。
 const MAX_VIDEO_FRAME_LEN: usize = 4 * 1024 * 1024;
-
-/// 剪贴板单次同步文本上限（256 KiB）。
+/// 剪贴板单次同步文本上限（256 KiB）与会话聊天单条文本上限（8 KiB）。
 pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+pub const MAX_CHAT_BYTES: usize = 8 * 1024;
 
 /// 视频帧头固定字节长度：
 /// frame_id(8) + pts_us(8) + width(2) + height(2) + codec(1) + flags(1) + payload_len(4) = 26 bytes
@@ -319,14 +315,12 @@ pub enum ControlMessage {
         /// 被控端支持的显示/视口协商协议版本（0 = 静态 StartStream；1 = 动态编码分辨率；2 = 原生模式匹配与列表）
         #[serde(default)]
         display_protocol_version: u8,
-        /// 被控端当前活跃显示器支持的桌面分辨率列表（向后兼容，旧版默认为空）
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         available_modes: Vec<RemoteDisplayModeInfo>,
-        /// 被控端实际物理采图分辨率（HiDPI/Retina 下大于逻辑 screen_width/height；旧版默认 0 表示回退到逻辑宽高）
-        #[serde(default)]
-        capture_width: u16,
-        #[serde(default)]
-        capture_height: u16,
+        #[serde(default)] capture_width: u16,
+        #[serde(default)] capture_height: u16,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        encoder_backend: String,
     },
     /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
     StreamFeedback {
@@ -351,6 +345,8 @@ pub enum ControlMessage {
     },
     /// 双向剪贴板纯文本同步
     ClipboardText { text: String },
+    /// 双向会话内文字聊天消息
+    ChatText { text: String },
     /// 客户端发送键鼠输入事件
     Input(InputEvent),
     /// 客户端通知被控端主控视口尺寸与动态编码宽度上限（向后兼容：仅对支持 DISPLAY_PROTOCOL_V1_VIEWPORT 的节点发送）
@@ -736,6 +732,7 @@ mod tests {
                 display_protocol_version,
                 capture_width,
                 capture_height,
+                encoder_backend,
                 ..
             } => {
                 assert_eq!(host_os, PlatformOs::Unknown);
@@ -743,6 +740,7 @@ mod tests {
                 assert_eq!(display_protocol_version, 0);
                 assert_eq!(capture_width, 0);
                 assert_eq!(capture_height, 0);
+                assert!(encoder_backend.is_empty());
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -770,6 +768,7 @@ mod tests {
             }],
             capture_width: 3024,
             capture_height: 1964,
+            encoder_backend: "macos-videotoolbox".to_string(),
         };
         let json = serde_json::to_vec(&orig).expect("serialize");
         let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");
@@ -781,6 +780,7 @@ mod tests {
                 available_modes,
                 capture_width,
                 capture_height,
+                encoder_backend,
                 ..
             } => {
                 assert_eq!(host_os, PlatformOs::Macos);
@@ -790,6 +790,7 @@ mod tests {
                 assert_eq!(available_modes[0].width, 1920);
                 assert_eq!(capture_width, 3024);
                 assert_eq!(capture_height, 1964);
+                assert_eq!(encoder_backend, "macos-videotoolbox");
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -947,6 +948,15 @@ mod tests {
                 assert_eq!(state, HostDesktopState::LockedOrSecureDesktop);
                 assert_eq!(message, "locked");
             }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let chat = ControlMessage::ChatText {
+            text: "你好 MeshDesk".to_string(),
+        };
+        let chat_json = serde_json::to_vec(&chat).expect("serialize chat");
+        match serde_json::from_slice::<ControlMessage>(&chat_json).expect("parse chat") {
+            ControlMessage::ChatText { text } => assert_eq!(text, "你好 MeshDesk"),
             other => panic!("unexpected message: {other:?}"),
         }
     }

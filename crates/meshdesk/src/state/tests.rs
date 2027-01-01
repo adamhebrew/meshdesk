@@ -220,4 +220,12 @@ fn chat_unread_counter_and_incoming_approval_modal_work() {
         }]
     );
     assert!(ws.home.incoming_prompt.is_none());
+
+    // Host display mode match toggle & restore effect
+    assert!(!ws.remotes[&id].match_host_display);
+    ws.apply(UiAction::ToggleSessionMatchHostDisplay(id));
+    assert!(ws.remotes[&id].match_host_display);
+    let eff_restore = ws.apply(UiAction::RestoreSessionHostDisplay(id));
+    assert!(!ws.remotes[&id].match_host_display);
+    assert_eq!(eff_restore, vec![StateEffect::RestoreHostDisplay(id)]);
 }

@@ -1,4 +1,4 @@
-//! 浏览器式单窗口多会话顶部标签栏（参照 RustDesk 单窗多标签交互）。
+//! 浏览器式单窗口多会话顶部标签栏（支持中键关闭、活跃高亮指示条与快捷键提示）。
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke};
 
@@ -40,7 +40,7 @@ pub fn render_tab_bar(
                             )
                             .show(ui, |ui| {
                                 ui.horizontal_centered(|ui| {
-                                    for entry in tabs.tabs() {
+                                    for (idx, entry) in tabs.tabs().iter().enumerate() {
                                         let is_active = tabs.active() == entry.id;
                                         let fill = if is_active {
                                             theme.bg_elevated
@@ -48,11 +48,11 @@ pub fn render_tab_bar(
                                             Color32::TRANSPARENT
                                         };
                                         let stroke = if is_active {
-                                            Stroke::new(1.0_f32, theme.border)
+                                            Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.65))
                                         } else {
                                             Stroke::NONE
                                         };
-                                        egui::Frame::new()
+                                        let pill = egui::Frame::new()
                                             .fill(fill)
                                             .stroke(stroke)
                                             .corner_radius(CornerRadius::same(7))
@@ -88,12 +88,33 @@ pub fn render_tab_bar(
                                                         } else {
                                                             theme.text_muted
                                                         });
-                                                    if ui
+                                                    let path_hint = match entry.path {
+                                                        LinkPathKind::DirectP2p => " · P2P 直连",
+                                                        LinkPathKind::Relay => " · 中继转发",
+                                                        LinkPathKind::Connecting => "",
+                                                    };
+                                                    let tip = if entry.closable {
+                                                        format!(
+                                                            "{}{path_hint}（Ctrl/Cmd+{} 切换 · 中键关闭）",
+                                                            entry.title,
+                                                            idx + 1
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{}（Ctrl/Cmd+{} 切换）",
+                                                            entry.title,
+                                                            idx + 1
+                                                        )
+                                                    };
+                                                    let btn = ui
                                                         .add(egui::Button::new(label).frame(false))
-                                                        .clicked()
-                                                    {
+                                                        .on_hover_text(tip);
+                                                    if btn.clicked() {
                                                         actions
                                                             .push(UiAction::ActivateTab(entry.id));
+                                                    }
+                                                    if entry.closable && btn.middle_clicked() {
+                                                        actions.push(UiAction::CloseTab(entry.id));
                                                     }
                                                     if entry.closable
                                                         && ui
@@ -105,18 +126,23 @@ pub fn render_tab_bar(
                                                                 )
                                                                 .frame(false),
                                                             )
-                                                            .on_hover_text("关闭标签并释放资源")
+                                                            .on_hover_text(
+                                                                "关闭标签并释放资源 (Ctrl/Cmd+W)",
+                                                            )
                                                             .clicked()
                                                     {
                                                         actions.push(UiAction::CloseTab(entry.id));
                                                     }
                                                 });
                                             });
+                                        if entry.closable && pill.response.middle_clicked() {
+                                            actions.push(UiAction::CloseTab(entry.id));
+                                        }
                                     }
 
                                     if ui
                                         .small_button("+")
-                                        .on_hover_text("回到主页新建远控连接")
+                                        .on_hover_text("回到主页新建远控连接 (Ctrl/Cmd+T)")
                                         .clicked()
                                     {
                                         actions.push(UiAction::ActivateTab(TabId::Home));
@@ -130,13 +156,17 @@ pub fn render_tab_bar(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("设置")
-                        .on_hover_text("打开全局设置标签页")
+                        .on_hover_text("打开全局设置标签页 (Ctrl/Cmd+,)")
                         .clicked()
                     {
                         actions.push(UiAction::OpenSettings(SettingsSection::General));
                     }
                     let theme_label = if dark_mode { "浅色" } else { "深色" };
-                    if ui.small_button(theme_label).clicked() {
+                    if ui
+                        .small_button(theme_label)
+                        .on_hover_text("切换深色/浅色主题")
+                        .clicked()
+                    {
                         actions.push(UiAction::ToggleTheme);
                     }
                 });

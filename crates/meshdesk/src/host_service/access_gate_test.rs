@@ -24,6 +24,7 @@ fn base_cfg() -> HostRuntimeConfig {
         enable_audio: true,
         default_monitor: 0,
         default_bitrate_kbps: 4000,
+        codec_backend: None,
     }
 }
 

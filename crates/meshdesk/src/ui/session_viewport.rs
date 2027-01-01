@@ -1,19 +1,24 @@
-//! 远控视频 GPU 纹理视口与键鼠事件归一化采集组件（严格遵循 `can_forward_input()` 门控）。
+//! 远控视频 GPU 纹理视口与全量键鼠/IME 输入采集组件（严格遵循 `can_forward_input()` 门控）。
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, Sense, Stroke, Vec2};
-use meshdesk_proto::{InputEvent, MouseButtonKind};
+use meshdesk_proto::InputEvent;
 
 use crate::render::texture_presenter::VideoTexturePresenter;
 use crate::state::actions::UiAction;
 use crate::state::session::{RemoteSessionState, ViewportScaleMode};
+use crate::state::tabs::TabId;
 
 use super::palette::UiTheme;
+use super::viewport_input::ViewportInputTracker;
+pub use super::viewport_input::coalesce_input_events;
 
 /// 渲染远控会话主视口，收集需下发到远端的 `InputEvent` 与状态动作。
+#[allow(clippy::too_many_arguments)]
 pub fn render_session_viewport(
     ui: &mut egui::Ui,
     session: &RemoteSessionState,
     presenter: &VideoTexturePresenter,
+    input_tracker: &mut ViewportInputTracker,
     chat_draft: &mut String,
     theme: UiTheme,
     actions: &mut Vec<UiAction>,
@@ -22,6 +27,7 @@ pub fn render_session_viewport(
     let sid = session.id;
 
     if session.host_locked {
+        input_tracker.reset_if_needed(inputs_out);
         ui.centered_and_justified(|ui| {
             theme.card_frame().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
@@ -48,15 +54,43 @@ pub fn render_session_viewport(
     }
 
     let Some(tex_id) = presenter.texture_id() else {
+        input_tracker.reset_if_needed(inputs_out);
         ui.centered_and_justified(|ui| {
-            ui.vertical_centered(|ui| {
-                ui.spinner();
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(&session.status_banner)
-                        .size(13.0)
-                        .color(theme.text_muted),
-                );
+            theme.card_frame().show(ui, |ui| {
+                ui.set_min_width(300.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(&session.display_name)
+                            .size(15.0)
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(&session.status_banner)
+                            .size(12.5)
+                            .color(theme.text_muted),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("重新连接").color(Color32::WHITE),
+                                )
+                                .fill(theme.accent),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::ReconnectSession(sid));
+                        }
+                        if ui.button("取消并返回").clicked() {
+                            actions.push(UiAction::CloseTab(TabId::Remote(sid)));
+                        }
+                    });
+                });
             });
         });
         return;
@@ -85,8 +119,23 @@ pub fn render_session_viewport(
             Color32::WHITE,
         );
 
-        if session.can_forward_input() && (response.hovered() || response.has_focus()) {
-            collect_pointer_inputs(ui, rect, inputs_out);
+        // 点击远控画面空白处自动关闭已打开的工具栏二级弹窗
+        if session.open_popover.is_some() && response.clicked() {
+            actions.push(UiAction::CloseToolbarPopover(sid));
+        }
+
+        if session.can_forward_input() {
+            let pointer_active = response.hovered() || response.dragged();
+            input_tracker.collect(
+                ui,
+                rect,
+                pointer_active,
+                true,
+                session.keymap_mode,
+                inputs_out,
+            );
+        } else {
+            input_tracker.reset_if_needed(inputs_out);
         }
     };
 
@@ -96,54 +145,38 @@ pub fn render_session_viewport(
         ui.centered_and_justified(render_image);
     }
 
+    // 仅观看模式悬浮提示胶囊：1 键切回操控模式，避免用户误以为鼠标失灵
+    if session.view_only {
+        egui::Area::new(egui::Id::new(("session_view_only_badge", sid.0)))
+            .anchor(Align2::LEFT_BOTTOM, egui::vec2(14.0, -14.0))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 228))
+                    .stroke(Stroke::new(1.0_f32, theme.warn.gamma_multiply(0.75)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("仅观看模式 · 点击切换操控")
+                                        .size(11.5)
+                                        .color(theme.warn),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::ToggleSessionViewOnly(sid));
+                        }
+                    });
+            });
+    }
+
     if session.chat_open {
         render_chat_drawer(ui.ctx(), session, chat_draft, theme, actions);
     }
-}
-
-fn collect_pointer_inputs(
-    ui: &egui::Ui,
-    rect: egui::Rect,
-    inputs_out: &mut Vec<InputEvent>,
-) {
-    ui.input(|i| {
-        if let Some(pos) = i.pointer.hover_pos()
-            && rect.contains(pos)
-            && rect.width() > 0.0
-            && rect.height() > 0.0
-        {
-            let nx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            let ny = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-            if i.pointer.delta() != Vec2::ZERO {
-                inputs_out.push(InputEvent::MouseMove { x: nx, y: ny });
-            }
-            for (btn, kind) in [
-                (egui::PointerButton::Primary, MouseButtonKind::Left),
-                (egui::PointerButton::Secondary, MouseButtonKind::Right),
-                (egui::PointerButton::Middle, MouseButtonKind::Middle),
-            ] {
-                if i.pointer.button_pressed(btn) {
-                    inputs_out.push(InputEvent::MouseButton {
-                        button: kind,
-                        pressed: true,
-                    });
-                }
-                if i.pointer.button_released(btn) {
-                    inputs_out.push(InputEvent::MouseButton {
-                        button: kind,
-                        pressed: false,
-                    });
-                }
-            }
-            let scroll = i.smooth_scroll_delta;
-            if scroll.x.abs() > 0.1 || scroll.y.abs() > 0.1 {
-                inputs_out.push(InputEvent::MouseWheel {
-                    dx: scroll.x.round() as i32,
-                    dy: scroll.y.round() as i32,
-                });
-            }
-        }
-    });
 }
 
 fn render_chat_drawer(
@@ -168,7 +201,7 @@ fn render_chat_drawer(
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("会话文字聊天").strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("×").clicked() {
+                            if ui.small_button("×").on_hover_text("关闭聊天 (Esc)").clicked() {
                                 actions.push(UiAction::ToggleSessionChat(sid));
                             }
                         });
@@ -178,6 +211,13 @@ fn render_chat_drawer(
                         .max_height(180.0)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
+                            if session.chat_messages.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("暂无消息，下方输入并按 Enter 发送")
+                                        .size(11.5)
+                                        .color(theme.text_muted),
+                                );
+                            }
                             for msg in &session.chat_messages {
                                 let prefix = if msg.from_remote { "远端：" } else { "我：" };
                                 ui.label(format!("{prefix}{}", msg.text));
@@ -189,7 +229,8 @@ fn render_chat_drawer(
                             [210.0, 26.0],
                             egui::TextEdit::singleline(chat_draft).hint_text("输入消息..."),
                         );
-                        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if (enter || ui.button("发送").clicked()) && !chat_draft.trim().is_empty() {
                             actions.push(UiAction::SendSessionChat(sid, chat_draft.clone()));
                             chat_draft.clear();

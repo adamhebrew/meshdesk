@@ -66,6 +66,7 @@ pub struct ConfigDraft {
     pub relay_ca_cert_str: String,
     pub key_path_str: String,
     pub access_token_str: String,
+    pub codec_backend: String,
 
     // host
     pub host_enabled: bool,
@@ -106,6 +107,7 @@ impl Default for ConfigDraft {
             relay_ca_cert_str: String::new(),
             key_path_str: DEFAULT_KEY_FILE.to_string(),
             access_token_str: String::new(),
+            codec_backend: "auto".to_string(),
             host_enabled: true,
             host_allow_input: true,
             host_file_transfer: true,
@@ -144,6 +146,7 @@ impl ConfigDraft {
             && self.relay_ca_cert_str == other.relay_ca_cert_str
             && self.key_path_str == other.key_path_str
             && self.access_token_str == other.access_token_str
+            && self.codec_backend == other.codec_backend
             && self.host_enabled == other.host_enabled
             && self.host_allow_input == other.host_allow_input
             && self.host_file_transfer == other.host_file_transfer

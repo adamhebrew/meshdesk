@@ -1,28 +1,33 @@
-//! 单会话同进程 QUIC 接收与事件驱动解码 Worker（零轮询，1A 后台暂停时零解码开销）。
+//! 单会话同进程 QUIC 接收与事件驱动解码 Worker（并发读流、闭环 ABR/IDR 反馈、Datagram 鼠标、实时音频与剪贴板）。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use iroh::Endpoint;
-use meshdesk_media::codec::{H264Decoder, RecoveryDecision, VideoRecoveryTracker};
+use meshdesk_media::abr::{AudioAutoMuteAction, AudioAutoMuteGuard};
+use meshdesk_media::codec::{RecoveryDecision, VideoRecoveryTracker};
+use meshdesk_media::codec_backend::{CodecBackendPreference, create_video_decoder_with_preference};
 use meshdesk_media::convert::ColorSpace;
 use meshdesk_media::freshness::FreshnessSlot;
 use meshdesk_proto::{
-    ALPN, ALPN_V2, ControlMessage, ControlProtocol, HostDesktopState, read_control_frame,
+    ALPN, ALPN_V2, ControlMessage, ControlProtocol, HostDesktopState, InputEvent,
+    MAX_CHAT_BYTES, MAX_CLIPBOARD_BYTES, encode_mouse_move_datagram, read_control_frame,
     read_video_frame, write_control_frame,
 };
 use meshdesk_transport::path::{ActivePathKind, inspect_active_path};
 use tokio::runtime::Handle as TokioHandle;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 use tracing::debug;
 
 use crate::console_tasks::RepaintHook;
 use crate::render::frame_pool::{FrameBufferPool, RgbaFrame};
 use crate::state::session::{LinkPathKind, SessionId, SessionTelemetry};
 
+use super::aux_workers::{AuxWorkersConfig, spawn_session_aux_workers};
 use super::manager::{SessionEvent, SessionLaunchParams};
+use super::viewport_sync::{DecoderMetrics, unpack_dims};
 
 struct EncodedPacket {
     frame_id: u64,
@@ -39,9 +44,13 @@ pub(super) struct RemoteWorkerConfig {
     pub params: SessionLaunchParams,
     pub stop_flag: Arc<AtomicBool>,
     pub video_paused: Arc<AtomicBool>,
+    pub muted_flag: Arc<AtomicBool>,
+    pub clipboard_enabled: Arc<AtomicBool>,
     pub frame_pool: Arc<FrameBufferPool>,
     pub latest_frame: Arc<FreshnessSlot<RgbaFrame>>,
+    pub prio_tx: tokio_mpsc::Sender<ControlMessage>,
     pub prio_rx: tokio_mpsc::Receiver<ControlMessage>,
+    pub ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
     pub ctrl_rx: tokio_mpsc::Receiver<ControlMessage>,
     pub ev_tx: std_mpsc::Sender<SessionEvent>,
     pub repaint: RepaintHook,
@@ -49,21 +58,32 @@ pub(super) struct RemoteWorkerConfig {
 
 pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
     let encoded_slot = FreshnessSlot::<EncodedPacket>::shared();
-    let dec_in = Arc::clone(&encoded_slot);
-    let dec_stop = Arc::clone(&cfg.stop_flag);
-    let dec_paused = Arc::clone(&cfg.video_paused);
-    let dec_pool = Arc::clone(&cfg.frame_pool);
-    let dec_out = Arc::clone(&cfg.latest_frame);
-    let dec_repaint = Arc::clone(&cfg.repaint);
-    let sid = cfg.session_id;
+    let metrics = DecoderMetrics::shared();
+    let codec_pref = CodecBackendPreference::resolve(cfg.params.codec_backend.as_deref());
 
-    // 1) 专用解码线程：严格阻塞等待新帧（0 Hz 空闲），后台暂停时直接丢弃不解码
+    let (dec_in, dec_stop, dec_paused) = (
+        Arc::clone(&encoded_slot),
+        Arc::clone(&cfg.stop_flag),
+        Arc::clone(&cfg.video_paused),
+    );
+    let (dec_pool, dec_out, dec_prio_tx, dec_metrics, dec_repaint, sid) = (
+        Arc::clone(&cfg.frame_pool),
+        Arc::clone(&cfg.latest_frame),
+        cfg.prio_tx.clone(),
+        Arc::clone(&metrics),
+        Arc::clone(&cfg.repaint),
+        cfg.session_id,
+    );
+
+    // 1) 专用解码线程：严格阻塞等待新帧（0 Hz 空闲），闭环 IDR 自愈、耗时 EMA 与缓冲池零泄漏复用
     let _ = std::thread::Builder::new()
         .name(format!("meshdesk-dec-{}", sid.0))
         .spawn(move || {
-            let Ok(mut decoder) = H264Decoder::new() else {
+            let Ok(mut decoder) = create_video_decoder_with_preference(codec_pref) else {
                 return;
             };
+            dec_metrics.set_backend(decoder.backend_kind());
+            debug!(backend = decoder.backend_kind().as_str(), session = sid.0, "initialized client video decoder backend");
             let mut tracker = VideoRecoveryTracker::new(Duration::from_millis(700));
             let mut last_byte_len: usize = 0;
 
@@ -76,52 +96,59 @@ pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
                 }
                 match tracker.on_frame(pkt.frame_id, pkt.keyframe, Instant::now()) {
                     RecoveryDecision::Decode => {}
-                    RecoveryDecision::DropAwaitIdr { .. } | RecoveryDecision::DropStale => continue,
+                    RecoveryDecision::DropAwaitIdr { request_idr } => {
+                        dec_metrics.record_drop();
+                        if request_idr {
+                            let _ = dec_prio_tx.try_send(ControlMessage::RequestKeyframe);
+                        }
+                        continue;
+                    }
+                    RecoveryDecision::DropStale => {
+                        dec_metrics.record_drop();
+                        continue;
+                    }
                 }
-                let cs = if pkt.bt709_full {
-                    ColorSpace::Bt709Full
-                } else {
-                    ColorSpace::Bt601Studio
-                };
-                let reuse_rgba = dec_pool.acquire(last_byte_len);
-                match decoder.decode_to_rgba_with_color_into(
-                    pkt.frame_id,
-                    pkt.pts_us,
-                    &pkt.payload,
-                    cs,
-                    reuse_rgba,
-                ) {
-                    Ok(Some(decoded)) => {
-                        last_byte_len = decoded.rgba.len();
-                        let prev = dec_out.push_returning_evicted(RgbaFrame {
-                            frame_id: decoded.frame_id,
-                            pts_us: decoded.pts_us,
-                            width: decoded.width,
-                            height: decoded.height,
-                            rgba: decoded.rgba,
-                        });
-                        if let Some(dropped) = prev {
+                let cs = if pkt.bt709_full { ColorSpace::Bt709Full } else { ColorSpace::Bt601Studio };
+                let mut reuse_rgba = dec_pool.acquire(last_byte_len);
+                let dec_t0 = Instant::now();
+                match decoder.decode_to_rgba_reuse(pkt.frame_id, &pkt.payload, cs, &mut reuse_rgba) {
+                    Ok(Some((width, height))) => {
+                        dec_metrics.set_backend(decoder.backend_kind());
+                        dec_metrics.record_decoded(width, height, dec_t0.elapsed());
+                        last_byte_len = reuse_rgba.len();
+                        if let Some(dropped) = dec_out.push_returning_evicted(RgbaFrame {
+                            frame_id: pkt.frame_id, pts_us: pkt.pts_us, width, height, rgba: reuse_rgba,
+                        }) {
                             dec_pool.release(dropped.rgba);
                         }
-                        // 仅在真正产出新帧时唤醒 UI 线程重绘
                         (dec_repaint)();
                     }
-                    Ok(None) => {}
-                    Err(err) => debug!(%err, session = sid.0, "decode frame error"),
+                    Ok(None) => {
+                        dec_metrics.set_backend(decoder.backend_kind());
+                        dec_pool.release(reuse_rgba);
+                    }
+                    Err(err) => {
+                        dec_metrics.set_backend(decoder.backend_kind());
+                        dec_pool.release(reuse_rgba);
+                        dec_metrics.record_drop();
+                        if tracker.on_decode_error(Instant::now()) {
+                            let _ = dec_prio_tx.try_send(ControlMessage::RequestKeyframe);
+                        }
+                        debug!(%err, session = sid.0, "decode frame error");
+                    }
                 }
             }
         });
 
     // 2) 同进程异步 QUIC 会话任务（共享全局 Tokio 运行时与 iroh::Endpoint）
     let rt = cfg.rt_handle.clone();
-    rt.spawn(async move {
-        run_quic_session_loop(cfg, encoded_slot).await;
-    });
+    rt.spawn(async move { run_quic_session_loop(cfg, encoded_slot, metrics).await });
 }
 
 async fn run_quic_session_loop(
     mut cfg: RemoteWorkerConfig,
     encoded_slot: Arc<FreshnessSlot<EncodedPacket>>,
+    metrics: Arc<DecoderMetrics>,
 ) {
     let sid = cfg.session_id;
     let notify = |tx: &std_mpsc::Sender<SessionEvent>, r: &RepaintHook, ev: SessionEvent| {
@@ -129,42 +156,30 @@ async fn run_quic_session_loop(
         (r)();
     };
 
-    notify(
-        &cfg.ev_tx,
-        &cfg.repaint,
-        SessionEvent::StatusBanner {
-            session_id: sid,
-            message: "正在建立 QUIC P2P/中继连接...".to_string(),
-        },
-    );
+    notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::StatusBanner {
+        session_id: sid,
+        message: "正在建立 QUIC P2P/中继连接...".to_string(),
+    });
 
     let (conn, protocol) = match cfg.endpoint.connect(cfg.params.addr.clone(), ALPN_V2).await {
         Ok(c) => (c, ControlProtocol::V2Binary),
         Err(_) => match cfg.endpoint.connect(cfg.params.addr.clone(), ALPN).await {
             Ok(c) => (c, ControlProtocol::V1Json),
             Err(err) => {
-                notify(
-                    &cfg.ev_tx,
-                    &cfg.repaint,
-                    SessionEvent::Disconnected {
-                        session_id: sid,
-                        reason: format!("连接失败：{err}"),
-                    },
-                );
+                notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected {
+                    session_id: sid,
+                    reason: format!("连接失败：{err}"),
+                });
                 return;
             }
         },
     };
 
     let Ok((mut send, mut recv)) = conn.open_bi().await else {
-        notify(
-            &cfg.ev_tx,
-            &cfg.repaint,
-            SessionEvent::Disconnected {
-                session_id: sid,
-                reason: "无法打开控制双向流".to_string(),
-            },
-        );
+        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected {
+            session_id: sid,
+            reason: "无法打开控制双向流".to_string(),
+        });
         return;
     };
 
@@ -177,50 +192,71 @@ async fn run_quic_session_loop(
         color_bt709_full: true,
     };
     if let Err(err) = write_control_frame(protocol, &mut send, &start).await {
-        notify(
-            &cfg.ev_tx,
-            &cfg.repaint,
-            SessionEvent::Disconnected {
-                session_id: sid,
-                reason: format!("发送握手失败：{err}"),
-            },
-        );
+        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected {
+            session_id: sid,
+            reason: format!("发送握手失败：{err}"),
+        });
         return;
     }
 
-    // 接收视频单向流任务
-    let vid_conn = conn.clone();
-    let vid_stop = Arc::clone(&cfg.stop_flag);
-    let vid_paused = Arc::clone(&cfg.video_paused);
-    let vid_slot = Arc::clone(&encoded_slot);
+    let (clipboard_state, auto_muted) = spawn_session_aux_workers(AuxWorkersConfig {
+        rt_handle: cfg.rt_handle.clone(),
+        endpoint: cfg.endpoint.clone(),
+        addr: cfg.params.addr.clone(),
+        access_token: cfg.params.access_token.clone(),
+        stop_flag: Arc::clone(&cfg.stop_flag),
+        video_paused: Arc::clone(&cfg.video_paused),
+        user_muted: Arc::clone(&cfg.muted_flag),
+        clipboard_enabled: Arc::clone(&cfg.clipboard_enabled),
+        view_only: cfg.params.view_only,
+        ctrl_tx: cfg.ctrl_tx.clone(),
+    });
+
+    // 有界并发接收视频单向流（最多 4 路并发读流，消除接收端队头阻塞 + 保序防旧帧覆盖）
+    let received_video_bytes = Arc::new(AtomicU64::new(0));
+    let (vid_conn, vid_stop, vid_paused, vid_slot, vid_metrics, vid_bytes) = (
+        conn.clone(), Arc::clone(&cfg.stop_flag), Arc::clone(&cfg.video_paused),
+        Arc::clone(&encoded_slot), Arc::clone(&metrics), Arc::clone(&received_video_bytes),
+    );
     let video_task = tokio::spawn(async move {
+        let sem = Arc::new(Semaphore::new(4));
         while !vid_stop.load(Ordering::Relaxed) {
-            let Ok(mut uni) = vid_conn.accept_uni().await else {
-                break;
-            };
-            if let Ok((hdr, payload)) = read_video_frame(&mut uni).await
-                && !vid_paused.load(Ordering::Relaxed)
-            {
-                vid_slot.push(EncodedPacket {
-                    frame_id: hdr.frame_id,
-                    pts_us: hdr.pts_us,
-                    keyframe: hdr.is_keyframe(),
-                    bt709_full: hdr.is_bt709_full(),
-                    payload,
-                });
-            }
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else { break; };
+            let Ok(mut uni) = vid_conn.accept_uni().await else { break; };
+            let (paused, slot, m, bytes_acc) = (
+                Arc::clone(&vid_paused), Arc::clone(&vid_slot), Arc::clone(&vid_metrics), Arc::clone(&vid_bytes),
+            );
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Ok((hdr, payload)) = read_video_frame(&mut uni).await {
+                    bytes_acc.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                    if !paused.load(Ordering::Relaxed) {
+                        let pkt = EncodedPacket {
+                            frame_id: hdr.frame_id, pts_us: hdr.pts_us,
+                            keyframe: hdr.is_keyframe(), bt709_full: hdr.is_bt709_full(), payload,
+                        };
+                        if !slot.push_if_newer(pkt, |old, new| new.frame_id > old.frame_id) {
+                            m.record_drop();
+                        }
+                    }
+                }
+            });
         }
     });
 
-    // 控制流发送与接收循环
+    // 控制流发送、Datagram 鼠标快车道与 1s 闭环 StreamFeedback 遥测循环
     let mut telemetry = SessionTelemetry {
         bt709_full: true,
         bitrate_kbps: cfg.params.bitrate_kbps,
         monitor_count: 1,
         ..SessionTelemetry::default()
     };
-    let mut path_tick = tokio::time::interval(Duration::from_secs(2));
-    path_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut audio_guard = AudioAutoMuteGuard::new();
+    let mut feedback_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    feedback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !cfg.stop_flag.load(Ordering::Relaxed) {
         tokio::select! {
@@ -231,6 +267,12 @@ async fn run_quic_session_loop(
                 }
             }
             Some(msg) = cfg.ctrl_rx.recv() => {
+                if let ControlMessage::Input(InputEvent::MouseMove { x, y }) = &msg {
+                    let dg = encode_mouse_move_datagram(*x, *y);
+                    if conn.send_datagram(Bytes::copy_from_slice(&dg)).is_ok() {
+                        continue;
+                    }
+                }
                 if write_control_frame(protocol, &mut send, &msg).await.is_err() {
                     break;
                 }
@@ -239,7 +281,8 @@ async fn run_quic_session_loop(
                 match res {
                     Ok(Some(ControlMessage::StreamInfo {
                         width, height, fps, screen_width, screen_height,
-                        monitor_index, monitor_count, capture_width, capture_height, ..
+                        monitor_index, monitor_count, capture_width, capture_height,
+                        encoder_backend, ..
                     })) => {
                         telemetry.encode_width = width;
                         telemetry.encode_height = height;
@@ -248,6 +291,10 @@ async fn run_quic_session_loop(
                         telemetry.decoded_fps = fps;
                         telemetry.monitor_index = monitor_index;
                         telemetry.monitor_count = monitor_count.max(1);
+                        if !encoder_backend.is_empty() {
+                            telemetry.encoder_backend = encoder_backend;
+                        }
+                        telemetry.decoder_backend = metrics.backend_str().to_string();
                         notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Telemetry { session_id: sid, telemetry: telemetry.clone() });
                     }
                     Ok(Some(ControlMessage::HostStatus { state, message })) => {
@@ -258,21 +305,66 @@ async fn run_quic_session_loop(
                         notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected { session_id: sid, reason });
                         break;
                     }
+                    Ok(Some(ControlMessage::ClipboardText { text })) => {
+                        if cfg.clipboard_enabled.load(Ordering::Relaxed)
+                            && text.len() <= MAX_CLIPBOARD_BYTES
+                            && let Err(err) = clipboard_state.apply_remote_text(text)
+                        {
+                            debug!(%err, session = sid.0, "failed to apply remote clipboard text");
+                        }
+                    }
+                    Ok(Some(ControlMessage::ChatText { text })) => {
+                        if !text.trim().is_empty() && text.len() <= MAX_CHAT_BYTES {
+                            notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::ChatMessage { session_id: sid, text });
+                        }
+                    }
                     Ok(None) | Err(_) => break,
                     Ok(Some(_)) => {}
                 }
             }
-            _ = path_tick.tick() => {
+            _ = feedback_tick.tick() => {
                 let snap = inspect_active_path(&conn);
                 let next_path = match snap.kind {
                     ActivePathKind::Direct => LinkPathKind::DirectP2p,
                     ActivePathKind::Relay => LinkPathKind::Relay,
                     ActivePathKind::Unknown => LinkPathKind::Connecting,
                 };
-                let next_rtt = snap.rtt.map(|d| d.as_millis() as u32).unwrap_or(0);
-                if telemetry.path != next_path || telemetry.rtt_ms != next_rtt {
+                let rtt_ms_f32 = snap.rtt.map(|d| d.as_secs_f32() * 1000.0).unwrap_or(0.0);
+                let next_rtt = rtt_ms_f32.round() as u32;
+                let fps_now = metrics.decoded_frames.swap(0, Ordering::Relaxed).min(u8::MAX as u64) as u8;
+                let dropped_total = metrics.dropped_frames.load(Ordering::Relaxed);
+                let decode_us_now = metrics.decode_ema_us.load(Ordering::Relaxed);
+                let (dec_w, dec_h) = unpack_dims(metrics.decoded_dims.load(Ordering::Relaxed));
+                let next_enc_w = if dec_w > 0 { dec_w } else { telemetry.encode_width };
+                let next_enc_h = if dec_h > 0 { dec_h } else { telemetry.encode_height };
+                let rx_bytes = received_video_bytes.swap(0, Ordering::Relaxed);
+                let live_kbps = ((rx_bytes.saturating_mul(8)) / 1000).min(u32::MAX as u64) as u32;
+                match audio_guard.on_tick(rtt_ms_f32, dropped_total) {
+                    AudioAutoMuteAction::AutoMuted => auto_muted.store(true, Ordering::Relaxed),
+                    AudioAutoMuteAction::AutoResumed => auto_muted.store(false, Ordering::Relaxed),
+                    AudioAutoMuteAction::Unchanged => {}
+                }
+                let dec_backend = metrics.backend_str();
+                let fb = ControlMessage::StreamFeedback {
+                    rtt_ms: rtt_ms_f32, decoded_fps: fps_now, dropped_frames: dropped_total,
+                    direct: matches!(snap.kind, ActivePathKind::Direct),
+                };
+                if write_control_frame(protocol, &mut send, &fb).await.is_err() { break; }
+                if telemetry.path != next_path || telemetry.rtt_ms != next_rtt
+                    || telemetry.decoded_fps != fps_now || telemetry.decode_us != decode_us_now
+                    || telemetry.dropped_frames != dropped_total || telemetry.bitrate_kbps != live_kbps
+                    || telemetry.encode_width != next_enc_w || telemetry.encode_height != next_enc_h
+                    || telemetry.decoder_backend != dec_backend
+                {
                     telemetry.path = next_path;
                     telemetry.rtt_ms = next_rtt;
+                    telemetry.decoded_fps = fps_now;
+                    telemetry.decode_us = decode_us_now;
+                    telemetry.dropped_frames = dropped_total;
+                    telemetry.bitrate_kbps = live_kbps;
+                    telemetry.encode_width = next_enc_w;
+                    telemetry.encode_height = next_enc_h;
+                    telemetry.decoder_backend = dec_backend.to_string();
                     notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Telemetry { session_id: sid, telemetry: telemetry.clone() });
                 }
             }

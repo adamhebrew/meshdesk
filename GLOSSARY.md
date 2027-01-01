@@ -75,7 +75,13 @@ The unified `eframe (glow)` desktop **Client** shell (`app/`, `state/`, `session
 The bounded shared RGBA frame pool (`render/frame_pool.rs`, max 3 buffers) coupled with per-session `FreshnessSlot::push_returning_evicted` and `VideoTexturePresenter` that eliminates per-frame heap churn, decodes I420 directly to RGBA8 in a single pass, and pauses background tab video decoding (releasing GPU textures and CPU buffers until returning triggers `RequestKeyframe`).
 
 **Control Protocol v2**:
-The versioned binary control framing protocol (`ALPN_V2 = b"/sync-media/v2"`, 10-byte envelope `[magic "MD"][ver][flags][tag u16][len u32][payload]`) that encodes high-frequency input and telemetry events (`MouseMove`, `MouseButton`, `MouseWheel`, `PhysicalKey`, `StreamFeedback`, `SetViewport`) into compact binary payloads while skipping unknown future tags forward-compatibly and automatically falling back to `ALPN` v1 JSON for older **Hosts**.
+The versioned binary control framing protocol (`ALPN_V2 = b"/sync-media/v2"`, 10-byte envelope `[magic "MD"][ver][flags][tag u16][len u32][payload]`) that encodes high-frequency input, telemetry, and chat events (`MouseMove`, `MouseButton`, `MouseWheel`, `PhysicalKey`, `StreamFeedback`, `SetViewport`, `ChatText` `TAG_CHAT_TEXT = 0x0036`) into compact binary payloads (paired with 10-byte QUIC unreliable Datagrams for `MouseMove`) while skipping unknown future tags forward-compatibly and automatically falling back to `ALPN` v1 JSON for older **Hosts**.
+
+**Hardware Codec Backend**:
+The pluggable H.264 encoder/decoder seam (`meshdesk-media/src/codec_backend.rs`, configured via `codec_backend` / `MESHDESK_CODEC_BACKEND`) that selects macOS VideoToolbox or Windows Media Foundation hardware acceleration when available and transparently falls back to OpenH264 software codecs on unsupported platforms or runtime errors.
+
+**Host UI Bridge**:
+The event-driven thread-safe bridge (`host_service/ui_bridge.rs`) connecting the async **Host** service with the native desktop UI to handle 30-second fail-closed interactive approval prompts for tokenless incoming sessions, bidirectional session `ChatText` replies, and one-click host-side disconnection.
 
 **System Keystore**:
 The OS-native credential storage layer (`meshdesk-transport/src/keystore.rs`) that stores the **Peer** private key (`meshdesk.key`) and `access_token` in macOS Keychain (`/usr/bin/security`) or Windows DPAPI (`crypt32.dll`, `CRYPTPROTECT_LOCAL_MACHINE` in service mode), replacing plaintext tokens in `meshdesk.toml` with the `__KEYSTORE__` sentinel and migrating/wiping legacy plaintext files automatically.
