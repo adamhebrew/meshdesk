@@ -25,7 +25,7 @@ flowchart LR
 
 | 通道 ALPN（中性标识，服务端双栈兼容旧版） | 作用 | 特性 |
 | :--- | :--- | :--- |
-| `/sync-media/v2`（回退 `/sync-media/v1`、兼容 `/meshdesk/v1`） | 控制信令、键鼠输入、剪贴板、H.264 视频帧 | v2 紧凑二进制控制帧（前向兼容跳过未知 tag）+ 每帧视频独立单向流，无队头阻塞 |
+| `/sync-media/v2`（回退 `/sync-media/v1`、兼容 `/meshdesk/v1`） | 控制信令、键鼠输入、剪贴板、会话聊天、H.264 视频帧 | v2 紧凑二进制控制帧（含 `ChatText` 前向兼容 tag）+ QUIC Datagram 10B 鼠标快车道 + 4 路并发单向视频流 |
 | `/sync-stream/v1`（兼容 `/meshdesk/audio/v1`） | 实时桌面音频回传 | 独立连接与单向流，每 20ms 一包 IMA ADPCM，与画面彻底隔离 |
 | `/sync-blob/v1`（兼容 `/meshdesk/file/v1`） | 共享目录文件/目录上传、下载与递归列表 | 独立连接，64 KiB 流式分块 + `.meshdesk.part` 断点续传 + 视频 RTT 感知节流 + 端到端 CRC32 校验 |
 
@@ -59,8 +59,9 @@ flowchart LR
 ## 核心特性与安全边界
 
 - **P2P 优先与全链路端到端加密**：局域网 mDNS 自动发现与 QUIC 打洞直连（`DIRECT`），受限网络自动回退自建 443 TLS 中继（`RELAY`），中继无法解密任何画面、音频、文件或键鼠输入。
-- **低开销纯 OpenH264 管线**：单遍 `I420 → RGBA8` 解码直出、全局 3 帧 RGBA 缓冲池、后台标签暂停解码、缓存缩放 LUT、静止画面深度降频与自适应码率（ABR）。
-- **跨平台无缝键鼠与系统服务**：USB HID 物理扫描码输入（绕过输入法与布局漂移）、Windows ↔ macOS 智能 `Cmd ↔ Ctrl` 互换、动态视口分辨率适配；Windows `LocalSystem` 服务支持开机未登录、锁屏输入密码、UAC 与一键 `Ctrl+Alt+Del` (SAS)。
+- **硬件加速与低延迟热路径管线**：macOS VideoToolbox 与 Windows Media Foundation 硬件 H.264 编解码（支持 `auto`/`hw`/`sw` 配置与 OpenH264 自动回退）、单遍 LUT 色彩转换（`I420/NV12 → RGBA8`）、全局 3 帧 RGBA 缓冲池与零分配局部 GPU 纹理更新（`set_partial`）、输入驱动瞬时采图唤醒（`<5ms`）以及闭环 `StreamFeedback` 自适应码率（ABR）。
+- **单窗口多标签协同体验**：原生多标签文件传输（拖放上传、`.meshdesk.part` 断点续传与 CRC32 校验）、端到端双向会话聊天、动态视口与被控端分辨率一键匹配/还原、以及桌面端交互式呼入连接逐项授权审批窗（30 秒 fail-closed）与被控悬浮聊天/一键断开面板。
+- **跨平台无缝键鼠与系统服务**：USB HID 物理扫描码 + IME 文本直传与失焦防卡键（`ReleaseAll`）、Windows ↔ macOS 智能 `Cmd ↔ Ctrl` 互换；Windows `LocalSystem` 服务支持开机未登录、锁屏输入密码、UAC 与一键 `Ctrl+Alt+Del` (SAS)。
 - **三层零信任安全加固**：
   1. **系统密钥库托管**：节点私钥与默认自动生成的 80-bit 高熵访问口令优先存入 macOS Keychain / Windows DPAPI（`meshdesk.toml` 仅写 `__KEYSTORE__` 哨兵），Linux/无头环境回退 `0600` 文件。
   2. **有界防爆破与路径边界**：`AccessGate` 在 `accept()` 入口校验白名单，单节点 60 秒内 5 次口令错误锁定 5 分钟（追踪表硬上限 4096 条）；文件传输严格拦截路径穿越与符号链接越界。
