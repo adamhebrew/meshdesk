@@ -47,9 +47,49 @@ impl MeshDeskShell {
         }
     }
 
+    fn dispatch_next_queued_upload(&mut self, session_id: SessionId) -> bool {
+        let next = self.workspace.file_sessions.get_mut(&session_id).and_then(|fs| {
+            if fs.busy {
+                return None;
+            }
+            fs.pending_uploads
+                .pop_front()
+                .map(|path| (fs.peer_id.clone(), path, fs.pending_uploads.len()))
+        });
+        let Some((peer_id, local_path, remaining)) = next else {
+            return false;
+        };
+        match self
+            .console
+            .resolve_peer_target(Some(&peer_id), Some(DEFAULT_FILE_CONNECT_TIMEOUT))
+        {
+            Ok(target) => {
+                if let Some(fs) = self.workspace.file_sessions.get_mut(&session_id) {
+                    fs.busy = true;
+                    fs.last_error = None;
+                    fs.status_message = if remaining > 0 {
+                        format!("正在上传 {}（队列剩余 {} 项）...", local_path.display(), remaining)
+                    } else {
+                        format!("正在上传 {}...", local_path.display())
+                    };
+                }
+                self.sessions.files.push_path(session_id, target, local_path);
+                true
+            }
+            Err(err) => {
+                if let Some(fs) = self.workspace.file_sessions.get_mut(&session_id) {
+                    fs.pending_uploads.clear();
+                    fs.last_error = Some(format!("无法解析远端目标：{err}"));
+                }
+                false
+            }
+        }
+    }
+
     /// 排空后台 `FileSessionManager` 事件并更新对应标签页状态。
     pub(super) fn drain_file_events(&mut self) {
         let mut to_refresh: Vec<(SessionId, String)> = Vec::new();
+        let mut to_pump: Vec<SessionId> = Vec::new();
         for ev in self.sessions.files.drain_events() {
             match ev {
                 FileSessionEvent::Listed {
@@ -67,6 +107,9 @@ impl MeshDeskShell {
                         fs.remote_dir = dir;
                         fs.status_message = format!("已刷新，共 {} 个文件", files.len());
                         fs.remote_files = files;
+                        if !fs.pending_uploads.is_empty() {
+                            to_pump.push(session_id);
+                        }
                     }
                 }
                 FileSessionEvent::Progress {
@@ -95,7 +138,9 @@ impl MeshDeskShell {
                             fs.path = p;
                         }
                         fs.status_message = summary.clone();
-                        if refresh_list {
+                        if !fs.pending_uploads.is_empty() {
+                            to_pump.push(session_id);
+                        } else if refresh_list {
                             to_refresh.push((session_id, fs.peer_id.clone()));
                         }
                     }
@@ -112,6 +157,9 @@ impl MeshDeskShell {
                         fs.busy = false;
                         fs.progress = None;
                         fs.last_error = Some(message.clone());
+                        if !fs.pending_uploads.is_empty() {
+                            to_pump.push(session_id);
+                        }
                     }
                     let _ = self.workspace.apply(UiAction::SetNotice {
                         message,
@@ -119,6 +167,9 @@ impl MeshDeskShell {
                     });
                 }
             }
+        }
+        for sid in to_pump {
+            let _ = self.dispatch_next_queued_upload(sid);
         }
         for (sid, peer_id) in to_refresh {
             self.trigger_file_list(sid, &peer_id);
@@ -146,24 +197,30 @@ impl MeshDeskShell {
             match cmd {
                 FileViewCommand::Refresh => self.trigger_file_list(sid, &peer_id),
                 FileViewCommand::PushPath(raw_path) => {
-                    let local_path = PathBuf::from(raw_path.trim());
-                    match self
-                        .console
-                        .resolve_peer_target(Some(&peer_id), Some(DEFAULT_FILE_CONNECT_TIMEOUT))
-                    {
-                        Ok(target) => {
-                            if let Some(fs) = self.workspace.file_sessions.get_mut(&sid) {
-                                fs.busy = true;
-                                fs.last_error = None;
-                                fs.status_message = format!("正在上传 {}...", local_path.display());
-                            }
-                            self.sessions.files.push_path(sid, target, local_path);
+                    let trimmed = raw_path.trim();
+                    if !trimmed.is_empty() {
+                        if let Some(fs) = self.workspace.file_sessions.get_mut(&sid) {
+                            fs.pending_uploads.push_back(PathBuf::from(trimmed));
                         }
-                        Err(err) => {
-                            if let Some(fs) = self.workspace.file_sessions.get_mut(&sid) {
-                                fs.last_error = Some(format!("无法解析远端目标：{err}"));
+                        let _ = self.dispatch_next_queued_upload(sid);
+                    }
+                }
+                FileViewCommand::PushPaths(paths) => {
+                    let mut added = 0usize;
+                    if let Some(fs) = self.workspace.file_sessions.get_mut(&sid) {
+                        for p in paths {
+                            let trimmed = p.trim();
+                            if !trimmed.is_empty() {
+                                fs.pending_uploads.push_back(PathBuf::from(trimmed));
+                                added += 1;
                             }
                         }
+                        if fs.busy && added > 0 {
+                            fs.status_message = format!("已加入上传队列（待上传 {} 项）", fs.pending_uploads.len());
+                        }
+                    }
+                    if added > 0 {
+                        let _ = self.dispatch_next_queued_upload(sid);
                     }
                 }
                 FileViewCommand::PullFile {

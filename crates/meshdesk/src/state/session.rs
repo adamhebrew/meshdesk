@@ -1,5 +1,8 @@
 //! 远控会话与文件传输会话的无头状态模型（零 GUI / 零网络依赖）。
 
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
 /// 单进程多标签会话唯一标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
@@ -110,6 +113,7 @@ pub struct RemoteSessionState {
     pub clipboard_sync: bool,
     pub quality: QualityPreset,
     pub scale_mode: ViewportScaleMode,
+    pub zoom_pct: u16,
     pub match_host_display: bool,
     pub keymap_mode: SessionKeymapMode,
     pub fullscreen: bool,
@@ -136,6 +140,7 @@ impl RemoteSessionState {
             clipboard_sync: true,
             quality: QualityPreset::Crisp,
             scale_mode: ViewportScaleMode::Adaptive,
+            zoom_pct: 100,
             match_host_display: false,
             keymap_mode: SessionKeymapMode::Smart,
             fullscreen: false,
@@ -232,6 +237,7 @@ pub struct FileSessionState {
     pub filter_keyword: String,
     pub local_download_dir: String,
     pub upload_path_input: String,
+    pub pending_uploads: VecDeque<PathBuf>,
     pub busy: bool,
     pub progress: Option<FileTransferProgress>,
     pub status_message: String,
@@ -250,6 +256,7 @@ impl FileSessionState {
             filter_keyword: String::new(),
             local_download_dir: String::new(),
             upload_path_input: String::new(),
+            pending_uploads: VecDeque::new(),
             busy: false,
             progress: None,
             status_message: "正在连接远端共享目录...".to_string(),

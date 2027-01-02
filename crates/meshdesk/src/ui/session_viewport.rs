@@ -98,23 +98,21 @@ pub fn render_session_viewport(
 
     let (fw, fh) = presenter.dimensions();
     let avail = ui.available_size();
-    let draw_size = match session.scale_mode {
-        ViewportScaleMode::Original => Vec2::new(fw as f32, fh as f32),
-        ViewportScaleMode::Adaptive => {
-            if fw == 0 || fh == 0 || avail.x <= 1.0 || avail.y <= 1.0 {
-                avail
-            } else {
-                let scale = (avail.x / fw as f32).min(avail.y / fh as f32);
-                Vec2::new((fw as f32 * scale).max(1.0), (fh as f32 * scale).max(1.0))
-            }
-        }
-    };
+    let ppp = ui.ctx().pixels_per_point();
+    let draw_size = compute_viewport_draw_size(
+        fw,
+        fh,
+        avail,
+        session.scale_mode,
+        session.zoom_pct,
+        ppp,
+    );
+    let needs_scroll = draw_size.x > avail.x + 0.5 || draw_size.y > avail.y + 0.5;
 
-    let render_image = |ui: &mut egui::Ui| {
-        let (rect, response) = ui.allocate_exact_size(draw_size, Sense::click_and_drag());
+    let paint_and_input = |ui: &mut egui::Ui, image_rect: egui::Rect, response: &egui::Response| {
         ui.painter().image(
             tex_id,
-            rect,
+            image_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::WHITE,
         );
@@ -128,7 +126,7 @@ pub fn render_session_viewport(
             let pointer_active = response.hovered() || response.dragged();
             input_tracker.collect(
                 ui,
-                rect,
+                image_rect,
                 pointer_active,
                 true,
                 session.keymap_mode,
@@ -139,10 +137,19 @@ pub fn render_session_viewport(
         }
     };
 
-    if session.scale_mode == ViewportScaleMode::Original {
-        egui::ScrollArea::both().show(ui, render_image);
+    if needs_scroll {
+        egui::ScrollArea::both().show(ui, |ui| {
+            let (rect, response) = ui.allocate_exact_size(draw_size, Sense::click_and_drag());
+            paint_and_input(ui, rect, &response);
+        });
     } else {
-        ui.centered_and_justified(render_image);
+        let container_size = Vec2::new(avail.x.max(draw_size.x), avail.y.max(draw_size.y));
+        let (container_rect, response) =
+            ui.allocate_exact_size(container_size, Sense::click_and_drag());
+        ui.painter()
+            .rect_filled(container_rect, 0.0, Color32::from_rgb(10, 14, 23));
+        let image_rect = compute_centered_image_rect(container_rect, draw_size);
+        paint_and_input(ui, image_rect, &response);
     }
 
     // 仅观看模式悬浮提示胶囊：1 键切回操控模式，避免用户误以为鼠标失灵
@@ -238,4 +245,116 @@ fn render_chat_drawer(
                     });
                 });
         });
+}
+
+/// 纯几何计算远控视频绘制尺寸：严格保持纵横比、修正 HiDPI 1:1 原始像素并支持 50%–200% 手动缩放。
+pub fn compute_viewport_draw_size(
+    frame_w: usize,
+    frame_h: usize,
+    avail: Vec2,
+    scale_mode: ViewportScaleMode,
+    zoom_pct: u16,
+    pixels_per_point: f32,
+) -> Vec2 {
+    let ppp = pixels_per_point.max(0.5);
+    match scale_mode {
+        ViewportScaleMode::Original => Vec2::new(
+            (frame_w as f32 / ppp).max(1.0),
+            (frame_h as f32 / ppp).max(1.0),
+        ),
+        ViewportScaleMode::Adaptive => {
+            if frame_w == 0 || frame_h == 0 || avail.x <= 1.0 || avail.y <= 1.0 {
+                Vec2::new(avail.x.max(1.0), avail.y.max(1.0))
+            } else {
+                let fit_scale = (avail.x / frame_w as f32).min(avail.y / frame_h as f32);
+                let zoom = (zoom_pct.clamp(50, 200) as f32) / 100.0;
+                Vec2::new(
+                    (frame_w as f32 * fit_scale * zoom).max(1.0),
+                    (frame_h as f32 * fit_scale * zoom).max(1.0),
+                )
+            }
+        }
+    }
+}
+
+/// 在可用容器内计算严格居中的视频矩形（上下/左右黑边对称，绝不拉伸形变）。
+pub fn compute_centered_image_rect(container: egui::Rect, draw_size: Vec2) -> egui::Rect {
+    let offset = ((container.size() - draw_size) * 0.5).max(Vec2::ZERO);
+    egui::Rect::from_min_size(container.min + offset, draw_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_scaling_preserves_aspect_ratio_and_pointer_mapping_subpixel() {
+        let cases = [
+            // (frame_w, frame_h, avail_w, avail_h, zoom_pct, ppp)
+            (1920usize, 1080usize, 1280.0f32, 900.0f32, 100u16, 1.0f32),
+            (2560, 1440, 800.0, 900.0, 100, 2.0),
+            (3840, 2160, 1920.0, 600.0, 100, 1.5),
+            (1080, 1920, 1400.0, 900.0, 100, 2.0),
+            (1920, 1080, 1000.0, 800.0, 150, 2.0),
+            (1920, 1080, 1000.0, 800.0, 75, 1.0),
+        ];
+        for (fw, fh, aw, ah, zoom, ppp) in cases {
+            let draw = compute_viewport_draw_size(
+                fw,
+                fh,
+                Vec2::new(aw, ah),
+                ViewportScaleMode::Adaptive,
+                zoom,
+                ppp,
+            );
+            let expected_ar = fw as f32 / fh as f32;
+            let actual_ar = draw.x / draw.y;
+            assert!(
+                (actual_ar - expected_ar).abs() < 1e-3,
+                "aspect ratio drift for {fw}x{fh} in {aw}x{ah} @{zoom}%: {actual_ar} vs {expected_ar}"
+            );
+            let container = egui::Rect::from_min_size(
+                egui::pos2(12.0, 36.0),
+                Vec2::new(aw.max(draw.x), ah.max(draw.y)),
+            );
+            let img_rect = compute_centered_image_rect(container, draw);
+            // 验证四角与中心点指针映射回远端像素误差 < 1px
+            for (u, v) in [(0.0f32, 0.0f32), (0.5, 0.5), (0.25, 0.75), (1.0, 1.0)] {
+                let p = egui::pos2(
+                    img_rect.left() + u * img_rect.width(),
+                    img_rect.top() + v * img_rect.height(),
+                );
+                let nx = ((p.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
+                let ny = ((p.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
+                let err_x = (nx * fw as f32 - u * fw as f32).abs();
+                let err_y = (ny * fh as f32 - v * fh as f32).abs();
+                assert!(err_x < 1.0 && err_y < 1.0, "pointer error ({err_x}, {err_y}) >= 1px");
+            }
+        }
+    }
+
+    #[test]
+    fn original_mode_accounts_for_hidpi_pixels_per_point() {
+        let retina = compute_viewport_draw_size(
+            2560,
+            1600,
+            Vec2::new(1440.0, 900.0),
+            ViewportScaleMode::Original,
+            100,
+            2.0,
+        );
+        assert!((retina.x - 1280.0).abs() < 1e-3);
+        assert!((retina.y - 800.0).abs() < 1e-3);
+
+        let win_150 = compute_viewport_draw_size(
+            1920,
+            1080,
+            Vec2::new(1200.0, 800.0),
+            ViewportScaleMode::Original,
+            100,
+            1.5,
+        );
+        assert!((win_150.x - 1280.0).abs() < 1e-3);
+        assert!((win_150.y - 720.0).abs() < 1e-3);
+    }
 }

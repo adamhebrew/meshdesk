@@ -407,8 +407,8 @@ impl H264Encoder {
     }
 
     fn build_encoder(bitrate_kbps: u32, fps: u8) -> Result<Encoder> {
-        let bps = bitrate_kbps.clamp(400, 20_000) * 1000;
-        let hz = fps.clamp(5, 60) as f32;
+        let bps = bitrate_kbps.clamp(400, 100_000) * 1000;
+        let hz = fps.clamp(5, 120) as f32;
         // 自适应线程数：按可用核心一半限制在 2..=4 线程，提升 1080p/2K 软编吞吐同时不打满全部核心
         let threads = std::thread::available_parallelism()
             .map(|n| (n.get() / 2).clamp(2, 4) as u16)

@@ -10,8 +10,8 @@ use iroh::{
     endpoint::{Connection, RecvStream, SendStream},
 };
 use meshdesk_proto::{
-    ALPN, ALPN_FILE, ALPN_V2, ControlMessage, ControlProtocol, FileRequest, FileResponse,
-    read_control_frame, read_frame, write_control_frame, write_frame,
+    ALPN, ALPN_FILE, ALPN_FILE_LEGACY, ALPN_V2, ControlMessage, ControlProtocol, FileRequest,
+    FileResponse, read_control_frame, read_frame, write_control_frame, write_frame,
 };
 use meshdesk_transport::path::{PathSnapshot, inspect_active_path};
 
@@ -49,6 +49,18 @@ impl IrohRemoteClient {
             .as_ref()
             .map(|rtt| compute_pacing_delay(rtt.load(Ordering::Relaxed)))
             .unwrap_or(Duration::ZERO)
+    }
+
+    /// 连接远端文件传输服务（优先 `ALPN_FILE`，自动回退兼容旧版 `ALPN_FILE_LEGACY`）。
+    pub(crate) async fn connect_file_service(&self, target: &PeerTarget) -> Result<Connection> {
+        match self.endpoint.connect(target.addr.clone(), ALPN_FILE).await {
+            Ok(conn) => Ok(conn),
+            Err(primary_err) => self
+                .endpoint
+                .connect(target.addr.clone(), ALPN_FILE_LEGACY)
+                .await
+                .with_context(|| format!("连接远端文件服务失败（ALPN_FILE: {primary_err}）")),
+        }
     }
 }
 
@@ -121,11 +133,7 @@ impl RemoteClient for IrohRemoteClient {
     fn list_files<'a>(&'a self, target: &'a PeerTarget) -> BoxFuture<'a, Result<RemoteDirListing>> {
         Box::pin(async move {
             with_optional_timeout(target.timeout, "读取远端文件列表超时", async {
-                let conn = self
-                    .endpoint
-                    .connect(target.addr.clone(), ALPN_FILE)
-                    .await
-                    .context("连接远端文件服务失败")?;
+                let conn = self.connect_file_service(target).await?;
                 let path = inspect_active_path(&conn);
                 let (mut send, mut recv) = conn.open_bi().await.context("打开文件通道失败")?;
 

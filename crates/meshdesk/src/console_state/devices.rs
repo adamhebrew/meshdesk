@@ -2,14 +2,61 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use meshdesk_transport::config::{MAX_SAVED_DEVICES, SavedDevice, save_app_config};
+use meshdesk_transport::identity::{parse_endpoint_id, short_node_code};
+use meshdesk_transport::resolve_target_addr;
 
 use super::{ConsoleState, DeviceDraft, SaveOutcome};
 
+/// 将任意节点输入（完整 EndpointId、连接凭证 Ticket 或原始文本）归一化为稳定的去重主键。
+pub fn canonical_peer_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(id) = parse_endpoint_id(trimmed) {
+        return id.to_string();
+    }
+    if let Ok(addr) = resolve_target_addr(Some(trimmed), None, None) {
+        return addr.id.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn default_device_label(display_name: &str, canonical_peer: &str) -> String {
+    let trimmed = display_name.trim();
+    if !trimmed.is_empty() && trimmed != canonical_peer {
+        return trimmed.to_string();
+    }
+    let code = short_node_code(canonical_peer);
+    if !code.is_empty() {
+        code
+    } else {
+        canonical_peer.to_string()
+    }
+}
+
 impl ConsoleState {
+    fn find_device_idx_by_peer(&self, raw_target: &str) -> Option<usize> {
+        let key = canonical_peer_key(raw_target);
+        if key.is_empty() {
+            return None;
+        }
+        self.devices
+            .iter()
+            .position(|d| canonical_peer_key(&d.peer_id) == key)
+    }
+
+    /// 判断给定节点（支持 EndpointId / Ticket / 别名）当前是否已收藏置顶。
+    pub fn is_peer_pinned(&self, raw_target: &str) -> bool {
+        self.find_device_idx_by_peer(raw_target)
+            .and_then(|idx| self.devices.get(idx))
+            .is_some_and(|d| d.pinned)
+    }
+
     pub fn touch_device_connected(&mut self, target: &str) -> Option<String> {
         let now = now_unix_secs();
-        if let Some(dev) = self.devices.iter_mut().find(|d| d.peer_id == target) {
-            dev.last_connected_unix = now;
+        if let Some(idx) = self.find_device_idx_by_peer(target) {
+            self.devices[idx].last_connected_unix = now;
             let cfg = self.collect_config();
             if let Ok(rendered) = save_app_config(&self.config_path, &cfg) {
                 self.saved_cfg = cfg;
@@ -19,13 +66,80 @@ impl ConsoleState {
         None
     }
 
+    /// 记录最近连接的节点：已存在则更新连接时间，不存在则按规范化 `EndpointId` 自动建档落盘。
+    pub fn touch_or_record_connected_device(
+        &mut self,
+        raw_target: &str,
+        display_name: &str,
+    ) -> Option<String> {
+        let key = canonical_peer_key(raw_target);
+        if key.is_empty() {
+            return None;
+        }
+        let now = now_unix_secs();
+        if let Some(idx) = self.find_device_idx_by_peer(&key) {
+            self.devices[idx].last_connected_unix = now;
+        } else if self.devices.len() < MAX_SAVED_DEVICES {
+            self.devices.push(SavedDevice {
+                name: default_device_label(display_name, &key),
+                peer_id: key,
+                group: "最近".to_string(),
+                note: String::new(),
+                pinned: false,
+                last_connected_unix: now,
+            });
+        } else {
+            return None;
+        }
+        let cfg = self.collect_config();
+        if let Ok(rendered) = save_app_config(&self.config_path, &cfg) {
+            self.saved_cfg = cfg;
+            return Some(rendered);
+        }
+        None
+    }
+
+    /// 一键切换活跃会话或任意节点的收藏置顶状态（按 `EndpointId` 自动去重与建档并立即落盘）。
+    pub fn toggle_favorite_for_peer(
+        &mut self,
+        raw_target: &str,
+        display_name: &str,
+    ) -> Result<(bool, SaveOutcome)> {
+        let key = canonical_peer_key(raw_target);
+        if key.is_empty() {
+            bail!("远端节点标识为空，无法收藏");
+        }
+        let now = now_unix_secs();
+        let next_pinned = if let Some(idx) = self.find_device_idx_by_peer(&key) {
+            let dev = &mut self.devices[idx];
+            dev.pinned = !dev.pinned;
+            dev.last_connected_unix = dev.last_connected_unix.max(now);
+            dev.pinned
+        } else {
+            if self.devices.len() >= MAX_SAVED_DEVICES {
+                bail!("设备簿已达到上限（{MAX_SAVED_DEVICES} 台），请先清理旧设备");
+            }
+            self.devices.push(SavedDevice {
+                name: default_device_label(display_name, &key),
+                peer_id: key,
+                group: "常用".to_string(),
+                note: String::new(),
+                pinned: true,
+                last_connected_unix: now,
+            });
+            true
+        };
+        let outcome = self.save()?;
+        Ok((next_pinned, outcome))
+    }
+
     pub fn upsert_device(
         &mut self,
         editing_idx: Option<usize>,
         input: DeviceDraft,
     ) -> Result<(String, SaveOutcome)> {
         let name = input.name.trim().to_string();
-        let peer_id = input.peer_id.trim().to_string();
+        let peer_id = canonical_peer_key(&input.peer_id);
         let group = {
             let g = input.group.trim();
             if g.is_empty() {
@@ -48,7 +162,8 @@ impl ConsoleState {
                 d.note = note;
                 d.pinned = input.pinned;
             }
-        } else if let Some(existing) = self.devices.iter_mut().find(|d| d.peer_id == peer_id) {
+        } else if let Some(idx) = self.find_device_idx_by_peer(&peer_id) {
+            let existing = &mut self.devices[idx];
             existing.name = name.clone();
             existing.group = group;
             existing.note = note;

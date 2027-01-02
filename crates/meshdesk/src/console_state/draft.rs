@@ -80,6 +80,7 @@ pub struct ConfigDraft {
     pub host_max_transfer_dir_mb: u64,
     pub host_bitrate_kbps: u32,
     pub host_access_token: String,
+    pub host_unattended_access: bool,
 
     // client
     pub client_peer_id: String,
@@ -119,6 +120,7 @@ impl Default for ConfigDraft {
             host_max_transfer_dir_mb: DEFAULT_MAX_TRANSFER_DIR_MB,
             host_bitrate_kbps: DEFAULT_BITRATE_KBPS,
             host_access_token: String::new(),
+            host_unattended_access: true,
             client_peer_id: String::new(),
             client_access_token: String::new(),
             client_max_width: DEFAULT_MAX_WIDTH,
@@ -158,6 +160,7 @@ impl ConfigDraft {
             && self.host_max_transfer_dir_mb == other.host_max_transfer_dir_mb
             && self.host_bitrate_kbps == other.host_bitrate_kbps
             && self.host_access_token == other.host_access_token
+            && self.host_unattended_access == other.host_unattended_access
             && self.client_peer_id == other.client_peer_id
             && self.client_access_token == other.client_access_token
             && self.client_max_width == other.client_max_width

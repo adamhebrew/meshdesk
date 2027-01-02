@@ -65,13 +65,17 @@ impl ViewportInputTracker {
         ui.input(|i| {
             let pos = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
             let in_rect = pos.is_some_and(|p| rect.contains(p));
+            let mut normalized_pos = None;
+            let mut move_emitted = false;
             if let Some(p) = pos
                 && (in_rect || any_dragging)
             {
                 let nx = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
                 let ny = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                normalized_pos = Some((nx, ny));
                 if i.pointer.delta() != Vec2::ZERO && (pointer_active || any_dragging) {
                     inputs_out.push(InputEvent::MouseMove { x: nx, y: ny });
+                    move_emitted = true;
                 }
             }
 
@@ -82,6 +86,12 @@ impl ViewportInputTracker {
             ];
             for (idx, btn, kind) in buttons {
                 if pointer_active && in_rect && i.pointer.button_pressed(btn) {
+                    if !move_emitted
+                        && let Some((nx, ny)) = normalized_pos
+                    {
+                        inputs_out.push(InputEvent::MouseMove { x: nx, y: ny });
+                        move_emitted = true;
+                    }
                     self.buttons_down[idx] = true;
                     inputs_out.push(InputEvent::MouseButton {
                         button: kind,

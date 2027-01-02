@@ -110,6 +110,22 @@ pub struct CodecBackendCapabilities {
     pub hardware_accelerated: bool,
     pub supports_bt709_full: bool,
     pub supports_dynamic_bitrate: bool,
+    pub supports_hevc_hw: bool,
+    pub max_fps: u8,
+}
+
+impl CodecBackendCapabilities {
+    /// 导出可用于 `StartStream` / `StreamInfo` 握手的 `VIDEO_CAP_*` 位掩码。
+    pub const fn to_video_caps_mask(self) -> u32 {
+        let mut caps = meshdesk_proto::VIDEO_CAP_H264 | meshdesk_proto::VIDEO_CAP_GOP_STREAM_V1;
+        if self.supports_hevc_hw {
+            caps |= meshdesk_proto::VIDEO_CAP_HEVC;
+        }
+        if self.max_fps >= meshdesk_proto::MAX_VIDEO_FPS {
+            caps |= meshdesk_proto::VIDEO_CAP_HIGH_FPS_120;
+        }
+        caps
+    }
 }
 
 /// 按指定偏好探测当前平台首选可用后端。
@@ -123,6 +139,8 @@ pub fn detect_preferred_backend_for(pref: CodecBackendPreference) -> CodecBacken
             hardware_accelerated: true,
             supports_bt709_full: true,
             supports_dynamic_bitrate: true,
+            supports_hevc_hw: false,
+            max_fps: meshdesk_proto::MAX_VIDEO_FPS,
         };
     }
     #[cfg(target_os = "windows")]
@@ -135,6 +153,8 @@ pub fn detect_preferred_backend_for(pref: CodecBackendPreference) -> CodecBacken
             hardware_accelerated: true,
             supports_bt709_full: true,
             supports_dynamic_bitrate: true,
+            supports_hevc_hw: false,
+            max_fps: meshdesk_proto::MAX_VIDEO_FPS,
         };
     }
     let _ = pref;
@@ -143,6 +163,8 @@ pub fn detect_preferred_backend_for(pref: CodecBackendPreference) -> CodecBacken
         hardware_accelerated: false,
         supports_bt709_full: true,
         supports_dynamic_bitrate: true,
+        supports_hevc_hw: false,
+        max_fps: meshdesk_proto::DEFAULT_VIDEO_FPS,
     }
 }
 

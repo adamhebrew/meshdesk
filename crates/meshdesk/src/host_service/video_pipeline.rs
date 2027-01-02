@@ -9,6 +9,7 @@ use meshdesk_media::{
     capture::{CapturedFrame, ScreenCapturer},
     codec_backend::{
         CodecBackendKind, CodecBackendPreference, create_video_encoder_with_preference,
+        detect_preferred_backend_for,
     },
     convert::{ColorSpace, compute_target_dims},
     display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
@@ -22,7 +23,7 @@ use meshdesk_media::{
 use meshdesk_proto::{
     CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_COLOR_BT709_FULL,
     FLAG_KEYFRAME, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs,
-    RemoteDisplayModeInfo, VideoFrameHeader,
+    RemoteDisplayModeInfo, VideoFrameHeader, negotiate_video_stream,
 };
 use meshdesk_transport::config::default_data_dir;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
@@ -49,6 +50,7 @@ pub struct VideoPipelineParams {
     pub default_bitrate_kbps: u32,
     pub color_bt709_full: bool,
     pub codec_backend: CodecBackendPreference,
+    pub client_video_caps: u32,
 }
 
 /// 探测本机显示器后确定的初始推流元信息。
@@ -68,6 +70,9 @@ pub struct InitialStreamLayout {
     pub monitor_count: usize,
     pub max_width: u16,
     pub codec_backend: CodecBackendPreference,
+    pub negotiated_video_caps: u32,
+    pub gop_stream_enabled: bool,
+    pub max_fps: u8,
 }
 
 
@@ -136,8 +141,9 @@ impl DynamicStreamSettings {
 pub(crate) fn resolve_initial_stream_params(
     params: &VideoPipelineParams,
     monitor_count: usize,
+    max_fps: u8,
 ) -> (usize, u8, u32) {
-    let fps = params.fps.clamp(5, 60);
+    let fps = params.fps.clamp(5, max_fps.clamp(5, 120));
     let init_bitrate = if params.bitrate_kbps > 0 {
         params.bitrate_kbps
     } else {
@@ -177,10 +183,10 @@ fn emit_stream_info(
     input_tx: &Option<mpsc::SyncSender<InputCommand>>,
     capturer: &ScreenCapturer,
     capture_dims: Option<(u16, u16)>,
-    max_width: usize,
-    fps: u8,
     encoder_backend: &AtomicU8,
+    stream_meta: (usize, u8, u32),
 ) {
+    let (max_width, fps, video_caps) = stream_meta;
     let (sw, sh) = capturer.screen_dimensions();
     let (cap_w, cap_h) = capture_dims.unwrap_or_else(|| capturer.physical_dimensions());
     let (ew, eh) = compute_target_dims(cap_w as usize, cap_h as usize, max_width);
@@ -215,6 +221,7 @@ fn emit_stream_info(
         display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
         available_modes,
         encoder_backend: backend_str,
+        video_caps,
     });
 }
 
@@ -260,8 +267,20 @@ impl VideoPipeline {
             bail!("no monitors detected on host");
         }
         let monitor_count = monitors.len();
+        let host_caps = detect_preferred_backend_for(params.codec_backend).to_video_caps_mask();
+        let init_br_req = if params.bitrate_kbps > 0 {
+            params.bitrate_kbps
+        } else {
+            params.default_bitrate_kbps
+        };
+        let neg = negotiate_video_stream(params.client_video_caps, host_caps, params.fps, init_br_req);
+        let max_fps = if neg.high_fps_enabled {
+            meshdesk_proto::MAX_VIDEO_FPS
+        } else {
+            meshdesk_proto::DEFAULT_VIDEO_FPS
+        };
         let (monitor_index, fps, raw_bitrate_kbps) =
-            resolve_initial_stream_params(params, monitor_count);
+            resolve_initial_stream_params(params, monitor_count, max_fps);
         let monitor_bounds = monitors[monitor_index].bounds();
         let screen_width = monitor_bounds.width;
         let screen_height = monitor_bounds.height;
@@ -272,7 +291,7 @@ impl VideoPipeline {
             params.max_width as usize,
         );
         let bitrate_kbps = if raw_bitrate_kbps >= 4000 {
-            recommended_bitrate_kbps(enc_w, enc_h, fps, true).max(raw_bitrate_kbps.min(16_000))
+            recommended_bitrate_kbps(enc_w, enc_h, fps, true).max(raw_bitrate_kbps.min(50_000))
         } else {
             raw_bitrate_kbps
         };
@@ -296,6 +315,9 @@ impl VideoPipeline {
             monitor_count,
             max_width: params.max_width,
             codec_backend: params.codec_backend,
+            negotiated_video_caps: neg.negotiated_caps,
+            gop_stream_enabled: neg.gop_stream_enabled,
+            max_fps,
         })
     }
 
@@ -406,9 +428,8 @@ impl VideoPipeline {
                                     &cap_input_tx,
                                     &new_cap,
                                     None,
-                                    cap_max_w.load(Ordering::Relaxed),
-                                    cur_fps,
                                     &cap_enc_backend,
+                                    (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
                                 );
                                 capturer = new_cap;
                                 info!(monitor = cur_mon, bounds = ?cur_bounds, "host wake refreshed capturer");
@@ -467,9 +488,8 @@ impl VideoPipeline {
                                     &cap_input_tx,
                                     &new_cap,
                                     Some((cw, ch)),
-                                    mw,
-                                    cur_fps,
                                     &cap_enc_backend,
+                                    (mw, cur_fps, layout.negotiated_video_caps),
                                 );
                                 cur_mon = new_cap.monitor_index();
                                 cur_bounds = new_cap.monitor_bounds();
@@ -497,9 +517,8 @@ impl VideoPipeline {
                                 &cap_input_tx,
                                 &new_cap,
                                 None,
-                                cap_max_w.load(Ordering::Relaxed),
-                                cur_fps,
                                 &cap_enc_backend,
+                                (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
                             );
                             capturer = new_cap;
                             cap_idr.store(true, Ordering::Relaxed);
@@ -542,9 +561,8 @@ impl VideoPipeline {
                                     &cap_input_tx,
                                     &new_cap,
                                     None,
-                                    cap_max_w.load(Ordering::Relaxed),
-                                    cur_fps,
                                     &cap_enc_backend,
+                                    (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
                                 );
                                 capturer = new_cap;
                                 cap_idr.store(true, Ordering::Relaxed);
@@ -580,9 +598,8 @@ impl VideoPipeline {
                                         &cap_input_tx,
                                         &new_cap,
                                         None,
-                                        cap_max_w.load(Ordering::Relaxed),
-                                        cur_fps,
                                         &cap_enc_backend,
+                                        (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
                                     );
                                     capturer = new_cap;
                                     cap_idr.store(true, Ordering::Relaxed);
@@ -625,9 +642,8 @@ impl VideoPipeline {
                                         &cap_input_tx,
                                         &capturer,
                                         Some(cap_u16),
-                                        cap_max_w.load(Ordering::Relaxed),
-                                        cur_fps,
                                         &cap_enc_backend,
+                                        (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
                                     );
                                 }
                             } else if last_frame_dims.is_some_and(|prev| prev != dims) {
@@ -647,9 +663,8 @@ impl VideoPipeline {
                                         &cap_input_tx,
                                         &new_cap,
                                         Some(cap_u16),
-                                        cap_max_w.load(Ordering::Relaxed),
-                                        cur_fps,
                                         &cap_enc_backend,
+                                        (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
                                     );
                                     capturer = new_cap;
                                 }
@@ -698,9 +713,8 @@ impl VideoPipeline {
                                             &cap_input_tx,
                                             &new_cap,
                                             None,
-                                            cap_max_w.load(Ordering::Relaxed),
-                                            cur_fps,
                                             &cap_enc_backend,
+                                            (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
                                         );
                                         cur_mon = new_cap.monitor_index();
                                         cur_bounds = new_cap.monitor_bounds();
@@ -773,6 +787,7 @@ impl VideoPipeline {
                         display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
                         available_modes: available_modes.clone(),
                         encoder_backend: backend.as_str().to_string(),
+                        video_caps: layout.negotiated_video_caps,
                     });
                 };
                 let mut encoder = match create_video_encoder_with_preference(
@@ -819,7 +834,7 @@ impl VideoPipeline {
                         if let Err(err) = encoder.reconfigure(target_br, target_fps) {
                             warn!(%err, "failed to reconfigure H.264 encoder");
                         } else {
-                            let clamped_fps = target_fps.clamp(5, 60);
+                            let clamped_fps = target_fps.clamp(5, layout.max_fps);
                             enc_fps.store(clamped_fps, Ordering::Relaxed);
                             info!(bitrate_kbps = target_br, fps = clamped_fps, "ABR updated encoder settings");
                         }
@@ -901,6 +916,7 @@ impl VideoPipeline {
             outgoing_slot,
             outgoing_notify,
             exit_signal,
+            layout.gop_stream_enabled,
         );
 
         Self {
@@ -1051,11 +1067,15 @@ mod tests {
             default_bitrate_kbps: 6000,
             color_bt709_full: true,
             codec_backend: CodecBackendPreference::Auto,
+            client_video_caps: 0,
         };
-        let (mon, fps, br) = resolve_initial_stream_params(&params, 2);
+        let (mon, fps, br) = resolve_initial_stream_params(&params, 2, 60);
         assert_eq!(mon, 1); // 3 % 2
         assert_eq!(fps, 60);
         assert_eq!(br, 6000);
+
+        let (_, fps_120, _) = resolve_initial_stream_params(&params, 2, 120);
+        assert_eq!(fps_120, 120);
     }
 
     #[test]

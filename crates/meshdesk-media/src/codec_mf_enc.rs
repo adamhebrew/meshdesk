@@ -140,8 +140,8 @@ impl MfH264Encoder {
             self.hardware_only,
         )?;
 
-        let fps = u32::from(self.fps.clamp(5, 60));
-        let bitrate_bps = self.bitrate_kbps.clamp(400, 20_000) * 1000;
+        let fps = u32::from(self.fps.clamp(5, 120));
+        let bitrate_bps = self.bitrate_kbps.clamp(400, 100_000) * 1000;
 
         let out_mt = build_video_media_type(MFVideoFormat_H264, width as u32, height as u32, fps)?;
         // SAFETY: 设置 H.264 Main Profile 与目标码率，并先设置输出类型再设置输入类型（MF 编码器标准顺序）。
@@ -228,7 +228,7 @@ impl MfH264Encoder {
         );
         i420_to_nv12_into(&self.i420_scratch, dst_w, dst_h, &mut self.nv12_scratch);
 
-        let fps = i64::from(self.fps.clamp(5, 60));
+        let fps = i64::from(self.fps.clamp(5, 120));
         let dur_100ns = 10_000_000 / fps;
         let pts_100ns = (self.encoded_frames as i64) * dur_100ns;
         let sample = create_sample_from_bytes(&self.nv12_scratch, pts_100ns, dur_100ns)?;
@@ -320,7 +320,7 @@ impl VideoEncoderBackend for MfH264Encoder {
                 self.rebuild_session(w, h)?;
             }
         } else if let Some(mft) = &self.mft {
-            let bps = self.bitrate_kbps.clamp(400, 20_000) * 1000;
+            let bps = self.bitrate_kbps.clamp(400, 100_000) * 1000;
             self.apply_codec_api(mft, bps);
         }
         Ok(())

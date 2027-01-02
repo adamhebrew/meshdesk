@@ -151,6 +151,7 @@ impl MeshDeskShell {
                     .resolve_peer_target(Some(peer_id), Some(Duration::from_secs(15)))
                 {
                     Ok(target) => {
+                        self.record_connected_peer(peer_id, Some(&target.addr.id.to_string()));
                         let d = &self.console.draft;
                         self.sessions.start_remote(
                             *session_id,
@@ -165,8 +166,7 @@ impl MeshDeskShell {
                                 codec_backend: Some(d.codec_backend.clone()),
                             },
                         );
-                        self.presenters
-                            .insert(*session_id, VideoTexturePresenter::new());
+                        self.presenters.insert(*session_id, VideoTexturePresenter::new());
                     }
                     Err(err) => {
                         let _ = self.workspace.apply(UiAction::SetNotice {
@@ -192,6 +192,7 @@ impl MeshDeskShell {
                 StateEffect::ResolveIncomingApproval { request_id, accepted, allow_input, allow_audio, allow_file_transfer, allow_clipboard } => {
                     self.resolve_incoming_approval(*request_id, *accepted, *allow_input, *allow_audio, *allow_file_transfer, *allow_clipboard);
                 }
+                StateEffect::ToggleDeviceFavorite { peer_id, display_name } => self.handle_toggle_device_favorite(peer_id, display_name),
                 _ => self.sessions.execute_effect(&eff),
             }
         }
@@ -227,78 +228,38 @@ impl MeshDeskShell {
         for cmd in cmds {
             match cmd {
                 SettingsCommand::Save => match self.console.save() {
-                    Ok(out) => {
-                        let _ = self.workspace.apply(UiAction::SetNotice {
-                            message: out.message,
-                            is_error: false,
-                        });
-                    }
-                    Err(err) => {
-                        let _ = self.workspace.apply(UiAction::SetNotice {
-                            message: err.to_string(),
-                            is_error: true,
-                        });
-                    }
+                    Ok(out) => { let _ = self.workspace.apply(UiAction::SetNotice { message: out.message, is_error: false }); }
+                    Err(err) => { let _ = self.workspace.apply(UiAction::SetNotice { message: err.to_string(), is_error: true }); }
                 },
                 SettingsCommand::Discard => {
                     self.console.discard_changes();
-                    let _ = self.workspace.apply(UiAction::SetNotice {
-                        message: "已放弃未保存的配置更改".to_string(),
-                        is_error: false,
-                    });
+                    let _ = self.workspace.apply(UiAction::SetNotice { message: "已放弃未保存的配置更改".to_string(), is_error: false });
                 }
                 SettingsCommand::ManualCleanup => {
                     let out = self.console.run_manual_cleanup();
-                    let _ = self.workspace.apply(UiAction::SetNotice {
-                        message: out.message,
-                        is_error: false,
-                    });
+                    let _ = self.workspace.apply(UiAction::SetNotice { message: out.message, is_error: false });
                 }
                 SettingsCommand::TestRelay { url, ca_cert } => {
-                    self.tasks
-                        .start_relay_probe(url, ca_cert, Arc::clone(&self.repaint_hook));
+                    self.tasks.start_relay_probe(url, ca_cert, Arc::clone(&self.repaint_hook));
                 }
                 SettingsCommand::ImportRelayCaPem(pem) => match self.console.import_relay_ca_pem(&pem) {
                     Ok(saved) => {
                         self.ca_pem_input.clear();
-                        let _ = self.workspace.apply(UiAction::SetNotice {
-                            message: format!(
-                                "私有 CA 已导入至 {}（可先点「测试中继连接」，再点底部「保存并应用」）",
-                                saved.display()
-                            ),
-                            is_error: false,
-                        });
+                        let message = format!("私有 CA 已导入至 {}（可先点「测试中继连接」，再点底部「保存并应用」）", saved.display());
+                        let _ = self.workspace.apply(UiAction::SetNotice { message, is_error: false });
                     }
                     Err(err) => {
-                        let _ = self.workspace.apply(UiAction::SetNotice {
-                            message: format!("导入私有 CA 失败：{err}"),
-                            is_error: true,
-                        });
+                        let _ = self.workspace.apply(UiAction::SetNotice { message: format!("导入私有 CA 失败：{err}"), is_error: true });
                     }
                 },
                 SettingsCommand::AddAllowPeers(raw) => {
                     let added = self.console.add_allow_peers_raw(&raw);
-                    let msg = if added > 0 {
-                        format!("已添加 {added} 个信任节点（请点击底部「保存并应用」落盘）")
-                    } else {
-                        "未新增节点（可能为空或已存在）".to_string()
-                    };
-                    let _ = self.workspace.apply(UiAction::SetNotice {
-                        message: msg,
-                        is_error: added == 0,
-                    });
+                    let message = if added > 0 { format!("已添加 {added} 个信任节点（请点击底部「保存并应用」落盘）") } else { "未新增节点（可能为空或已存在）".to_string() };
+                    let _ = self.workspace.apply(UiAction::SetNotice { message, is_error: added == 0 });
                 }
-                SettingsCommand::RemoveAllowPeer(idx) => {
-                    let _ = self.console.remove_allow_peer(idx);
-                }
-                SettingsCommand::InstallAutostart => {
-                    self.tasks
-                        .start_autostart_install(None, Arc::clone(&self.repaint_hook));
-                }
-                SettingsCommand::UninstallAutostart => {
-                    self.tasks
-                        .start_autostart_uninstall(Arc::clone(&self.repaint_hook));
-                }
+                SettingsCommand::RemoveAllowPeer(idx) => { let _ = self.console.remove_allow_peer(idx); }
+                SettingsCommand::InstallAutostart => self.tasks.start_autostart_install(None, Arc::clone(&self.repaint_hook)),
+                SettingsCommand::UninstallAutostart => self.tasks.start_autostart_uninstall(Arc::clone(&self.repaint_hook)),
             }
         }
     }
@@ -373,7 +334,8 @@ impl eframe::App for MeshDeskShell {
                         for ev in coalesce_input_events(sess_inputs) {
                             pending_inputs.push((sid, ev));
                         }
-                        render_session_toolbar(ctx, sess, theme, &mut actions);
+                        let is_fav = self.console.is_peer_pinned(&sess.peer_id);
+                        render_session_toolbar(ctx, sess, is_fav, theme, &mut actions);
                     }
                 }
                 TabId::Files(sid) => self.render_files_tab(ctx, ui, theme, sid),

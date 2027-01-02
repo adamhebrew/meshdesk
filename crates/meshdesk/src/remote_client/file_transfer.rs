@@ -3,14 +3,25 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use meshdesk_proto::{
-    ALPN_FILE, Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, read_frame,
-    sanitize_relative_path, write_frame,
+    Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, read_frame, sanitize_relative_path,
+    write_frame,
 };
 use meshdesk_transport::path::inspect_active_path;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::iroh_client::{IrohRemoteClient, with_optional_timeout};
 use super::{PeerTarget, ProgressCallback, PullDestination, TransferProgress, TransferReceipt};
+
+async fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Err(err) = tokio::fs::rename(src, dst).await {
+        #[cfg(windows)]
+        if dst.exists() && tokio::fs::remove_file(dst).await.is_ok() {
+            return tokio::fs::rename(src, dst).await;
+        }
+        return Err(err);
+    }
+    Ok(())
+}
 
 pub(crate) async fn push_file_impl(
     client: &IrohRemoteClient,
@@ -19,55 +30,54 @@ pub(crate) async fn push_file_impl(
     remote_name: Option<&str>,
     on_progress: Option<ProgressCallback>,
 ) -> Result<TransferReceipt> {
-    with_optional_timeout(target.timeout, "上传文件超时", async {
-        let mut file = tokio::fs::File::open(local_path)
-            .await
-            .with_context(|| format!("无法打开本地文件 {}", local_path.display()))?;
-        let meta = file.metadata().await?;
-        if !meta.is_file() {
-            bail!("{} 不是常规文件", local_path.display());
-        }
-        let total_size = meta.len();
-        let filename = match remote_name {
-            Some(name) if !name.trim().is_empty() => name.trim().replace('\\', "/"),
-            _ => local_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|n| !n.is_empty())
-                .context("无效的本地文件名")?
-                .to_string(),
-        };
+    let mut file = tokio::fs::File::open(local_path)
+        .await
+        .with_context(|| format!("无法打开本地文件 {}", local_path.display()))?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        bail!("{} 不是常规文件", local_path.display());
+    }
+    let total_size = meta.len();
+    let filename = match remote_name {
+        Some(name) if !name.trim().is_empty() => name.trim().replace('\\', "/"),
+        _ => local_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .context("无效的本地文件名")?
+            .to_string(),
+    };
 
-        let conn = client
-            .endpoint
-            .connect(target.addr.clone(), ALPN_FILE)
-            .await
-            .context("连接远端文件服务失败")?;
-        let path = inspect_active_path(&conn);
-        let (mut send, mut recv) = conn.open_bi().await.context("打开文件通道失败")?;
-
-        write_frame(
-            &mut send,
-            &FileRequest::Push {
-                filename: filename.clone(),
-                size: total_size,
-                access_token: target.access_token.clone(),
-                resume: true,
-            },
-        )
-        .await?;
-
-        let resume_offset = match read_frame::<_, FileResponse>(&mut recv).await? {
-            Some(FileResponse::Ready) => 0,
-            Some(FileResponse::ResumeReady { offset }) => {
-                if offset > total_size {
-                    bail!("远端返回非法续传偏移：{offset}/{total_size}");
+    // 仅对建连与握手阶段施加超时，避免大文件传输超过 20 秒被误杀
+    let (conn, path, mut send, mut recv, resume_offset) =
+        with_optional_timeout(target.timeout, "上传文件握手超时", async {
+            let conn = client.connect_file_service(target).await?;
+            let path = inspect_active_path(&conn);
+            let (mut send, mut recv) = conn.open_bi().await.context("打开文件通道失败")?;
+            write_frame(
+                &mut send,
+                &FileRequest::Push {
+                    filename: filename.clone(),
+                    size: total_size,
+                    access_token: target.access_token.clone(),
+                    resume: true,
+                },
+            )
+            .await?;
+            let resume_offset = match read_frame::<_, FileResponse>(&mut recv).await? {
+                Some(FileResponse::Ready) => 0,
+                Some(FileResponse::ResumeReady { offset }) => {
+                    if offset > total_size {
+                        bail!("远端返回非法续传偏移：{offset}/{total_size}");
+                    }
+                    offset
                 }
-                offset
-            }
-            Some(FileResponse::Error { message }) => bail!("远端拒绝上传：{message}"),
-            other => bail!("收到非预期响应：{other:?}"),
-        };
+                Some(FileResponse::Error { message }) => bail!("远端拒绝上传：{message}"),
+                other => bail!("收到非预期响应：{other:?}"),
+            };
+            Ok((conn, path, send, recv, resume_offset))
+        })
+        .await?;
         if resume_offset > 0 {
             file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
         }
@@ -145,10 +155,8 @@ pub(crate) async fn push_file_impl(
             other => bail!("非预期完成响应：{other:?}"),
         };
 
-        conn.close(0u32.into(), b"push done");
-        result
-    })
-    .await
+    conn.close(0u32.into(), b"push done");
+    result
 }
 
 pub(crate) async fn pull_file_impl(
@@ -158,47 +166,46 @@ pub(crate) async fn pull_file_impl(
     dest: PullDestination,
     on_progress: Option<ProgressCallback>,
 ) -> Result<TransferReceipt> {
-    with_optional_timeout(target.timeout, "下载文件超时", async {
-        let requested_offset = resolve_pull_destination(&dest, remote_name)
-            .ok()
-            .and_then(|p| {
-                let part = PathBuf::from(format!("{}.meshdesk.part", p.display()));
-                std::fs::symlink_metadata(&part)
-                    .ok()
-                    .filter(|m| m.is_file() && m.len() > 0)
-                    .map(|m| m.len())
-            })
-            .unwrap_or(0);
+    let requested_offset = resolve_pull_destination(&dest, remote_name)
+        .ok()
+        .and_then(|p| {
+            let part = PathBuf::from(format!("{}.meshdesk.part", p.display()));
+            std::fs::symlink_metadata(&part)
+                .ok()
+                .filter(|m| m.is_file() && m.len() > 0)
+                .map(|m| m.len())
+        })
+        .unwrap_or(0);
 
-        let conn = client
-            .endpoint
-            .connect(target.addr.clone(), ALPN_FILE)
-            .await
-            .context("连接远端文件服务失败")?;
-        let path = inspect_active_path(&conn);
-        let (mut send, mut recv) = conn.open_bi().await.context("打开文件通道失败")?;
-
-        write_frame(
-            &mut send,
-            &FileRequest::Pull {
-                filename: remote_name.to_string(),
-                access_token: target.access_token.clone(),
-                offset: requested_offset,
-            },
-        )
+    // 仅对建连与握手阶段施加超时，避免大文件下载超过 20 秒被误杀
+    let (conn, path, mut recv, confirmed_name, total_size, confirmed_offset) =
+        with_optional_timeout(target.timeout, "下载文件握手超时", async {
+            let conn = client.connect_file_service(target).await?;
+            let path = inspect_active_path(&conn);
+            let (mut send, mut recv) = conn.open_bi().await.context("打开文件通道失败")?;
+            write_frame(
+                &mut send,
+                &FileRequest::Pull {
+                    filename: remote_name.to_string(),
+                    access_token: target.access_token.clone(),
+                    offset: requested_offset,
+                },
+            )
+            .await?;
+            let _ = send.finish();
+            let (confirmed_name, total_size, confirmed_offset) =
+                match read_frame::<_, FileResponse>(&mut recv).await? {
+                    Some(FileResponse::FileMeta {
+                        filename,
+                        size,
+                        offset,
+                    }) => (filename, size, offset),
+                    Some(FileResponse::Error { message }) => bail!("远端拒绝下载：{message}"),
+                    other => bail!("收到非预期响应：{other:?}"),
+                };
+            Ok((conn, path, recv, confirmed_name, total_size, confirmed_offset))
+        })
         .await?;
-        let _ = send.finish();
-
-        let (confirmed_name, total_size, confirmed_offset) =
-            match read_frame::<_, FileResponse>(&mut recv).await? {
-                Some(FileResponse::FileMeta {
-                    filename,
-                    size,
-                    offset,
-                }) => (filename, size, offset),
-                Some(FileResponse::Error { message }) => bail!("远端拒绝下载：{message}"),
-                other => bail!("收到非预期响应：{other:?}"),
-            };
         if confirmed_offset > total_size
             || (confirmed_offset > 0 && confirmed_offset != requested_offset)
         {
@@ -314,7 +321,7 @@ pub(crate) async fn pull_file_impl(
                     let _ = tokio::fs::remove_file(&part_path).await;
                     bail!("CRC32 校验不一致（本地={local_crc:08x}, 远端={crc32:08x}）");
                 }
-                tokio::fs::rename(&part_path, &dest_path).await?;
+                replace_file_atomic(&part_path, &dest_path).await?;
                 Ok(TransferReceipt {
                     filename: sanitize_relative_path(&confirmed_name)
                         .or_else(|_| {
@@ -339,10 +346,8 @@ pub(crate) async fn pull_file_impl(
             }
         };
 
-        conn.close(0u32.into(), b"pull done");
-        result
-    })
-    .await
+    conn.close(0u32.into(), b"pull done");
+    result
 }
 
 /// 强制清洗远端返回的文件名：剥离任何 POSIX/Windows 目录前缀，拒绝空名、`.`、`..` 或空字符。

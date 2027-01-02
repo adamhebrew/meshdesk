@@ -48,6 +48,9 @@ pub enum UiAction {
     ToggleSessionClipboard(SessionId),
     SetSessionQuality(SessionId, QualityPreset),
     SetSessionScaleMode(SessionId, ViewportScaleMode),
+    SetSessionZoomPct(SessionId, u16),
+    ResetSessionViewport(SessionId),
+    ToggleSessionFavorite(SessionId),
     ToggleSessionMatchHostDisplay(SessionId),
     RestoreSessionHostDisplay(SessionId),
     ToggleSessionKeymap(SessionId),
@@ -114,6 +117,10 @@ pub enum StateEffect {
     SendChatText {
         session_id: SessionId,
         text: String,
+    },
+    ToggleDeviceFavorite {
+        peer_id: String,
+        display_name: String,
     },
     ResolveIncomingApproval {
         request_id: u64,

@@ -34,6 +34,7 @@ impl LoopbackHarness {
         let host_addr = host_ep.addr();
 
         let host_cfg = HostRuntimeConfig {
+            unattended_access: true,
             allow_peers: Arc::new(HashSet::new()),
             access_token: access_token.map(|s| Arc::new(s.to_string())),
             transfer_dir: Arc::new(host_dir.clone()),
@@ -239,6 +240,7 @@ async fn loopback_allowlist_denial_surfaces_structured_reason() -> Result<()> {
     let host_addr = host_ep.addr();
     let only_allowed = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
     let host_cfg = HostRuntimeConfig {
+        unattended_access: true,
         allow_peers: Arc::new(HashSet::from([only_allowed])),
         access_token: None,
         transfer_dir: Arc::new(host_dir),

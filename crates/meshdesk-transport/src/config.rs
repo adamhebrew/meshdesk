@@ -87,6 +87,8 @@ pub struct HostProfile {
     pub clipboard: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unattended_access: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -134,21 +136,15 @@ pub struct ClientProfile {
 pub fn system_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(pd) = std::env::var("PROGRAMDATA")
-            && !pd.is_empty()
-        {
+        if let Ok(pd) = std::env::var("PROGRAMDATA") && !pd.is_empty() {
             return PathBuf::from(pd).join("MeshDesk");
         }
         PathBuf::from(r"C:\ProgramData\MeshDesk")
     }
     #[cfg(target_os = "macos")]
-    {
-        PathBuf::from("/Library/Application Support/MeshDesk")
-    }
+    { PathBuf::from("/Library/Application Support/MeshDesk") }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        PathBuf::from("/var/lib/meshdesk")
-    }
+    { PathBuf::from("/var/lib/meshdesk") }
 }
 
 /// 返回当前用户专属的 MeshDesk 数据目录（不考虑系统服务重定向）。

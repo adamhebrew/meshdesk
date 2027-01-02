@@ -15,6 +15,7 @@ use super::palette::UiTheme;
 pub fn render_session_toolbar(
     ctx: &egui::Context,
     session: &RemoteSessionState,
+    is_favorite: bool,
     theme: UiTheme,
     actions: &mut Vec<UiAction>,
 ) {
@@ -176,6 +177,18 @@ pub fn render_session_toolbar(
                         if ui.selectable_label(session.chat_open, chat_label).clicked() {
                             actions.push(UiAction::ToggleSessionChat(sid));
                         }
+                        let (star_txt, star_col, star_tip) = if is_favorite {
+                            ("★", theme.warn, "已收藏到首页常用设备（点击取消收藏）")
+                        } else {
+                            ("☆", theme.text_muted, "收藏当前设备到首页常用列表")
+                        };
+                        if ui
+                            .small_button(egui::RichText::new(star_txt).color(star_col))
+                            .on_hover_text(star_tip)
+                            .clicked()
+                        {
+                            actions.push(UiAction::ToggleSessionFavorite(sid));
+                        }
                         if ui
                             .selectable_label(false, "文件")
                             .on_hover_text("打开该设备的文件传输标签页")
@@ -276,56 +289,39 @@ fn render_popover(
                     ui.label(egui::RichText::new("画质与视图模式").strong());
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        for preset in [
-                            QualityPreset::Crisp,
-                            QualityPreset::Balanced,
-                            QualityPreset::Smooth,
-                        ] {
-                            if ui
-                                .selectable_label(session.quality == preset, preset.label_zh())
-                                .clicked()
-                            {
+                        for preset in [QualityPreset::Crisp, QualityPreset::Balanced, QualityPreset::Smooth] {
+                            if ui.selectable_label(session.quality == preset, preset.label_zh()).clicked() {
                                 actions.push(UiAction::SetSessionQuality(sid, preset));
                             }
                         }
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(
-                                session.scale_mode == ViewportScaleMode::Adaptive,
-                                "自适应缩放",
-                            )
-                            .clicked()
-                        {
-                            actions
-                                .push(UiAction::SetSessionScaleMode(sid, ViewportScaleMode::Adaptive));
+                        if ui.selectable_label(session.scale_mode == ViewportScaleMode::Adaptive, "自适应缩放").clicked() {
+                            actions.push(UiAction::SetSessionScaleMode(sid, ViewportScaleMode::Adaptive));
                         }
-                        if ui
-                            .selectable_label(
-                                session.scale_mode == ViewportScaleMode::Original,
-                                "1:1 原始像素",
-                            )
-                            .clicked()
-                        {
-                            actions
-                                .push(UiAction::SetSessionScaleMode(sid, ViewportScaleMode::Original));
+                        if ui.selectable_label(session.scale_mode == ViewportScaleMode::Original, "1:1 原始像素").clicked() {
+                            actions.push(UiAction::SetSessionScaleMode(sid, ViewportScaleMode::Original));
                         }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("手动缩放：");
+                        if ui.small_button("−").on_hover_text("缩小 25%").clicked() {
+                            actions.push(UiAction::SetSessionZoomPct(sid, session.zoom_pct.saturating_sub(25).max(50)));
+                        }
+                        ui.label(egui::RichText::new(format!("{}%", session.zoom_pct)).monospace());
+                        if ui.small_button("+").on_hover_text("放大 25%").clicked() {
+                            actions.push(UiAction::SetSessionZoomPct(sid, (session.zoom_pct + 25).min(200)));
+                        }
+                        if ui.small_button("适应窗口").clicked() { actions.push(UiAction::ResetSessionViewport(sid)); }
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(session.match_host_display, "匹配被控分辨率")
-                            .on_hover_text("按当前窗口比例动态匹配被控端显示器分辨率")
-                            .clicked()
-                        {
+                        if ui.selectable_label(session.match_host_display, "匹配被控分辨率").on_hover_text("按当前窗口比例动态匹配被控端显示器分辨率").clicked() {
                             actions.push(UiAction::ToggleSessionMatchHostDisplay(sid));
                         }
-                        if ui
-                            .button("恢复原分辨率")
-                            .on_hover_text("立即恢复被控端显示器原始分辨率")
-                            .clicked()
-                        {
+                        if ui.button("恢复原分辨率").on_hover_text("立即恢复被控端显示器原始分辨率").clicked() {
                             actions.push(UiAction::RestoreSessionHostDisplay(sid));
                         }
                     });
@@ -337,31 +333,13 @@ fn render_popover(
                         SessionKeymapMode::Smart => "键位映射：智能跨平台（点击切换）",
                         SessionKeymapMode::Raw => "键位映射：原始物理键码（点击切换）",
                     };
-                    if ui.button(km).clicked() {
-                        actions.push(UiAction::ToggleSessionKeymap(sid));
-                    }
-                    let clip = if session.clipboard_sync {
-                        "剪贴板同步：已开启"
-                    } else {
-                        "剪贴板同步：已关闭"
-                    };
-                    if ui.button(clip).clicked() {
-                        actions.push(UiAction::ToggleSessionClipboard(sid));
-                    }
-                    if ui.button("强制刷新高清关键帧 (IDR)").clicked() {
-                        actions.push(UiAction::RequestSessionKeyframe(sid));
-                    }
-                    if ui.button("重新连接当前会话").clicked() {
-                        actions.push(UiAction::ReconnectSession(sid));
-                    }
-                    if ui.button("发送 WakeHost 唤醒被控端").clicked() {
-                        actions.push(UiAction::WakeSessionHost(sid));
-                    }
-                    if ui
-                        .button("发送 Ctrl+Alt+Del (SAS)")
-                        .on_hover_text("唤起 Windows 锁屏/登录安全注意界面（需 Windows 被控端以系统服务运行）")
-                        .clicked()
-                    {
+                    if ui.button(km).clicked() { actions.push(UiAction::ToggleSessionKeymap(sid)); }
+                    let clip = if session.clipboard_sync { "剪贴板同步：已开启" } else { "剪贴板同步：已关闭" };
+                    if ui.button(clip).clicked() { actions.push(UiAction::ToggleSessionClipboard(sid)); }
+                    if ui.button("强制刷新高清关键帧 (IDR)").clicked() { actions.push(UiAction::RequestSessionKeyframe(sid)); }
+                    if ui.button("重新连接当前会话").clicked() { actions.push(UiAction::ReconnectSession(sid)); }
+                    if ui.button("发送 WakeHost 唤醒被控端").clicked() { actions.push(UiAction::WakeSessionHost(sid)); }
+                    if ui.button("发送 Ctrl+Alt+Del (SAS)").on_hover_text("唤起 Windows 锁屏/登录安全注意界面（需 Windows 被控端以系统服务运行）").clicked() {
                         actions.push(UiAction::SendSessionSas(sid));
                     }
                 }

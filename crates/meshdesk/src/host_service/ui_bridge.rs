@@ -249,10 +249,13 @@ impl HostUiBridge {
     }
 }
 
-/// 统一视频会话鉴权入口：
-/// 1) 优先走 `AccessGate::authorize_video_session`（带有效访问口令的无人值守直通）；
-/// 2) 若远端未携带口令（空/None）且本机挂载了桌面 UI 桥接，则弹出交互式逐项授权确认弹窗；
-/// 3) 若远端携带了错误口令则直接拒绝并计入防爆破限流，绝不弹窗骚扰本机用户。
+/// 统一视频会话鉴权入口（完整实现无人值守 × 访问口令 × 白名单 × 桌面审批真值表）：
+/// 1) 非白名单节点始终直接拒绝；
+/// 2) `unattended_access == true` 时：
+///    - 携带口令且配置了访问口令 → 校验口令（错误直接拒绝并限流，绝不弹窗骚扰）；
+///    - 属于信任白名单且未携带口令 → 免审批无人值守直连；
+///    - 既无有效口令又不属于白名单（含空口令 + 空白名单）→ fail-closed，不免审批，回退桌面弹窗（无 UI 时拒绝）；
+/// 3) `unattended_access == false` 时：严禁免审批直连，必须走本机人工审批弹窗（无 UI 时直接拒绝）。
 pub(super) async fn authorize_or_prompt_video_session(
     gate: &AccessGate,
     ui_bridge: Option<&HostUiBridge>,
@@ -260,44 +263,68 @@ pub(super) async fn authorize_or_prompt_video_session(
     provided_token: Option<&str>,
 ) -> Result<VideoSessionPermit, String> {
     let preempt_wait = super::session_guard::SAME_PEER_PREEMPT_WAIT;
+    let mut snap = gate.check_peer(peer_id).map_err(|d| d.message().to_string())?;
+    let has_token_cfg = snap.access_token.as_deref().is_some_and(|t| !t.is_empty());
+    let is_allowlisted = !snap.allow_peers.is_empty() && snap.allow_peers.contains(&peer_id);
     let token_empty = provided_token.map(str::trim).unwrap_or("").is_empty();
-    match gate
-        .authorize_video_session_async(peer_id, provided_token, preempt_wait)
-        .await
-    {
-        Ok(permit) => Ok(permit),
-        Err(AccessDenial::InvalidToken) if token_empty => {
-            let Some(bridge) = ui_bridge else {
-                return Err(AccessDenial::InvalidToken.message().to_string());
-            };
-            let mut snap = gate.check_peer(peer_id).map_err(|d| d.message().to_string())?;
-            let decision = bridge
-                .request_approval(peer_id.to_string(), &snap, INCOMING_APPROVAL_TIMEOUT)
-                .await;
-            if !decision.accepted {
-                return Err("被控端用户已拒绝连接请求或审批超时".to_string());
-            }
-            snap.allow_input = decision.allow_input;
-            snap.enable_audio = decision.allow_audio;
-            snap.enable_file_transfer = decision.allow_file_transfer;
-            snap.enable_clipboard = decision.allow_clipboard;
-            gate.authorize_approved_video_session_async(peer_id, snap, preempt_wait)
+
+    if snap.unattended_access {
+        if has_token_cfg && !token_empty {
+            return gate
+                .authorize_video_session_async(peer_id, provided_token, preempt_wait)
                 .await
-                .map_err(|d| d.message().to_string())
+                .map_err(|d| d.message().to_string());
         }
-        Err(denial) => Err(denial.message().to_string()),
+        if is_allowlisted && (token_empty || !has_token_cfg) {
+            return gate
+                .authorize_approved_video_session_async(peer_id, snap, preempt_wait)
+                .await
+                .map_err(|d| d.message().to_string());
+        }
     }
+
+    let Some(bridge) = ui_bridge else {
+        return Err(if !snap.unattended_access {
+            "被控端未开启无人值守模式且当前无桌面交互界面，无法审批连接".to_string()
+        } else if !has_token_cfg && !is_allowlisted {
+            "无人值守模式需要配置固定访问口令或信任白名单，已拒绝无鉴权直连".to_string()
+        } else {
+            AccessDenial::InvalidToken.message().to_string()
+        });
+    };
+
+    let decision = bridge
+        .request_approval(peer_id.to_string(), &snap, INCOMING_APPROVAL_TIMEOUT)
+        .await;
+    if !decision.accepted {
+        return Err("被控端用户已拒绝连接请求或审批超时".to_string());
+    }
+    snap.allow_input = decision.allow_input;
+    snap.enable_audio = decision.allow_audio;
+    snap.enable_file_transfer = decision.allow_file_transfer;
+    snap.enable_clipboard = decision.allow_clipboard;
+    gate.authorize_approved_video_session_async(peer_id, snap, preempt_wait)
+        .await
+        .map_err(|d| d.message().to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
+    use std::sync::RwLock;
+
+    use iroh::SecretKey;
 
     use super::*;
 
+    fn peer(seed: u8) -> EndpointId {
+        SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
     fn sample_cfg() -> HostRuntimeConfig {
         HostRuntimeConfig {
+            unattended_access: true,
             allow_peers: Arc::new(HashSet::new()),
             access_token: Some(Arc::new("secret".to_string())),
             transfer_dir: Arc::new(PathBuf::from("/tmp")),
@@ -311,6 +338,29 @@ mod tests {
             default_bitrate_kbps: 4000,
             codec_backend: None,
         }
+    }
+
+    fn spawn_auto_approve(bridge: HostUiBridge, allow_file: bool) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            for _ in 0..50 {
+                for ev in bridge.drain_events() {
+                    if let HostUiEvent::IncomingRequest { request_id, .. } = ev {
+                        bridge.resolve_approval(
+                            request_id,
+                            HostApprovalDecision {
+                                accepted: true,
+                                allow_input: true,
+                                allow_audio: false,
+                                allow_file_transfer: allow_file,
+                                allow_clipboard: true,
+                            },
+                        );
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
     }
 
     #[tokio::test]
@@ -385,5 +435,78 @@ mod tests {
 
         bridge.unregister_active_session("peer-ctrl");
         assert!(!bridge.send_host_chat("after-end".to_string()));
+    }
+
+    #[tokio::test]
+    async fn unattended_truth_table_covers_token_allowlist_and_headless_fail_closed() {
+        let p_trusted = peer(41);
+        let p_other = peer(42);
+
+        // 1) unattended=true + 正确口令 + 无 UI (锁屏/后台服务) => 免审批直连成功
+        let gate_tok = AccessGate::new(Arc::new(RwLock::new(sample_cfg())));
+        let permit = authorize_or_prompt_video_session(&gate_tok, None, p_other, Some("secret"))
+            .await
+            .expect("unattended with valid token must succeed headless");
+        drop(permit);
+
+        // 2) unattended=true + 错误口令 + 有 UI => 直接拒绝，绝不弹窗
+        let bridge = HostUiBridge::new();
+        let err = authorize_or_prompt_video_session(&gate_tok, Some(&bridge), p_other, Some("bad"))
+            .await
+            .expect_err("wrong token must be rejected without prompt");
+        assert!(err.contains("invalid or missing access token"));
+        assert!(bridge.drain_events().is_empty());
+
+        // 3) unattended=true + 白名单命中 + 无口令 + 无 UI => 免审批直连成功（A1: 二选一）
+        let mut cfg_allow = sample_cfg();
+        cfg_allow.allow_peers = Arc::new(HashSet::from([p_trusted]));
+        let gate_allow = AccessGate::new(Arc::new(RwLock::new(cfg_allow)));
+        let permit_allow = authorize_or_prompt_video_session(&gate_allow, None, p_trusted, None)
+            .await
+            .expect("allowlisted peer must connect headless without token");
+        drop(permit_allow);
+        assert!(
+            authorize_or_prompt_video_session(&gate_allow, None, p_other, Some("secret"))
+                .await
+                .is_err(),
+            "non-allowlisted peer must always be rejected"
+        );
+
+        // 4) unattended=true + 无口令 + 空白名单 + 无 UI => fail-closed 拒绝无鉴权直连
+        let mut cfg_open = sample_cfg();
+        cfg_open.access_token = None;
+        let gate_open = AccessGate::new(Arc::new(RwLock::new(cfg_open)));
+        let err_open = authorize_or_prompt_video_session(&gate_open, None, p_other, None)
+            .await
+            .expect_err("open unattended host must fail closed without UI");
+        assert!(err_open.contains("固定访问口令或信任白名单"));
+
+        // 5) unattended=false + 即使有正确口令与白名单：无 UI 必须拒绝；有 UI 必须走人工审批
+        let mut cfg_attended = sample_cfg();
+        cfg_attended.unattended_access = false;
+        cfg_attended.allow_peers = Arc::new(HashSet::from([p_trusted]));
+        let gate_attended = AccessGate::new(Arc::new(RwLock::new(cfg_attended)));
+        let err_headless =
+            authorize_or_prompt_video_session(&gate_attended, None, p_trusted, Some("secret"))
+                .await
+                .expect_err("attended mode must reject headless even with token + allowlist");
+        assert!(err_headless.contains("未开启无人值守"));
+
+        let bridge_attended = HostUiBridge::new();
+        let approver = spawn_auto_approve(bridge_attended.clone(), true);
+        let permit_approved = authorize_or_prompt_video_session(
+            &gate_attended,
+            Some(&bridge_attended),
+            p_trusted,
+            Some("secret"),
+        )
+        .await
+        .expect("attended mode with UI approval must succeed");
+        approver.await.unwrap();
+
+        // 6) 人工审批会话期间，文件传输自动继承会话文件权限（无口令也可操作），会话结束后自动撤销
+        assert!(gate_attended.authorize_file_op(p_trusted, None, false).is_ok());
+        drop(permit_approved);
+        assert!(gate_attended.authorize_file_op(p_trusted, None, false).is_err());
     }
 }

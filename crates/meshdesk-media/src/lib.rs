@@ -25,3 +25,5 @@ pub mod h264_nal;
 pub mod input;
 pub mod nv12;
 pub mod power;
+#[cfg(test)]
+mod pipeline_4k_bench_test;

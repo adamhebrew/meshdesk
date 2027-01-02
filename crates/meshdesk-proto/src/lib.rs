@@ -1,8 +1,15 @@
 pub mod v2;
+pub mod video_caps;
 pub use self::v2::{
     ALPN_V2, ControlProtocol, DATAGRAM_MOUSE_MOVE_LEN, DATAGRAM_MOUSE_MOVE_MAGIC, PROTO_V2_VERSION,
     V2Frame, decode_mouse_move_datagram, encode_mouse_move_datagram, read_control_frame,
     read_frame_v2, write_control_frame, write_frame_v2,
+};
+pub use self::video_caps::{
+    CODEC_AV1, CODEC_H264, CODEC_HEVC, DEFAULT_VIDEO_FPS, MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS,
+    MIN_VIDEO_FPS, VIDEO_CAP_AV1, VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY, VIDEO_CAP_GOP_STREAM_V1,
+    VIDEO_CAP_H264, VIDEO_CAP_HEVC, VIDEO_CAP_HIGH_FPS_120, VIDEO_CAP_VIRTUAL_DISPLAY_4K,
+    VideoCodecKind, VideoNegotiationResult, negotiate_video_stream,
 };
 
 use anyhow::{Context, Result, bail};
@@ -58,8 +65,8 @@ pub const AUDIO_CODEC_PCM_I16: u8 = 1;
 pub const AUDIO_CODEC_ADPCM_IMA: u8 = 2;
 /// 单条控制消息最大长度（512 KiB）。
 const MAX_CONTROL_FRAME_LEN: usize = 512 * 1024;
-/// 单帧视频数据包最大长度（4 MiB），防止异常大包导致 OOM。
-const MAX_VIDEO_FRAME_LEN: usize = 4 * 1024 * 1024;
+/// 单帧视频数据包最大长度（8 MiB，兼容 4K 高码率 IDR 关键帧并防止 OOM）。
+const MAX_VIDEO_FRAME_LEN: usize = 8 * 1024 * 1024;
 /// 剪贴板单次同步文本上限（256 KiB）与会话聊天单条文本上限（8 KiB）。
 pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 pub const MAX_CHAT_BYTES: usize = 8 * 1024;
@@ -67,8 +74,6 @@ pub const MAX_CHAT_BYTES: usize = 8 * 1024;
 /// 视频帧头固定字节长度：
 /// frame_id(8) + pts_us(8) + width(2) + height(2) + codec(1) + flags(1) + payload_len(4) = 26 bytes
 pub const VIDEO_HEADER_LEN: usize = 26;
-
-pub const CODEC_H264: u8 = 1;
 pub const FLAG_KEYFRAME: u8 = 1 << 0;
 /// 视频帧采用 BT.709 Full-Range (0..=255) 编码；未置位时兼容旧版 BT.601 Studio-Range。
 pub const FLAG_COLOR_BT709_FULL: u8 = 1 << 1;
@@ -275,22 +280,19 @@ pub enum ControlMessage {
     },
     /// 客户端请求开始推流
     StartStream {
-        /// 期望编码最大宽度（0 表示按原始屏幕宽度）
         max_width: u16,
-        /// 目标帧率（1..=60）
         fps: u8,
-        /// 初始目标码率（kbps）
         #[serde(default = "default_bitrate_kbps")]
         bitrate_kbps: u32,
-        /// 目标显示器序号（0 为主屏）
         #[serde(default)]
         monitor_index: usize,
-        /// 可选会话访问口令（当被控端启用 --access-token 时必填）
         #[serde(default)]
         access_token: Option<String>,
-        /// 客户端是否支持 BT.709 Full-Range 解码（向后兼容：旧版默认 false，保持 BT.601 Studio-Range）
         #[serde(default)]
         color_bt709_full: bool,
+        /// 客户端支持的视频能力位掩码（`VIDEO_CAP_*`，向后兼容：旧端默认 0 = H.264/60fps/单帧流）
+        #[serde(default)]
+        video_caps: u32,
     },
     /// 访问口令校验失败或会话被拒绝
     AuthFailed { reason: String },
@@ -306,13 +308,10 @@ pub enum ControlMessage {
         monitor_index: usize,
         #[serde(default)]
         monitor_count: usize,
-        /// 被控端操作系统，用于主控端自动启用 Windows ↔ macOS 双向键鼠适配
         #[serde(default)]
         host_os: PlatformOs,
-        /// 被控端支持的输入协议版本（0 = 旧版逻辑键；1 = 物理 HID 扫描码 + Text + ReleaseAll）
         #[serde(default)]
         input_protocol_version: u8,
-        /// 被控端支持的显示/视口协商协议版本（0 = 静态 StartStream；1 = 动态编码分辨率；2 = 原生模式匹配与列表）
         #[serde(default)]
         display_protocol_version: u8,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -321,6 +320,7 @@ pub enum ControlMessage {
         #[serde(default)] capture_height: u16,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         encoder_backend: String,
+        #[serde(default)] video_caps: u32,
     },
     /// 客户端周期性反馈网络与解码指标，用于驱动被控端自适应码率/帧率（ABR）
     StreamFeedback {
@@ -769,6 +769,7 @@ mod tests {
             capture_width: 3024,
             capture_height: 1964,
             encoder_backend: "macos-videotoolbox".to_string(),
+            video_caps: VIDEO_CAP_H264 | VIDEO_CAP_HIGH_FPS_120 | VIDEO_CAP_GOP_STREAM_V1,
         };
         let json = serde_json::to_vec(&orig).expect("serialize");
         let parsed: ControlMessage = serde_json::from_slice(&json).expect("deserialize");

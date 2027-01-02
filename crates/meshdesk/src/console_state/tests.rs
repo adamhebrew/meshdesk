@@ -27,6 +27,7 @@ impl TestEnv {
         let key_path = PathBuf::from(DEFAULT_KEY_FILE);
 
         let host_cfg = Arc::new(RwLock::new(HostRuntimeConfig {
+            unattended_access: true,
             allow_peers: Arc::new(HashSet::new()),
             access_token: None,
             transfer_dir: Arc::new(shared_dir.clone()),
@@ -287,4 +288,41 @@ fn preset_token_precedence_and_target_resolution() {
     assert!(spec.view_only);
     assert_eq!(spec.max_width, 1920);
     assert_eq!(spec.bitrate_kbps, 8000);
+}
+
+#[test]
+fn favorite_toggle_dedups_by_canonical_endpoint_and_syncs_with_persistence() {
+    let mut env = TestEnv::new(AppConfig::default());
+    let peer_id = sample_peer_id(55);
+    let ticket = format!("meshdesk:{peer_id}");
+    let short_code = meshdesk_transport::identity::short_node_code(&peer_id);
+
+    // 首次连接未保存节点：自动写入最近记录（非收藏）
+    env.state.touch_or_record_connected_device(&peer_id, Some("测试主机"));
+    assert_eq!(env.state.devices().len(), 1);
+    assert!(!env.state.is_peer_pinned(&peer_id));
+
+    // 会话内点击收藏（即使以 ticket 传入，也按规范 EndpointId 去重更新）
+    let (pinned, name) = env.state.toggle_favorite_for_peer(&ticket, Some("测试主机")).unwrap();
+    assert!(pinned);
+    assert_eq!(name, "测试主机");
+    assert_eq!(env.state.devices().len(), 1);
+    assert!(env.state.is_peer_pinned(&peer_id));
+    assert!(env.state.is_peer_pinned(&ticket));
+
+    // 别名与短码都能通过 resolve_peer_target 解析到规范 EndpointId
+    let via_alias = env.state.resolve_peer_target(Some("测试主机"), None).unwrap();
+    assert_eq!(via_alias.addr.id.to_string(), peer_id);
+    let via_code = env.state.resolve_peer_target(Some(&short_code), None).unwrap();
+    assert_eq!(via_code.addr.id.to_string(), peer_id);
+
+    // 持久化落盘后重新加载，收藏状态保持一致
+    let reloaded = meshdesk_transport::config::load_app_config(Some(env.state.config_path())).unwrap();
+    assert_eq!(reloaded.devices.len(), 1);
+    assert!(reloaded.devices[0].pinned);
+
+    // 再次切换取消收藏
+    let (pinned2, _) = env.state.toggle_favorite_for_peer(&peer_id, None).unwrap();
+    assert!(!pinned2);
+    assert!(!env.state.is_peer_pinned(&peer_id));
 }

@@ -164,6 +164,7 @@ impl ConsoleState {
 
         let h = &cfg.host;
         self.draft.host_enabled = h.enabled.unwrap_or(true);
+        self.draft.host_unattended_access = h.unattended_access.unwrap_or(true);
         self.draft.host_allow_input = h.allow_input.unwrap_or(true);
         self.draft.host_file_transfer = h.file_transfer.unwrap_or(true);
         self.draft.host_clipboard = h.clipboard.unwrap_or(true);
@@ -249,6 +250,7 @@ impl ConsoleState {
         };
 
         cfg.host.enabled = Some(self.draft.host_enabled);
+        cfg.host.unattended_access = Some(self.draft.host_unattended_access);
         cfg.host.allow_peers = self
             .allow_peers
             .iter()

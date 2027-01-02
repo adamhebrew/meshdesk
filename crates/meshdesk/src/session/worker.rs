@@ -8,7 +8,9 @@ use bytes::Bytes;
 use iroh::Endpoint;
 use meshdesk_media::abr::{AudioAutoMuteAction, AudioAutoMuteGuard};
 use meshdesk_media::codec::{RecoveryDecision, VideoRecoveryTracker, VideoWatchdog, WatchdogAction};
-use meshdesk_media::codec_backend::{CodecBackendPreference, create_video_decoder_with_preference};
+use meshdesk_media::codec_backend::{
+    CodecBackendPreference, create_video_decoder_with_preference, detect_preferred_backend_for,
+};
 use meshdesk_media::convert::ColorSpace;
 use meshdesk_media::freshness::FreshnessSlot;
 use meshdesk_proto::{
@@ -185,9 +187,14 @@ async fn run_quic_session_loop(
         return;
     };
 
+    let client_video_caps = detect_preferred_backend_for(CodecBackendPreference::resolve(
+        cfg.params.codec_backend.as_deref(),
+    ))
+    .to_video_caps_mask();
     let start = ControlMessage::StartStream {
         max_width: cfg.params.max_width, fps: cfg.params.fps, bitrate_kbps: cfg.params.bitrate_kbps,
-        monitor_index: cfg.params.monitor_index, access_token: cfg.params.access_token.clone(), color_bt709_full: true,
+        monitor_index: cfg.params.monitor_index, access_token: cfg.params.access_token.clone(),
+        color_bt709_full: true, video_caps: client_video_caps,
     };
     if let Err(err) = write_control_frame(protocol, &mut send, &start).await {
         notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected { session_id: sid, reason: format!("发送握手失败：{err}") });
@@ -219,7 +226,8 @@ async fn run_quic_session_loop(
             );
             tokio::spawn(async move {
                 let _permit = permit;
-                if let Ok((hdr, payload)) = read_video_frame(&mut uni).await {
+                // 循环读流：同时兼容 Per-GoP 多帧单向流与旧版每帧单向流（EOF 自动退出）
+                while let Ok((hdr, payload)) = read_video_frame(&mut uni).await {
                     bytes_acc.fetch_add(payload.len() as u64, Ordering::Relaxed);
                     if !first_rx.swap(true, Ordering::Relaxed) {
                         debug!(session = sid.0, frame_id = hdr.frame_id, bytes = payload.len(), keyframe = hdr.is_keyframe(), "hop4: received first video frame over QUIC");

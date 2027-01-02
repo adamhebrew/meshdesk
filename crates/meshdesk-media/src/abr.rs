@@ -1,13 +1,13 @@
 /// 按编码分辨率与帧率推荐目标码率（kbps）：
-/// - 直连（Direct）：720p ~3.5 Mbps，1080p ~6.4 Mbps，2K (2560×1440) ~11.4 Mbps，4K ~16 Mbps；
+/// - 直连（Direct）：720p ~3.5 Mbps，1080p ~6.4 Mbps，2K ~11.4 Mbps，4K@30 ~25.7 Mbps，4K@60/120 最高 50 Mbps；
 /// - 中继（Relay）：平滑缩放并封顶在 5.5 Mbps，兼顾高清文字清晰度与中继带宽成本。
 pub fn recommended_bitrate_kbps(width: usize, height: usize, fps: u8, direct: bool) -> u32 {
     let pixels = (width.max(320) as u64).saturating_mul(height.max(180) as u64);
     let base_30fps = (pixels as f64) * 0.0031;
-    let fps_scale = ((fps.clamp(10, 60) as f64) / 30.0).clamp(0.75, 1.35);
+    let fps_scale = ((fps.clamp(10, 120) as f64) / 30.0).clamp(0.75, 2.0);
     let raw = (base_30fps * fps_scale).round() as u32;
     if direct {
-        raw.clamp(2000, 16_000)
+        raw.clamp(2000, 50_000)
     } else {
         raw.clamp(1500, 5500)
     }
@@ -45,8 +45,8 @@ pub struct AbrDecision {
 
 impl AdaptiveController {
     pub fn new(initial_bitrate_kbps: u32, max_fps: u8) -> Self {
-        let max_fps = max_fps.clamp(5, 60);
-        let max_direct = initial_bitrate_kbps.clamp(800, 16_000);
+        let max_fps = max_fps.clamp(5, 120);
+        let max_direct = initial_bitrate_kbps.clamp(800, 100_000);
         let max_relay = max_direct.clamp(800, 5500);
         Self {
             min_bitrate_kbps: 600,
@@ -319,11 +319,15 @@ mod tests {
     fn recommended_bitrate_and_update_resolution_scale_with_pixels() {
         let br_1080 = recommended_bitrate_kbps(1920, 1080, 30, true);
         let br_2k = recommended_bitrate_kbps(2560, 1440, 30, true);
-        let br_4k = recommended_bitrate_kbps(3840, 2160, 30, true);
+        let br_4k30 = recommended_bitrate_kbps(3840, 2160, 30, true);
+        let br_4k60 = recommended_bitrate_kbps(3840, 2160, 60, true);
+        let br_4k120 = recommended_bitrate_kbps(3840, 2160, 120, true);
         assert!((5500..=7500).contains(&br_1080), "1080p={br_1080}");
         assert!((10_000..=13_000).contains(&br_2k), "2k={br_2k}");
-        assert_eq!(br_4k, 16_000);
-        assert_eq!(recommended_bitrate_kbps(3840, 2160, 30, false), 5500);
+        assert!((24_000..=27_000).contains(&br_4k30), "4k30={br_4k30}");
+        assert_eq!(br_4k60, 50_000);
+        assert_eq!(br_4k120, 50_000);
+        assert_eq!(recommended_bitrate_kbps(3840, 2160, 120, false), 5500);
 
         let mut abr = AdaptiveController::new(8000, 30);
         let dec = abr

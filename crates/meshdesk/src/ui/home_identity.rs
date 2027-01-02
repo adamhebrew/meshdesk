@@ -12,6 +12,7 @@ pub struct HomeIdentityView<'a> {
     pub local_peer_id: &'a str,
     pub local_ticket: &'a str,
     pub host_enabled: bool,
+    pub host_unattended_access: bool,
     pub access_token: &'a str,
     pub reveal_token: bool,
     pub allowlist_count: usize,
@@ -135,11 +136,23 @@ pub fn render_home_identity(
                 });
             }
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(format!("白名单信任设备：{} 台", view.allowlist_count))
-                    .size(11.0)
-                    .color(theme.text_muted),
-            );
+            ui.horizontal_wrapped(|ui| {
+                let unattended_ready = view.host_unattended_access
+                    && (!view.access_token.is_empty() || view.allowlist_count > 0);
+                let (u_txt, u_col) = if !view.host_unattended_access {
+                    ("仅人工审批", theme.text_muted)
+                } else if unattended_ready {
+                    ("无人值守就绪", theme.ok)
+                } else {
+                    ("无人值守待设口令/白名单", theme.warn)
+                };
+                status_pill(ui, u_txt, u_col.gamma_multiply(0.18), u_col);
+                ui.label(
+                    egui::RichText::new(format!("白名单 {} 台", view.allowlist_count))
+                        .size(11.0)
+                        .color(theme.text_muted),
+                );
+            });
         });
 
         // 显式私有/公共中继卡片（解决 RustDesk 中继藏得深的问题）

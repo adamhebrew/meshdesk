@@ -50,6 +50,29 @@ impl WorkspaceState {
             UiAction::SetSessionScaleMode(id, m) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.scale_mode = m;
+                    if m == super::session::ViewportScaleMode::Original {
+                        s.zoom_pct = 100;
+                    }
+                }
+            }
+            UiAction::SetSessionZoomPct(id, pct) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.scale_mode = super::session::ViewportScaleMode::Adaptive;
+                    s.zoom_pct = pct.clamp(50, 200);
+                }
+            }
+            UiAction::ResetSessionViewport(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.scale_mode = super::session::ViewportScaleMode::Adaptive;
+                    s.zoom_pct = 100;
+                }
+            }
+            UiAction::ToggleSessionFavorite(id) => {
+                if let Some(s) = self.remotes.get(&id) {
+                    effects.push(StateEffect::ToggleDeviceFavorite {
+                        peer_id: s.peer_id.clone(),
+                        display_name: s.display_name.clone(),
+                    });
                 }
             }
             UiAction::ToggleSessionMatchHostDisplay(id) => {

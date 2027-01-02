@@ -78,8 +78,31 @@ pub(super) fn render_security_section(
     theme: UiTheme,
     commands: &mut Vec<SettingsCommand>,
 ) {
-    ui.label(egui::RichText::new("访问口令与安全").size(15.0).strong());
+    ui.label(egui::RichText::new("无人值守与访问授权").size(15.0).strong());
     ui.add_space(6.0);
+    ui.checkbox(
+        &mut draft.host_unattended_access,
+        "开启无人值守模式（凭固定访问口令或白名单免审批直连，支持锁屏/后台服务）",
+    );
+    let has_token = !draft.access_token_str.trim().is_empty()
+        || !draft.host_access_token.trim().is_empty();
+    let has_allowlist = !allow_peers.is_empty();
+    if draft.host_unattended_access && !has_token && !has_allowlist {
+        ui.label(
+            egui::RichText::new(
+                "安全提示：当前未设置访问口令也未添加白名单，无人值守直连将按安全策略拒绝；请至少配置口令或白名单之一。",
+            )
+            .size(11.5)
+            .color(theme.warn),
+        );
+    } else if !draft.host_unattended_access {
+        ui.label(
+            egui::RichText::new("当前仅允许本机弹窗人工审批连接；无桌面界面/锁屏状态下将自动拒绝接入。")
+                .size(11.5)
+                .color(theme.text_muted),
+        );
+    }
+    ui.add_space(8.0);
     let field_w = (ui.available_width() - 120.0).clamp(180.0, 360.0);
     ui.horizontal(|ui| {
         ui.label("全局访问口令：");
@@ -322,17 +345,16 @@ pub(super) fn render_display_section(ui: &mut egui::Ui, draft: &mut ConfigDraft,
         ui.add(egui::DragValue::new(&mut draft.client_max_width).range(0..=3840));
     });
     ui.horizontal(|ui| {
-        ui.label("目标帧率 (FPS)：");
-        ui.add(egui::Slider::new(&mut draft.client_fps, 15..=60));
+        ui.label("目标帧率 (FPS，默认 60，可选 120)：");
+        ui.add(egui::Slider::new(&mut draft.client_fps, 15..=120));
     });
     ui.horizontal(|ui| {
         ui.label("目标码率 (kbps)：");
-        ui.add(egui::Slider::new(&mut draft.client_bitrate_kbps, 1500..=16000));
+        ui.add(egui::Slider::new(&mut draft.client_bitrate_kbps, 1500..=50000));
     });
     ui.checkbox(&mut draft.client_auto_aspect_snap, "窗口自动贴合远端纵横比");
     ui.checkbox(&mut draft.client_match_host_display_mode, "自动匹配被控端原生分辨率模式");
-
-    ui.add_space(10.0);
+    ui.add_space(8.0);
     ui.separator();
     ui.add_space(6.0);
     ui.label(egui::RichText::new("硬件编解码加速 (H.264)").size(14.0).strong());
@@ -350,35 +372,17 @@ pub(super) fn render_display_section(ui: &mut egui::Ui, draft: &mut ConfigDraft,
         ui.label("编解码后端策略：");
         let active = CodecBackendPreference::parse(&draft.codec_backend).as_str();
         for (val, label) in [("auto", "自动（硬件优先）"), ("hw", "仅硬件加速"), ("sw", "强制软件 OpenH264")] {
-            if ui.selectable_label(active == val, label).clicked() {
-                draft.codec_backend = val.to_string();
-            }
+            if ui.selectable_label(active == val, label).clicked() { draft.codec_backend = val.to_string(); }
         }
     });
-    ui.label(
-        egui::RichText::new("保存后对新会话生效；环境变量 MESHDESK_CODEC_BACKEND 优先级高于此处配置。")
-            .size(11.5)
-            .color(theme.text_muted),
-    );
+    ui.label(egui::RichText::new("保存后对新会话生效；环境变量 MESHDESK_CODEC_BACKEND 优先级高于此处配置。").size(11.5).color(theme.text_muted));
 }
 
-pub(super) fn render_storage_section(
-    ui: &mut egui::Ui,
-    draft: &mut ConfigDraft,
-    commands: &mut Vec<SettingsCommand>,
-) {
+pub(super) fn render_storage_section(ui: &mut egui::Ui, draft: &mut ConfigDraft, commands: &mut Vec<SettingsCommand>) {
     ui.label(egui::RichText::new("存储配额与清理").size(15.0).strong());
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.label("共享目录上限 (MiB)：");
-        ui.add(egui::DragValue::new(&mut draft.host_max_transfer_dir_mb).range(16..=16384));
-    });
-    ui.horizontal(|ui| {
-        ui.label("截图目录上限 (MiB)：");
-        ui.add(egui::DragValue::new(&mut draft.client_max_screenshots_mb).range(10..=4096));
-    });
+    ui.horizontal(|ui| { ui.label("共享目录上限 (MiB)："); ui.add(egui::DragValue::new(&mut draft.host_max_transfer_dir_mb).range(16..=16384)); });
+    ui.horizontal(|ui| { ui.label("截图目录上限 (MiB)："); ui.add(egui::DragValue::new(&mut draft.client_max_screenshots_mb).range(10..=4096)); });
     ui.add_space(8.0);
-    if ui.button("立即清理残留分片与超限缓存").clicked() {
-        commands.push(SettingsCommand::ManualCleanup);
-    }
+    if ui.button("立即清理残留分片与超限缓存").clicked() { commands.push(SettingsCommand::ManualCleanup); }
 }

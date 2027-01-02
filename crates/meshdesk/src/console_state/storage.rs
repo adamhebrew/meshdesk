@@ -10,7 +10,7 @@ use meshdesk_transport::{
 
 use crate::remote_client::PeerTarget;
 use crate::runtime_config::{
-    DEFAULT_TRANSFER_DIR, RemoteSessionSpec, build_session_spec_from_app,
+    DEFAULT_TRANSFER_DIR, RemoteSessionSpec, build_session_spec_from_app, resolve_peer_alias,
 };
 
 use super::{CleanupOutcome, ConsoleState, FileRow, format_bytes, parse_target_auto};
@@ -58,8 +58,10 @@ impl ConsoleState {
         if target.is_empty() {
             bail!("请先输入远端节点 ID 或连接凭证");
         }
+        let draft_cfg = self.collect_config();
+        let resolved_target = resolve_peer_alias(&draft_cfg, &target);
         let relay = self.effective_relay_url()?;
-        let (_, addr) = parse_target_auto(&target, relay.as_ref())
+        let (_, addr) = parse_target_auto(&resolved_target, relay.as_ref())
             .map_err(|err| anyhow::anyhow!("目标地址无效：{err}"))?;
         Ok(PeerTarget {
             addr,

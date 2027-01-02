@@ -108,6 +108,7 @@ pub fn resolve_host_config(app: &AppConfig, cli: &CliOverrides) -> Result<HostRu
             .or(hp.bitrate_kbps)
             .unwrap_or(DEFAULT_BITRATE_KBPS),
         codec_backend: non_empty_trimmed(app.codec_backend.as_deref()),
+        unattended_access: hp.unattended_access.unwrap_or(true),
     })
 }
 

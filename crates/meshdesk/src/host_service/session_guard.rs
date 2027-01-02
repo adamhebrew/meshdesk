@@ -183,6 +183,7 @@ mod tests {
 
     fn test_gate() -> AccessGate {
         let cfg = HostRuntimeConfig {
+            unattended_access: true,
             allow_peers: Arc::new(HashSet::new()),
             access_token: Some(Arc::new("pass".to_string())),
             transfer_dir: Arc::new(PathBuf::from("/tmp")),

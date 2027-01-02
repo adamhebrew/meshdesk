@@ -52,6 +52,7 @@ use self::video_pipeline::{InputCommand, VideoPipeline, VideoPipelineParams};
 /// 本机被控端服务运行参数（支持通过桌面控制台实时热更新）。
 #[derive(Debug, Clone)]
 pub struct HostRuntimeConfig {
+    pub unattended_access: bool,
     pub allow_peers: Arc<HashSet<EndpointId>>,
     pub access_token: Option<Arc<String>>,
     pub transfer_dir: Arc<PathBuf>,
@@ -204,6 +205,17 @@ fn part_path_for(final_path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.meshdesk.part", final_path.display()))
 }
 
+async fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Err(err) = tokio::fs::rename(src, dst).await {
+        #[cfg(windows)]
+        if dst.exists() && tokio::fs::remove_file(dst).await.is_ok() {
+            return tokio::fs::rename(src, dst).await;
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 async fn collect_shared_files(
     root: &Path,
     recursive: bool,
@@ -330,6 +342,7 @@ impl ProtocolHandler for SessionHandler {
                     monitor_index,
                     access_token,
                     color_bt709_full,
+                    video_caps,
                 } => {
                     if let Some(active) = &pipeline {
                         active.request_keyframe();
@@ -389,6 +402,7 @@ impl ProtocolHandler for SessionHandler {
                         default_bitrate_kbps: snap.default_bitrate_kbps,
                         color_bt709_full,
                         codec_backend: CodecBackendPreference::resolve(snap.codec_backend.as_deref()),
+                        client_video_caps: video_caps,
                     }) {
                         Ok(l) => l,
                         Err(err) => {
@@ -446,6 +460,7 @@ impl ProtocolHandler for SessionHandler {
                             display_protocol_version: DISPLAY_PROTOCOL_V2_HOST_MODE,
                             available_modes,
                             encoder_backend: String::new(),
+                            video_caps: layout.negotiated_video_caps,
                         })
                         .await;
 
@@ -869,7 +884,7 @@ impl ProtocolHandler for FileTransferHandler {
                 } else {
                     let _ = file.flush().await;
                     drop(file);
-                    if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
+                    if let Err(err) = replace_file_atomic(&part_path, &final_path).await {
                         let _ = tokio::fs::remove_file(&part_path).await;
                         let _ = write_frame(
                             &mut send,
@@ -915,6 +930,12 @@ impl ProtocolHandler for FileTransferHandler {
                         return Ok(());
                     }
                 };
+                if let Err(err) = tokio::fs::create_dir_all(snap.transfer_dir.as_ref()).await {
+                    let _ = write_frame(&mut send, &FileResponse::Error { message: format!("failed to prepare transfer dir: {err}") }).await;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                    return Ok(());
+                }
                 let target_path = match resolve_safe_transfer_path(
                     snap.transfer_dir.as_ref(),
                     &safe_name,

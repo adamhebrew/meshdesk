@@ -196,9 +196,9 @@ impl VtH264Encoder {
         if self.session.is_null() {
             return Ok(());
         }
-        let br_num = cf_number_i32((self.bitrate_kbps.clamp(400, 20_000) * 1000) as i32)
+        let br_num = cf_number_i32((self.bitrate_kbps.clamp(400, 100_000) * 1000) as i32)
             .ok_or_else(|| anyhow!("cf_number bitrate failed"))?;
-        let fps_num = cf_number_i32(self.fps.clamp(5, 60) as i32)
+        let fps_num = cf_number_i32(self.fps.clamp(5, 120) as i32)
             .ok_or_else(|| anyhow!("cf_number fps failed"))?;
         let kf_num = cf_number_i32(PERIODIC_IDR_INTERVAL_FRAMES as i32)
             .ok_or_else(|| anyhow!("cf_number kf failed"))?;
@@ -273,7 +273,7 @@ impl VtH264Encoder {
         } else {
             None
         };
-        let fps = self.fps.clamp(5, 60) as i32;
+        let fps = self.fps.clamp(5, 120) as i32;
         let mut ctx = EncodeCallbackCtx {
             avcc: &mut self.avcc_scratch, annex_b: &mut self.annex_b_scratch,
             keyframe: false, status: 0, wrote: false,

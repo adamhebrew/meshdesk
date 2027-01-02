@@ -125,6 +125,8 @@ impl AuthRateLimiter {
 struct ActiveVideoSlot {
     session_id: u64,
     peer_id: EndpointId,
+    allow_file_transfer: bool,
+    allow_audio: bool,
     preempt_notify: Arc<Notify>,
 }
 
@@ -217,6 +219,8 @@ impl AccessGate {
         *self.active_video_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveVideoSlot {
             session_id,
             peer_id,
+            allow_file_transfer: config.enable_file_transfer,
+            allow_audio: config.enable_audio,
             preempt_notify: Arc::clone(&preempt_notify),
         });
         VideoSessionPermit {
@@ -226,6 +230,15 @@ impl AccessGate {
             active_video_slot: Arc::clone(&self.active_video_slot),
             _permit: permit,
         }
+    }
+
+    fn active_session_grants(&self, peer_id: EndpointId) -> Option<(bool, bool)> {
+        self.active_video_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|slot| slot.peer_id == peer_id)
+            .map(|slot| (slot.allow_file_transfer, slot.allow_audio))
     }
 
     async fn acquire_video_permit_with_preemption(&self, peer_id: EndpointId, config: HostRuntimeConfig, preempt_wait: Duration) -> Result<VideoSessionPermit, AccessDenial> {
@@ -274,13 +287,26 @@ impl AccessGate {
         Ok(self.register_video_permit(peer_id, snap, permit))
     }
 
-    /// 校验文件传输权限；上传请求（`is_push = true`）额外占用 1 路上传并发槽位。
+    /// 校验文件传输权限：活跃远控会话优先继承会话内审批结果；独立文件连接需开启无人值守且通过白名单/口令鉴权。
     pub fn authorize_file_op(&self, peer_id: EndpointId, provided_token: Option<&str>, is_push: bool) -> Result<FileOpPermit, AccessDenial> {
         let snap = self.check_peer(peer_id)?;
-        if !snap.enable_file_transfer {
-            return Err(AccessDenial::FeatureDisabled("file transfer is disabled on host"));
+        let token_empty = provided_token.map(str::trim).unwrap_or("").is_empty();
+        if let Some((allow_file, _)) = self.active_session_grants(peer_id) {
+            if !allow_file {
+                return Err(AccessDenial::FeatureDisabled("当前远控会话未授权文件传输"));
+            }
+        } else {
+            if !snap.enable_file_transfer {
+                return Err(AccessDenial::FeatureDisabled("file transfer is disabled on host"));
+            }
+            if !snap.unattended_access {
+                return Err(AccessDenial::FeatureDisabled("被控端未开启无人值守模式，请先建立远控会话后再传输文件"));
+            }
+            let is_allowlisted = !snap.allow_peers.is_empty() && snap.allow_peers.contains(&peer_id);
+            if !(is_allowlisted && token_empty) {
+                self.verify_token_with_rate_limit(peer_id, snap.access_token.as_deref().map(String::as_str), provided_token)?;
+            }
         }
-        self.verify_token_with_rate_limit(peer_id, snap.access_token.as_deref().map(String::as_str), provided_token)?;
         let upload_permit = if is_push {
             Some(Arc::clone(&self.file_upload_sem).try_acquire_owned().map_err(|_| {
                 AccessDenial::ConcurrencyLimitReached("并发文件传输数已达上限，请稍后重试")
@@ -291,13 +317,23 @@ impl AccessGate {
         Ok(FileOpPermit { config: snap, _upload_permit: upload_permit })
     }
 
-    /// 校验实时音频采集推流权限。
+    /// 校验实时音频采集推流权限（活跃远控会话自动继承会话内音频授权）。
     pub fn authorize_audio_session(&self, peer_id: EndpointId, provided_token: Option<&str>) -> Result<HostRuntimeConfig, AccessDenial> {
         let snap = self.check_peer(peer_id)?;
+        let token_empty = provided_token.map(str::trim).unwrap_or("").is_empty();
+        if let Some((_, allow_audio)) = self.active_session_grants(peer_id) {
+            if !allow_audio {
+                return Err(AccessDenial::FeatureDisabled("audio streaming is disabled on host"));
+            }
+            return Ok(snap);
+        }
         if !snap.enable_audio {
             return Err(AccessDenial::FeatureDisabled("audio streaming is disabled on host"));
         }
-        self.verify_token_with_rate_limit(peer_id, snap.access_token.as_deref().map(String::as_str), provided_token)?;
+        let is_allowlisted = !snap.allow_peers.is_empty() && snap.allow_peers.contains(&peer_id);
+        if !(snap.unattended_access && is_allowlisted && token_empty) {
+            self.verify_token_with_rate_limit(peer_id, snap.access_token.as_deref().map(String::as_str), provided_token)?;
+        }
         Ok(snap)
     }
 }

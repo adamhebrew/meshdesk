@@ -11,6 +11,7 @@ use super::palette::UiTheme;
 pub enum FileViewCommand {
     Refresh,
     PushPath(String),
+    PushPaths(Vec<String>),
     PullFile {
         remote_name: String,
         dest_dir: String,
@@ -26,19 +27,19 @@ pub fn render_file_transfer_view(
 ) -> Vec<FileViewCommand> {
     let mut cmds = Vec::new();
 
-    // 捕获系统文件管理器拖放至窗口的本地文件/目录
-    if !session.busy {
-        let dropped: Vec<String> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.as_ref().map(|p| p.display().to_string()))
-                .collect()
-        });
-        if let Some(first) = dropped.into_iter().next() {
+    // 捕获系统文件管理器拖放至窗口的全部本地文件/目录（支持多文件队列顺序上传）
+    let dropped: Vec<String> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .filter_map(|f| f.path.as_ref().map(|p| p.display().to_string()))
+            .collect()
+    });
+    if !dropped.is_empty() {
+        if let Some(first) = dropped.first() {
             session.upload_path_input = first.clone();
-            cmds.push(FileViewCommand::PushPath(first));
         }
+        cmds.push(FileViewCommand::PushPaths(dropped));
     }
 
     // 1. 顶部标题、链路状态胶囊与刷新/搜索栏

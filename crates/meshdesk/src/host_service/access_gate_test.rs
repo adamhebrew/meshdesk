@@ -13,6 +13,7 @@ fn peer(seed: u8) -> EndpointId {
 
 fn base_cfg() -> HostRuntimeConfig {
     HostRuntimeConfig {
+        unattended_access: true,
         allow_peers: Arc::new(HashSet::new()),
         access_token: Some(Arc::new("secret-pass".to_string())),
         transfer_dir: Arc::new(PathBuf::from("/tmp/meshdesk-test-shared")),
