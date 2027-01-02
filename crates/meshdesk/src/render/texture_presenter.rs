@@ -11,7 +11,9 @@ use meshdesk_media::planar::frame_fingerprint_planar;
 
 use crate::state::session::ViewportScaleMode;
 
-use super::frame_pool::{FramePayload, RgbaFrame, VideoFrame};
+#[cfg(test)]
+use super::frame_pool::RgbaFrame;
+use super::frame_pool::{FramePayload, VideoFrame};
 use super::yuv_gl_renderer::YuvGlRenderer;
 
 /// 超过 1080p 的高分辨率 RGBA 帧（如 1440p/4K）启用直通上传快路径，避免每帧 33MB 影子缓冲全量扫描与拷贝。
@@ -217,7 +219,8 @@ impl VideoTexturePresenter {
         }
     }
 
-    /// 兼容 RGBA8 帧直接上传入口。
+    /// 兼容 RGBA8 帧直接上传入口（供单测验证高分直通与脏矩形逻辑）。
+    #[cfg(test)]
     pub fn present_if_newer(
         &mut self,
         ctx: &egui::Context,

@@ -9,7 +9,8 @@ use std::sync::Mutex;
 
 use meshdesk_media::planar::PlanarFrameLayout;
 
-/// 可直接上传给 `egui::ColorImage` 的 RGBA8 视频帧（兼容回退路径）。
+/// 可直接上传给 `egui::ColorImage` 的 RGBA8 视频帧（兼容回退单测载体）。
+#[cfg(test)]
 #[derive(Debug)]
 pub struct RgbaFrame {
     pub frame_id: u64,
@@ -22,6 +23,7 @@ pub struct RgbaFrame {
 /// 统一客户端视频帧载体：优先原生平面 YUV（GPU Shader 零转色直渲），兼容 RGBA8 回退。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FramePayload {
+    #[allow(dead_code)]
     Rgba { width: usize, height: usize },
     Planar(PlanarFrameLayout),
 }
@@ -33,15 +35,6 @@ pub struct VideoFrame {
     pub pts_us: u64,
     pub payload: FramePayload,
     pub data: Vec<u8>,
-}
-
-impl VideoFrame {
-    pub fn dimensions(&self) -> (usize, usize) {
-        match self.payload {
-            FramePayload::Rgba { width, height } => (width, height),
-            FramePayload::Planar(layout) => (layout.width, layout.height),
-        }
-    }
 }
 
 /// 全局共享有界帧缓冲池。

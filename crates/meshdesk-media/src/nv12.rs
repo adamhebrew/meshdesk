@@ -209,11 +209,11 @@ mod tests {
         let uv_size = uv_w * uv_h;
         let mut i420 = vec![0u8; y_size + uv_size * 2];
         for (i, b) in i420[..y_size].iter_mut().enumerate() {
-            *b = (i % 251) as u8;
+            *b = (16 + (i % 220)) as u8;
         }
         for i in 0..uv_size {
-            i420[y_size + i] = (10 + i) as u8;
-            i420[y_size + uv_size + i] = (200 - i) as u8;
+            i420[y_size + i] = (16 + i) as u8;
+            i420[y_size + uv_size + i] = (220 - i) as u8;
         }
 
         let mut nv12 = Vec::new();

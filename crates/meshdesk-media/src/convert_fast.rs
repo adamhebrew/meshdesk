@@ -23,7 +23,8 @@ const fn build_bt601_lut() -> YuvDecodeLut {
     while i < 256 {
         let v = i as i32;
         let d = v - 128;
-        y_c[i] = 298 * (v - 16) + 128;
+        let y_adj = if v < 16 { 0 } else { v - 16 };
+        y_c[i] = 298 * y_adj + 128;
         v_r[i] = 409 * d;
         u_g[i] = 100 * d;
         v_g[i] = 208 * d;
