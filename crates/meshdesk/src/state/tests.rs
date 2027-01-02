@@ -228,4 +228,23 @@ fn chat_unread_counter_and_incoming_approval_modal_work() {
     let eff_restore = ws.apply(UiAction::RestoreSessionHostDisplay(id));
     assert!(!ws.remotes[&id].match_host_display);
     assert_eq!(eff_restore, vec![StateEffect::RestoreHostDisplay(id)]);
+
+    // 4K exclusive virtual display toggle & auto-reset on restore
+    assert!(!ws.remotes[&id].virtual_display_4k);
+    let eff_vdd_on = ws.apply(UiAction::ToggleSessionVirtualDisplay4k(id));
+    assert!(ws.remotes[&id].virtual_display_4k);
+    assert_eq!(
+        eff_vdd_on,
+        vec![StateEffect::SetVirtualDisplay {
+            session_id: id,
+            enabled: true,
+            width: 3840,
+            height: 2160,
+            refresh_hz: 60,
+            exclusive: true,
+        }]
+    );
+    let eff_vdd_restore = ws.apply(UiAction::RestoreSessionHostDisplay(id));
+    assert!(!ws.remotes[&id].virtual_display_4k);
+    assert_eq!(eff_vdd_restore, vec![StateEffect::RestoreHostDisplay(id)]);
 }

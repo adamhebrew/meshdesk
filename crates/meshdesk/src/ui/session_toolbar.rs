@@ -321,8 +321,26 @@ fn render_popover(
                         if ui.selectable_label(session.match_host_display, "匹配被控分辨率").on_hover_text("按当前窗口比例动态匹配被控端显示器分辨率").clicked() {
                             actions.push(UiAction::ToggleSessionMatchHostDisplay(sid));
                         }
-                        if ui.button("恢复原分辨率").on_hover_text("立即恢复被控端显示器原始分辨率").clicked() {
+                        if ui.button("恢复原分辨率").on_hover_text("立即恢复被控端显示器原始分辨率并关闭虚拟屏").clicked() {
                             actions.push(UiAction::RestoreSessionHostDisplay(sid));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let host_supports_vdd = (session.telemetry.host_video_caps
+                        & meshdesk_proto::VIDEO_CAP_VIRTUAL_DISPLAY_4K)
+                        != 0;
+                    ui.horizontal(|ui| {
+                        let vdd_btn = ui.add_enabled(
+                            host_supports_vdd,
+                            egui::Button::selectable(session.virtual_display_4k, "4K 独占虚拟屏"),
+                        );
+                        let tip = if host_supports_vdd {
+                            "低分辨率物理屏按需启用 4K@60Hz 独占虚拟屏（断连或退出时自动恢复物理屏）"
+                        } else {
+                            "当前被控端未检测到可用 4K 虚拟屏能力（Windows 需通过安装程序勾选 MttVDD 驱动）"
+                        };
+                        if vdd_btn.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                            actions.push(UiAction::ToggleSessionVirtualDisplay4k(sid));
                         }
                     });
                 }

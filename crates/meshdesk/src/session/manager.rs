@@ -274,6 +274,25 @@ impl SessionManager {
                     let _ = h.prio_tx.try_send(ControlMessage::RestoreHostDisplay);
                 }
             }
+            StateEffect::SetVirtualDisplay {
+                session_id,
+                enabled,
+                width,
+                height,
+                refresh_hz,
+                exclusive,
+            } => {
+                if let Some(h) = self.actives.get_mut(session_id) {
+                    h.viewport_sync.reset();
+                    let _ = h.prio_tx.try_send(ControlMessage::SetVirtualDisplay {
+                        enabled: *enabled,
+                        width: *width,
+                        height: *height,
+                        refresh_hz: *refresh_hz,
+                        exclusive: *exclusive,
+                    });
+                }
+            }
             StateEffect::SendKeyframeRequest(id) => {
                 if let Some(h) = self.actives.get(id) {
                     let _ = h.prio_tx.try_send(ControlMessage::RequestKeyframe);

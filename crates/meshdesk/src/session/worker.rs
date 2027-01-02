@@ -188,7 +188,9 @@ async fn run_quic_session_loop(
     let client_video_caps = detect_preferred_backend_for(CodecBackendPreference::resolve(
         cfg.params.codec_backend.as_deref(),
     ))
-    .to_video_caps_mask();
+    .to_video_caps_mask()
+        | meshdesk_proto::VIDEO_CAP_VIRTUAL_DISPLAY_4K
+        | meshdesk_proto::VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY;
     let start = ControlMessage::StartStream {
         max_width: cfg.params.max_width, fps: cfg.params.fps, bitrate_kbps: cfg.params.bitrate_kbps,
         monitor_index: cfg.params.monitor_index, access_token: cfg.params.access_token.clone(),
@@ -273,7 +275,7 @@ async fn run_quic_session_loop(
                     Ok(Some(ControlMessage::StreamInfo {
                         width, height, fps, screen_width, screen_height,
                         monitor_index, monitor_count, capture_width, capture_height,
-                        encoder_backend, ..
+                        encoder_backend, video_caps, ..
                     })) => {
                         telemetry.encode_width = width;
                         telemetry.encode_height = height;
@@ -282,6 +284,7 @@ async fn run_quic_session_loop(
                         telemetry.decoded_fps = fps;
                         telemetry.monitor_index = monitor_index;
                         telemetry.monitor_count = monitor_count.max(1);
+                        telemetry.host_video_caps = video_caps;
                         if !encoder_backend.is_empty() { telemetry.encoder_backend = encoder_backend; }
                         telemetry.decoder_backend = metrics.backend_str().to_string();
                         notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Telemetry { session_id: sid, telemetry: telemetry.clone() });

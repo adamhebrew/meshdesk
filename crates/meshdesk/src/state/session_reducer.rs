@@ -80,9 +80,23 @@ impl WorkspaceState {
                     s.match_host_display = !s.match_host_display;
                 }
             }
+            UiAction::ToggleSessionVirtualDisplay4k(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.virtual_display_4k = !s.virtual_display_4k;
+                    effects.push(StateEffect::SetVirtualDisplay {
+                        session_id: id,
+                        enabled: s.virtual_display_4k,
+                        width: 3840,
+                        height: 2160,
+                        refresh_hz: 60,
+                        exclusive: true,
+                    });
+                }
+            }
             UiAction::RestoreSessionHostDisplay(id) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.match_host_display = false;
+                    s.virtual_display_4k = false;
                     effects.push(StateEffect::RestoreHostDisplay(id));
                 }
             }

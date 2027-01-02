@@ -275,7 +275,10 @@ mod tests {
     fn high_res_fast_path_skips_shadow_copy_and_dedups_static_frames() {
         let ctx = egui::Context::default();
         let mut presenter = VideoTexturePresenter::new();
-        let (w, h) = (2560, 1440);
+        // 2048x1080 = 2_211_840 > HIGH_RES_DIRECT_UPLOAD_PIXELS (2_073_600),
+        // 同时单边 <= 2048 以兼容无 GPU 上下文的 headless egui::Context::default() 纹理上限。
+        let (w, h) = (2048, 1080);
+        assert!(w * h > HIGH_RES_DIRECT_UPLOAD_PIXELS);
         let mut rgba = vec![128u8; w * h * 4];
 
         let frame1 = RgbaFrame {

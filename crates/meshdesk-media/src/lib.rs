@@ -25,5 +25,10 @@ pub mod h264_nal;
 pub mod input;
 pub mod nv12;
 pub mod power;
+pub mod virtual_display;
+#[cfg(target_os = "macos")]
+pub(crate) mod virtual_display_macos;
+#[cfg(target_os = "windows")]
+pub(crate) mod virtual_display_win;
 #[cfg(test)]
 mod pipeline_4k_bench_test;

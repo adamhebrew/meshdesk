@@ -520,23 +520,15 @@ impl ProtocolHandler for SessionHandler {
                         );
                     }
                 }
-                ControlMessage::RestoreHostDisplay => {
-                    if let Some(active) = &pipeline {
-                        active.restore_host_display();
-                    }
+                ControlMessage::RestoreHostDisplay => { if let Some(active) = &pipeline { active.restore_host_display(); } }
+                ControlMessage::SetVirtualDisplay { enabled, width, height, refresh_hz, exclusive } => {
+                    if let Some(active) = &pipeline { active.set_virtual_display(enabled, width, height, refresh_hz, exclusive); }
                 }
-                ControlMessage::RequestKeyframe => {
-                    debug!(%peer_id, "keyframe requested by client");
-                    if let Some(active) = &pipeline {
-                        active.request_keyframe();
-                    }
-                }
+                ControlMessage::RequestKeyframe => { if let Some(active) = &pipeline { active.request_keyframe(); } }
                 ControlMessage::WakeHost => {
                     info!(%peer_id, "wake & capture refresh requested by client");
                     meshdesk_media::power::wake_display_now();
-                    if let Some(active) = &pipeline {
-                        active.request_wake();
-                    }
+                    if let Some(active) = &pipeline { active.request_wake(); }
                 }
                 ControlMessage::SendSas => {
                     if pipeline.is_some() && input_tx.is_some() {

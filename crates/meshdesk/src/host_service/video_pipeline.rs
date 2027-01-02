@@ -19,6 +19,10 @@ use meshdesk_media::{
         DisplayAwakeGuard, attach_thread_to_active_input_desktop, is_input_desktop_accessible,
         wake_display_now,
     },
+    virtual_display::{
+        VirtualDisplayGuard, VirtualDisplayOutcome, VirtualDisplaySpec,
+        detect_virtual_display_capabilities, recover_stale_virtual_display,
+    },
 };
 use meshdesk_proto::{
     ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_COLOR_BT709_FULL, FLAG_KEYFRAME,
@@ -90,9 +94,13 @@ struct DynamicStreamSettings {
     update_max_width: bool,
     update_host_mode: bool,
     restore_host_mode: bool,
+    pending_virtual_display: Option<Option<VirtualDisplaySpec>>,
 }
 
 impl DynamicStreamSettings {
+    fn request_virtual_display(&mut self, spec: Option<VirtualDisplaySpec>) {
+        self.pending_virtual_display = Some(spec);
+    }
     fn apply_abr_decision(&mut self, bitrate_kbps: u32, fps: u8) {
         self.bitrate_kbps = bitrate_kbps;
         self.fps = fps;
@@ -268,7 +276,8 @@ impl VideoPipeline {
             bail!("no monitors detected on host");
         }
         let monitor_count = monitors.len();
-        let host_caps = detect_preferred_backend_for(params.codec_backend).to_video_caps_mask();
+        let host_caps = detect_preferred_backend_for(params.codec_backend).to_video_caps_mask()
+            | detect_virtual_display_capabilities().to_video_caps_mask();
         let init_br_req = if params.bitrate_kbps > 0 {
             params.bitrate_kbps
         } else {
@@ -350,6 +359,7 @@ impl VideoPipeline {
             update_max_width: false,
             update_host_mode: false,
             restore_host_mode: false,
+            pending_virtual_display: None,
         }));
         let abr = AdaptiveController::new(layout.bitrate_kbps, layout.fps);
         let captured_slot = FreshnessSlot::<CapturedFrame>::shared();
@@ -386,7 +396,10 @@ impl VideoPipeline {
                     "被控端屏幕采集线程",
                 );
                 let _awake_guard = DisplayAwakeGuard::acquire();
-                let mut display_guard = DisplayModeGuard::new(default_data_dir());
+                let data_dir = default_data_dir();
+                let _ = recover_stale_virtual_display(&data_dir);
+                let mut display_guard = DisplayModeGuard::new(data_dir.clone());
+                let mut virtual_display_guard = VirtualDisplayGuard::new(data_dir);
                 let _ = attach_thread_to_active_input_desktop();
                 wake_display_now();
 
@@ -443,35 +456,48 @@ impl VideoPipeline {
                         cap_idr.store(true, Ordering::Relaxed);
                     }
 
-                    let (
-                        do_switch,
-                        do_host_mode,
-                        do_restore_host_mode,
-                        target_mon,
-                        vp_logical,
-                        vp_scale_x100,
-                        req_host_mode,
-                    ) = {
+                    let (do_switch, do_host_mode, do_restore_host_mode, vdd_req, target_mon, vp_logical, vp_scale_x100, req_host_mode) = {
                         let mut guard = cap_settings.lock().unwrap_or_else(|e| e.into_inner());
                         let sw = guard.switch_monitor;
                         let uhm = guard.update_host_mode;
                         let rhm = guard.restore_host_mode;
+                        let vdd = guard.pending_virtual_display.take();
                         guard.switch_monitor = false;
                         guard.update_host_mode = false;
                         guard.restore_host_mode = false;
-                        (
-                            sw,
-                            uhm,
-                            rhm,
-                            guard.monitor_index,
-                            guard.viewport_logical,
-                            guard.viewport_scale_x100,
-                            guard.request_host_mode_match,
-                        )
+                        (sw, uhm, rhm, vdd, guard.monitor_index, guard.viewport_logical, guard.viewport_scale_x100, guard.request_host_mode_match)
                     };
 
+                    if let Some(maybe_spec) = vdd_req {
+                        let rebound = match maybe_spec {
+                            Some(spec) => match virtual_display_guard.activate(spec) {
+                                Ok(VirtualDisplayOutcome::Activated { bounds, .. }) => ScreenCapturer::by_matching_bounds(bounds).ok(),
+                                Ok(VirtualDisplayOutcome::Unavailable { reason }) => {
+                                    warn!(%reason, "4K virtual display unavailable; staying on physical display");
+                                    None
+                                }
+                                Ok(VirtualDisplayOutcome::Deactivated) => None,
+                                Err(err) => { warn!(%err, "failed to activate 4K virtual display"); None }
+                            },
+                            None => if virtual_display_guard.deactivate() {
+                                std::thread::sleep(Duration::from_millis(200));
+                                ScreenCapturer::primary().ok()
+                            } else { None },
+                        };
+                        if let Some(new_cap) = rebound {
+                            cur_mon = new_cap.monitor_index();
+                            cur_bounds = new_cap.monitor_bounds();
+                            last_frame_dims = None;
+                            capture_error_streak = 0;
+                            if let Ok(mut d) = cap_dims_shared.lock() { *d = new_cap.physical_dimensions(); }
+                            emit_stream_info(&cap_ctrl_tx, &cap_input_tx, &new_cap, None, &cap_enc_backend, (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)));
+                            capturer = new_cap;
+                            cap_idr.store(true, Ordering::Relaxed);
+                        }
+                    }
+
                     if do_switch {
-                        if display_guard.restore_now() {
+                        if virtual_display_guard.deactivate() || display_guard.restore_now() {
                             std::thread::sleep(Duration::from_millis(120));
                         }
                         match ScreenCapturer::by_index(target_mon) {
@@ -480,21 +506,9 @@ impl VideoPipeline {
                                 let (cw, ch) = new_cap.physical_dimensions();
                                 let mw = cap_max_w.load(Ordering::Relaxed);
                                 let (ew, eh) = compute_target_dims(cw as usize, ch as usize, mw);
-                                info!(
-                                    monitor = new_cap.monitor_index(),
-                                    sw, sh, cw, ch, ew, eh, "switched active monitor"
-                                );
-                                if let Ok(mut d) = cap_dims_shared.lock() {
-                                    *d = (cw, ch);
-                                }
-                                emit_stream_info(
-                                    &cap_ctrl_tx,
-                                    &cap_input_tx,
-                                    &new_cap,
-                                    Some((cw, ch)),
-                                    &cap_enc_backend,
-                                    (mw, cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
-                                );
+                                info!(monitor = new_cap.monitor_index(), sw, sh, cw, ch, ew, eh, "switched active monitor");
+                                if let Ok(mut d) = cap_dims_shared.lock() { *d = (cw, ch); }
+                                emit_stream_info(&cap_ctrl_tx, &cap_input_tx, &new_cap, Some((cw, ch)), &cap_enc_backend, (mw, cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)));
                                 cur_mon = new_cap.monitor_index();
                                 cur_bounds = new_cap.monitor_bounds();
                                 last_frame_dims = None;
@@ -506,24 +520,15 @@ impl VideoPipeline {
                         }
                     }
 
-                    if do_restore_host_mode && display_guard.restore_now() {
-                        std::thread::sleep(Duration::from_millis(120));
-                        if let Ok(new_cap) = ScreenCapturer::by_index(cur_mon) {
+                    if do_restore_host_mode && (virtual_display_guard.deactivate() || display_guard.restore_now()) {
+                        std::thread::sleep(Duration::from_millis(150));
+                        if let Ok(new_cap) = ScreenCapturer::primary().or_else(|_| ScreenCapturer::by_index(cur_mon)) {
                             cur_mon = new_cap.monitor_index();
                             cur_bounds = new_cap.monitor_bounds();
                             last_frame_dims = None;
                             capture_error_streak = 0;
-                            if let Ok(mut d) = cap_dims_shared.lock() {
-                                *d = new_cap.physical_dimensions();
-                            }
-                            emit_stream_info(
-                                &cap_ctrl_tx,
-                                &cap_input_tx,
-                                &new_cap,
-                                None,
-                                &cap_enc_backend,
-                                (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
-                            );
+                            if let Ok(mut d) = cap_dims_shared.lock() { *d = new_cap.physical_dimensions(); }
+                            emit_stream_info(&cap_ctrl_tx, &cap_input_tx, &new_cap, None, &cap_enc_backend, (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)));
                             capturer = new_cap;
                             cap_idr.store(true, Ordering::Relaxed);
                         }
@@ -1002,6 +1007,13 @@ impl VideoPipeline {
         self.capture_wake.notify();
     }
 
+    pub fn set_virtual_display(&self, enabled: bool, width: u16, height: u16, refresh_hz: u16, exclusive: bool) {
+        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        guard.request_virtual_display(enabled.then_some(VirtualDisplaySpec { width, height, refresh_hz, exclusive }));
+        self.force_idr.store(true, Ordering::Relaxed);
+        self.capture_wake.notify();
+    }
+
     pub fn request_keyframe(&self) {
         self.force_idr.store(true, Ordering::Relaxed);
     }
@@ -1104,6 +1116,7 @@ mod tests {
             update_max_width: false,
             update_host_mode: false,
             restore_host_mode: false,
+            pending_virtual_display: None,
         };
         settings.apply_abr_decision(2000, 20);
         assert!(settings.reconfigure_encoder);

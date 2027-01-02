@@ -51,11 +51,13 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "installservice"; Description: "安装开机系统服务（支持未登录连接、锁屏/UAC 操控与 Ctrl+Alt+Del）"; GroupDescription: "后台服务选项"
+Name: "installvdd"; Description: "安装签名 4K 虚拟屏驱动（MttVDD，低分辨率或无头主机可按需启用 4K 独占远控）"; GroupDescription: "虚拟显示驱动"
 
 [Files]
 Source: "..\..\target\{#RustTarget}\release\meshdesk.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\dist\MeshDesk.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\meshdesk.toml.example"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dist\drivers\mttvdd\*"; DestDir: "{app}\drivers\mttvdd"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\MeshDesk.ico"
@@ -64,6 +66,7 @@ Name: "{autoprograms}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstall
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--install-autostart"; Flags: runhidden waituntilterminated; Tasks: installservice
+Filename: "{sys}\pnputil.exe"; Parameters: "/add-driver ""{app}\drivers\mttvdd\MttVDD.inf"" /install"; Flags: runhidden waituntilterminated; Tasks: installvdd; Check: FileExists(ExpandConstant('{app}\drivers\mttvdd\MttVDD.inf'))
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

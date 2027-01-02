@@ -232,13 +232,12 @@ pub enum InputEvent {
     ReleaseAll,
 }
 
-fn default_bitrate_kbps() -> u32 {
-    4000
-}
-
-fn default_scale_factor_x100() -> u16 {
-    100
-}
+fn default_bitrate_kbps() -> u32 { 4000 }
+fn default_scale_factor_x100() -> u16 { 100 }
+fn default_vdd_w() -> u16 { 3840 }
+fn default_vdd_h() -> u16 { 2160 }
+fn default_vdd_hz() -> u16 { 60 }
+fn default_true() -> bool { true }
 
 /// 被控端当前显示器支持的桌面分辨率模式摘要（用于主控端手动分辨率列表与切换）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,6 +360,8 @@ pub enum ControlMessage {
     },
     /// 客户端请求被控端立即还原原始物理显示器分辨率（仅对支持 DISPLAY_PROTOCOL_V2_HOST_MODE 的节点发送）
     RestoreHostDisplay,
+    /// 客户端请求按需启用/关闭 4K 虚拟屏（exclusive = true 启用独占模式并在断连/退出时自动恢复物理屏）
+    SetVirtualDisplay { enabled: bool, #[serde(default = "default_vdd_w")] width: u16, #[serde(default = "default_vdd_h")] height: u16, #[serde(default = "default_vdd_hz")] refresh_hz: u16, #[serde(default = "default_true")] exclusive: bool },
 }
 
 /// 文件传输允许的最大相对目录嵌套深度。
@@ -885,6 +886,16 @@ mod tests {
                 .expect("parse restore_host_display"),
             ControlMessage::RestoreHostDisplay
         ));
+
+        let vdd_min = br#"{"type":"set_virtual_display","enabled":true}"#;
+        match serde_json::from_slice::<ControlMessage>(vdd_min).expect("parse minimal set_virtual_display") {
+            ControlMessage::SetVirtualDisplay { enabled, width, height, refresh_hz, exclusive } => {
+                assert!(enabled);
+                assert_eq!((width, height, refresh_hz), (3840, 2160, 60));
+                assert!(exclusive);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]

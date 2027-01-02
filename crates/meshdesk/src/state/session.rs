@@ -93,6 +93,7 @@ pub struct SessionTelemetry {
     pub partial_uploads: u64,
     pub full_uploads: u64,
     pub skipped_static_frames: u64,
+    pub host_video_caps: u32,
 }
 
 /// 会话内文字聊天条目。
@@ -115,6 +116,7 @@ pub struct RemoteSessionState {
     pub scale_mode: ViewportScaleMode,
     pub zoom_pct: u16,
     pub match_host_display: bool,
+    pub virtual_display_4k: bool,
     pub keymap_mode: SessionKeymapMode,
     pub fullscreen: bool,
     pub toolbar_pinned: bool,
@@ -142,6 +144,7 @@ impl RemoteSessionState {
             scale_mode: ViewportScaleMode::Adaptive,
             zoom_pct: 100,
             match_host_display: false,
+            virtual_display_4k: false,
             keymap_mode: SessionKeymapMode::Smart,
             fullscreen: false,
             toolbar_pinned: true,

@@ -120,6 +120,31 @@ impl ScreenCapturer {
         Self::from_monitors(&monitors, safe_idx)
     }
 
+    /// 按预期边界优先匹配目标显示器（用于激活 4K 虚拟屏后确定性绑定采图目标），找不到时安全回退主屏。
+    pub fn by_matching_bounds(target: MonitorBounds) -> Result<Self> {
+        let monitors = Monitor::all().context("failed to enumerate monitors")?;
+        if monitors.is_empty() {
+            return Err(anyhow!("no monitors detected on host"));
+        }
+        let matched = monitors
+            .iter()
+            .position(|m| {
+                m.x().unwrap_or(0) == target.origin_x
+                    && m.y().unwrap_or(0) == target.origin_y
+                    && (m.width().unwrap_or(0) as u16) == target.width
+                    && (m.height().unwrap_or(0) as u16) == target.height
+            })
+            .or_else(|| {
+                monitors.iter().position(|m| {
+                    (m.width().unwrap_or(0) as u16) == target.width
+                        && (m.height().unwrap_or(0) as u16) == target.height
+                })
+            })
+            .or_else(|| monitors.iter().position(|m| m.is_primary().unwrap_or(false)))
+            .unwrap_or(0);
+        Self::from_monitors(&monitors, matched)
+    }
+
     fn from_monitors(monitors: &[Monitor], idx: usize) -> Result<Self> {
         let monitor = monitors[idx].clone();
         let bounds = MonitorBounds {
