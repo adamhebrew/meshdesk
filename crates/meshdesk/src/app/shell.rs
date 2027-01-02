@@ -17,7 +17,7 @@ use crate::render::texture_presenter::VideoTexturePresenter;
 use crate::session::manager::{SessionEvent, SessionLaunchParams, SessionManager};
 use crate::state::WorkspaceState;
 use crate::state::actions::{StateEffect, UiAction};
-use crate::state::session::SessionId;
+use crate::state::session::{RemoteCursorState, SessionId};
 use crate::state::tabs::TabId;
 use crate::ui::home_devices::HomeDeviceCommand;
 use crate::ui::modals::render_incoming_approval_modal;
@@ -122,6 +122,18 @@ impl MeshDeskShell {
                 }
                 SessionEvent::ChatMessage { session_id, text } => {
                     let _ = self.workspace.apply(UiAction::ReceiveSessionChat(session_id, text));
+                }
+                SessionEvent::CursorUpdate {
+                    session_id,
+                    x_norm,
+                    y_norm,
+                    visible,
+                    shape,
+                } => {
+                    let _ = self.workspace.apply(UiAction::UpdateSessionCursor(
+                        session_id,
+                        RemoteCursorState::from_norm(x_norm, y_norm, visible, shape),
+                    ));
                 }
                 SessionEvent::Disconnected { session_id, reason } => {
                     if let Some(p) = self.presenters.get_mut(&session_id) {

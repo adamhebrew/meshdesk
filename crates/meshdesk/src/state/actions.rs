@@ -2,7 +2,8 @@
 
 use super::home::{HomeSubTab, HomeViewMode, IncomingApprovalPrompt, SettingsSection};
 use super::session::{
-    QualityPreset, SessionId, SessionTelemetry, ToolbarPopover, ViewportScaleMode,
+    QualityPreset, RemoteCursorState, SessionId, SessionTelemetry, ToolbarPopover,
+    ViewportScaleMode,
 };
 use super::tabs::TabId;
 
@@ -70,6 +71,7 @@ pub enum UiAction {
     SendSessionSas(SessionId),
     SetSessionHostLocked(SessionId, bool, String),
     UpdateSessionTelemetry(SessionId, SessionTelemetry),
+    UpdateSessionCursor(SessionId, RemoteCursorState),
     ToggleSessionChat(SessionId),
     SendSessionChat(SessionId, String),
     ReceiveSessionChat(SessionId, String),

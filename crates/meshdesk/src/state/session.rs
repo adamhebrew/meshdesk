@@ -3,6 +3,8 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
+use meshdesk_proto::CursorShapeKind;
+
 /// 单进程多标签会话唯一标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
@@ -96,6 +98,41 @@ pub struct SessionTelemetry {
     pub host_video_caps: u32,
 }
 
+/// 远端独立硬件光标状态（`u16` 定点归一化坐标 `0..=65535`，保留 `Eq` 且 4K 下亚像素精度 < 0.06px）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteCursorState {
+    pub x_norm_u16: u16,
+    pub y_norm_u16: u16,
+    pub visible: bool,
+    pub shape: CursorShapeKind,
+}
+
+impl RemoteCursorState {
+    pub fn from_norm(x_norm: f32, y_norm: f32, visible: bool, shape: CursorShapeKind) -> Self {
+        let q = |v: f32| -> u16 {
+            if v.is_finite() {
+                (v.clamp(0.0, 1.0) * u16::MAX as f32).round() as u16
+            } else {
+                0
+            }
+        };
+        Self {
+            x_norm_u16: q(x_norm),
+            y_norm_u16: q(y_norm),
+            visible,
+            shape,
+        }
+    }
+
+    pub fn x_norm(self) -> f32 {
+        self.x_norm_u16 as f32 / u16::MAX as f32
+    }
+
+    pub fn y_norm(self) -> f32 {
+        self.y_norm_u16 as f32 / u16::MAX as f32
+    }
+}
+
 /// 会话内文字聊天条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatEntry {
@@ -126,6 +163,7 @@ pub struct RemoteSessionState {
     pub background_paused: bool,
     pub status_banner: String,
     pub telemetry: SessionTelemetry,
+    pub remote_cursor: Option<RemoteCursorState>,
     pub chat_open: bool,
     pub chat_unread: usize,
     pub chat_messages: Vec<ChatEntry>,
@@ -158,6 +196,7 @@ impl RemoteSessionState {
                 bt709_full: true,
                 ..SessionTelemetry::default()
             },
+            remote_cursor: None,
             chat_open: false,
             chat_unread: 0,
             chat_messages: Vec::new(),

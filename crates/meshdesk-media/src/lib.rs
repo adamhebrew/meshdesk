@@ -19,6 +19,8 @@ pub(crate) mod codec_vt_enc;
 pub(crate) mod codec_vt_ffi;
 pub mod convert;
 pub(crate) mod convert_fast;
+pub mod cursor;
+pub mod dirty_tiles;
 pub mod display_mode;
 pub mod freshness;
 pub mod h264_nal;

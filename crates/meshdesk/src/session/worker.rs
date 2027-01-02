@@ -185,12 +185,8 @@ async fn run_quic_session_loop(
         return;
     };
 
-    let client_video_caps = detect_preferred_backend_for(CodecBackendPreference::resolve(
-        cfg.params.codec_backend.as_deref(),
-    ))
-    .to_video_caps_mask()
-        | meshdesk_proto::VIDEO_CAP_VIRTUAL_DISPLAY_4K
-        | meshdesk_proto::VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY;
+    let client_video_caps = detect_preferred_backend_for(CodecBackendPreference::resolve(cfg.params.codec_backend.as_deref())).to_video_caps_mask()
+        | meshdesk_proto::VIDEO_CAP_VIRTUAL_DISPLAY_4K | meshdesk_proto::VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY | meshdesk_proto::VIDEO_CAP_CURSOR_LAYER;
     let start = ControlMessage::StartStream {
         max_width: cfg.params.max_width, fps: cfg.params.fps, bitrate_kbps: cfg.params.bitrate_kbps,
         monitor_index: cfg.params.monitor_index, access_token: cfg.params.access_token.clone(),
@@ -311,6 +307,9 @@ async fn run_quic_session_loop(
                         if !text.trim().is_empty() && text.len() <= MAX_CHAT_BYTES {
                             notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::ChatMessage { session_id: sid, text });
                         }
+                    }
+                    Ok(Some(ControlMessage::CursorUpdate { x_norm, y_norm, visible, shape })) => {
+                        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::CursorUpdate { session_id: sid, x_norm, y_norm, visible, shape });
                     }
                     Ok(None) => { disconnect_reason = Some("被控端已关闭远控连接".to_string()); break; }
                     Err(err) => { disconnect_reason = Some(format!("控制连接已中断：{err}")); break; }

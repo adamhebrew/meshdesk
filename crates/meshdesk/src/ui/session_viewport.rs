@@ -1,11 +1,11 @@
 //! 远控视频 GPU 纹理视口与全量键鼠/IME 输入采集组件（严格遵循 `can_forward_input()` 门控）。
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, Sense, Stroke, Vec2};
-use meshdesk_proto::InputEvent;
+use meshdesk_proto::{CursorShapeKind, InputEvent};
 
 use crate::render::texture_presenter::VideoTexturePresenter;
 use crate::state::actions::UiAction;
-use crate::state::session::{RemoteSessionState, ViewportScaleMode};
+use crate::state::session::{RemoteCursorState, RemoteSessionState, ViewportScaleMode};
 use crate::state::tabs::TabId;
 
 use super::palette::UiTheme;
@@ -126,8 +126,14 @@ pub fn render_session_viewport(
             actions.push(UiAction::CloseToolbarPopover(sid));
         }
 
+        let pointer_active = response.hovered() || response.dragged();
         if session.can_forward_input() {
-            let pointer_active = response.hovered() || response.dragged();
+            if pointer_active
+                && let Some(rc) = session.remote_cursor
+            {
+                ui.ctx()
+                    .set_cursor_icon(map_cursor_shape_to_egui_icon(rc.shape, rc.visible));
+            }
             input_tracker.collect(
                 ui,
                 image_rect,
@@ -138,6 +144,11 @@ pub fn render_session_viewport(
             );
         } else {
             input_tracker.reset_if_needed(inputs_out);
+        }
+        if (!session.can_forward_input() || !pointer_active)
+            && let Some(rc) = session.remote_cursor
+        {
+            paint_remote_cursor_overlay(ui.painter(), image_rect, rc);
         }
     };
 
@@ -287,6 +298,53 @@ pub fn compute_centered_image_rect(container: egui::Rect, draw_size: Vec2) -> eg
     egui::Rect::from_min_size(container.min + offset, draw_size)
 }
 
+/// 将被控端下发的 `CursorShapeKind` 映射为本机 OS 硬件光标图标，实现零延迟本地光标形态同步。
+pub fn map_cursor_shape_to_egui_icon(shape: CursorShapeKind, visible: bool) -> egui::CursorIcon {
+    if !visible {
+        return egui::CursorIcon::None;
+    }
+    match shape {
+        CursorShapeKind::Default => egui::CursorIcon::Default,
+        CursorShapeKind::Text => egui::CursorIcon::Text,
+        CursorShapeKind::Pointer => egui::CursorIcon::PointingHand,
+        CursorShapeKind::Move => egui::CursorIcon::Move,
+        CursorShapeKind::ResizeNs => egui::CursorIcon::ResizeVertical,
+        CursorShapeKind::ResizeEw => egui::CursorIcon::ResizeHorizontal,
+        CursorShapeKind::ResizeNesw => egui::CursorIcon::ResizeNeSw,
+        CursorShapeKind::ResizeNwse => egui::CursorIcon::ResizeNwSe,
+        CursorShapeKind::Crosshair => egui::CursorIcon::Crosshair,
+        CursorShapeKind::Wait => egui::CursorIcon::Wait,
+        CursorShapeKind::NotAllowed => egui::CursorIcon::NotAllowed,
+        CursorShapeKind::Hidden => egui::CursorIcon::None,
+    }
+}
+
+/// 在仅观看模式或本机指针未悬停视口时，在视频画面上绘制高对比度矢量硬件光标层。
+fn paint_remote_cursor_overlay(
+    painter: &egui::Painter,
+    image_rect: egui::Rect,
+    cursor: RemoteCursorState,
+) {
+    if !cursor.visible || cursor.shape == CursorShapeKind::Hidden {
+        return;
+    }
+    let tip = egui::pos2(
+        image_rect.left() + cursor.x_norm() * image_rect.width(),
+        image_rect.top() + cursor.y_norm() * image_rect.height(),
+    );
+    let outline = Stroke::new(1.2, Color32::from_rgb(15, 23, 42));
+    let head = vec![tip, tip + egui::vec2(0.0, 15.0), tip + egui::vec2(11.0, 10.0)];
+    painter.add(egui::Shape::convex_polygon(head, Color32::WHITE, outline));
+    painter.line_segment(
+        [tip + egui::vec2(4.5, 11.2), tip + egui::vec2(8.5, 16.5)],
+        Stroke::new(2.2, Color32::from_rgb(15, 23, 42)),
+    );
+    painter.line_segment(
+        [tip + egui::vec2(4.5, 11.2), tip + egui::vec2(8.0, 15.8)],
+        Stroke::new(1.2, Color32::WHITE),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +418,29 @@ mod tests {
         );
         assert!((win_150.x - 1280.0).abs() < 1e-3);
         assert!((win_150.y - 720.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn cursor_shape_maps_to_native_os_egui_icons_and_respects_visibility() {
+        assert_eq!(
+            map_cursor_shape_to_egui_icon(CursorShapeKind::Default, false),
+            egui::CursorIcon::None
+        );
+        assert_eq!(
+            map_cursor_shape_to_egui_icon(CursorShapeKind::Hidden, true),
+            egui::CursorIcon::None
+        );
+        assert_eq!(
+            map_cursor_shape_to_egui_icon(CursorShapeKind::Text, true),
+            egui::CursorIcon::Text
+        );
+        assert_eq!(
+            map_cursor_shape_to_egui_icon(CursorShapeKind::Pointer, true),
+            egui::CursorIcon::PointingHand
+        );
+        assert_eq!(
+            map_cursor_shape_to_egui_icon(CursorShapeKind::ResizeEw, true),
+            egui::CursorIcon::ResizeHorizontal
+        );
     }
 }

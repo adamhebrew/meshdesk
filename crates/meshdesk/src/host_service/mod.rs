@@ -562,7 +562,11 @@ impl ProtocolHandler for SessionHandler {
                         let _ = tx.try_send(InputCommand::Event(ev));
                     }
                 }
-                ControlMessage::Pong { .. } | ControlMessage::StreamInfo { .. } | ControlMessage::AuthFailed { .. } | ControlMessage::HostStatus { .. } => {
+                ControlMessage::Pong { .. }
+                | ControlMessage::StreamInfo { .. }
+                | ControlMessage::AuthFailed { .. }
+                | ControlMessage::HostStatus { .. }
+                | ControlMessage::CursorUpdate { .. } => {
                     debug!(%peer_id, "ignoring client-bound message on host");
                 }
             }

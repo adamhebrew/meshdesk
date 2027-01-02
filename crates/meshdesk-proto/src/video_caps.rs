@@ -25,6 +25,63 @@ pub const VIDEO_CAP_HIGH_FPS_120: u32 = 1 << 3;
 pub const VIDEO_CAP_VIRTUAL_DISPLAY_4K: u32 = 1 << 4;
 pub const VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY: u32 = 1 << 5;
 pub const VIDEO_CAP_GOP_STREAM_V1: u32 = 1 << 6;
+/// 独立硬件光标层能力：被控端通过控制流下发轻量 `CursorUpdate`，主控端零延迟本地渲染。
+pub const VIDEO_CAP_CURSOR_LAYER: u32 = 1 << 7;
+
+/// 独立硬件光标形态枚举（由被控端实时采样并下发至主控端零延迟本地渲染）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShapeKind {
+    #[default]
+    Default,
+    Text,
+    Pointer,
+    Move,
+    ResizeNs,
+    ResizeEw,
+    ResizeNesw,
+    ResizeNwse,
+    Crosshair,
+    Wait,
+    NotAllowed,
+    Hidden,
+}
+
+impl CursorShapeKind {
+    pub const fn to_wire_u8(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::Text => 1,
+            Self::Pointer => 2,
+            Self::Move => 3,
+            Self::ResizeNs => 4,
+            Self::ResizeEw => 5,
+            Self::ResizeNesw => 6,
+            Self::ResizeNwse => 7,
+            Self::Crosshair => 8,
+            Self::Wait => 9,
+            Self::NotAllowed => 10,
+            Self::Hidden => 11,
+        }
+    }
+
+    pub const fn from_wire_u8(id: u8) -> Self {
+        match id {
+            1 => Self::Text,
+            2 => Self::Pointer,
+            3 => Self::Move,
+            4 => Self::ResizeNs,
+            5 => Self::ResizeEw,
+            6 => Self::ResizeNesw,
+            7 => Self::ResizeNwse,
+            8 => Self::Crosshair,
+            9 => Self::Wait,
+            10 => Self::NotAllowed,
+            11 => Self::Hidden,
+            _ => Self::Default,
+        }
+    }
+}
 
 /// 支持的视频编解码格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -79,6 +136,12 @@ pub struct VideoNegotiationResult {
     pub gop_stream_enabled: bool,
     pub high_fps_enabled: bool,
     pub negotiated_caps: u32,
+}
+
+impl VideoNegotiationResult {
+    pub const fn cursor_layer_enabled(&self) -> bool {
+        (self.negotiated_caps & VIDEO_CAP_CURSOR_LAYER) != 0
+    }
 }
 
 /// 基于主控端与被控端能力位掩码执行确定性视频链路协商：
@@ -177,5 +240,36 @@ mod tests {
         assert_eq!(cap60.fps, 60);
         assert!(!cap60.high_fps_enabled);
         assert!(cap60.gop_stream_enabled);
+        assert!(!cap60.cursor_layer_enabled());
+
+        // 5) 双方声明独立硬件光标层时开启光标通道
+        let cursor_both = negotiate_video_stream(
+            VIDEO_CAP_H264 | VIDEO_CAP_CURSOR_LAYER,
+            host_full | VIDEO_CAP_CURSOR_LAYER,
+            60,
+            20_000,
+        );
+        assert!(cursor_both.cursor_layer_enabled());
+    }
+
+    #[test]
+    fn cursor_shape_kind_roundtrips_wire_u8() {
+        for shape in [
+            CursorShapeKind::Default,
+            CursorShapeKind::Text,
+            CursorShapeKind::Pointer,
+            CursorShapeKind::Move,
+            CursorShapeKind::ResizeNs,
+            CursorShapeKind::ResizeEw,
+            CursorShapeKind::ResizeNesw,
+            CursorShapeKind::ResizeNwse,
+            CursorShapeKind::Crosshair,
+            CursorShapeKind::Wait,
+            CursorShapeKind::NotAllowed,
+            CursorShapeKind::Hidden,
+        ] {
+            assert_eq!(CursorShapeKind::from_wire_u8(shape.to_wire_u8()), shape);
+        }
+        assert_eq!(CursorShapeKind::from_wire_u8(255), CursorShapeKind::Default);
     }
 }

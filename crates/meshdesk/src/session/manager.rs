@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use iroh::{Endpoint, EndpointAddr};
 use meshdesk_media::freshness::FreshnessSlot;
-use meshdesk_proto::{ControlMessage, InputEvent};
+use meshdesk_proto::{ControlMessage, CursorShapeKind, InputEvent};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -39,6 +39,13 @@ pub enum SessionEvent {
     ChatMessage {
         session_id: SessionId,
         text: String,
+    },
+    CursorUpdate {
+        session_id: SessionId,
+        x_norm: f32,
+        y_norm: f32,
+        visible: bool,
+        shape: CursorShapeKind,
     },
     Disconnected {
         session_id: SessionId,

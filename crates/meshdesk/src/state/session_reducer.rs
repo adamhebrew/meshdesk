@@ -214,6 +214,11 @@ impl WorkspaceState {
                     s.telemetry = tel;
                 }
             }
+            UiAction::UpdateSessionCursor(id, cursor) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.remote_cursor = Some(cursor);
+                }
+            }
             UiAction::ToggleSessionChat(id) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.chat_open = !s.chat_open;

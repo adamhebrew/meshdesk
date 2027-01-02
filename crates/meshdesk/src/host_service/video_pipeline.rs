@@ -12,6 +12,8 @@ use meshdesk_media::{
         detect_preferred_backend_for,
     },
     convert::{ColorSpace, compute_target_dims},
+    cursor::{CursorChangeFilter, capture_host_cursor},
+    dirty_tiles::DirtyTileTracker,
     display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
     freshness::FreshnessSlot,
     input::MonitorBounds,
@@ -27,7 +29,7 @@ use meshdesk_media::{
 use meshdesk_proto::{
     ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_COLOR_BT709_FULL, FLAG_KEYFRAME,
     HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs, RemoteDisplayModeInfo,
-    VideoCodecKind, VideoFrameHeader, negotiate_video_stream,
+    VIDEO_CAP_CURSOR_LAYER, VideoCodecKind, VideoFrameHeader, negotiate_video_stream,
 };
 use meshdesk_transport::config::default_data_dir;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
@@ -277,7 +279,8 @@ impl VideoPipeline {
         }
         let monitor_count = monitors.len();
         let host_caps = detect_preferred_backend_for(params.codec_backend).to_video_caps_mask()
-            | detect_virtual_display_capabilities().to_video_caps_mask();
+            | detect_virtual_display_capabilities().to_video_caps_mask()
+            | VIDEO_CAP_CURSOR_LAYER;
         let init_br_req = if params.bitrate_kbps > 0 {
             params.bitrate_kbps
         } else {
@@ -423,6 +426,8 @@ impl VideoPipeline {
                 let mut last_frame_dims: Option<(usize, usize)> = None;
                 let mut reported_host_state = HostDesktopState::Active;
                 let mut capture_error_streak: u32 = 0;
+                let cursor_layer_enabled = (layout.negotiated_video_caps & VIDEO_CAP_CURSOR_LAYER) != 0;
+                let mut cursor_filter = CursorChangeFilter::default();
 
                 while !cap_stop.load(Ordering::Relaxed) {
                     let tick = Instant::now();
@@ -681,6 +686,9 @@ impl VideoPipeline {
                             }
                             last_frame_dims = Some(dims);
                             cap_out.push(f);
+                            if cursor_layer_enabled && let Some(c) = capture_host_cursor(cur_bounds).and_then(|s| cursor_filter.filter(s)) {
+                                let _ = cap_ctrl_tx.try_send(ControlMessage::CursorUpdate { x_norm: c.x_norm, y_norm: c.y_norm, visible: c.visible, shape: c.shape });
+                            }
                         }
                         Err(err) => {
                             capture_error_streak = capture_error_streak.saturating_add(1);
@@ -825,6 +833,7 @@ impl VideoPipeline {
                 let mut frame_id = 1u64;
                 let mut static_streak: u32 = 0;
                 let mut encode_error_streak: u32 = 0;
+                let mut dirty_tracker = DirtyTileTracker::new();
                 let mut last_reported_backend = encoder.backend_kind();
                 let mut last_reported_codec = encoder.codec_kind();
 
@@ -855,13 +864,18 @@ impl VideoPipeline {
 
                     let Some(captured) = enc_in.wait_take_timeout(Duration::from_millis(120)) else { continue; };
                     let need_idr = enc_idr.swap(false, Ordering::Relaxed);
-                    match encoder.encode_rgba_if_changed(&captured.rgba, captured.width, captured.height, need_idr) {
+                    let dirty = dirty_tracker.inspect_rgba(&captured.rgba, captured.width, captured.height);
+                    let enc_res = if !need_idr && dirty.is_static() {
+                        Ok(None)
+                    } else {
+                        encoder.encode_rgba_if_changed(&captured.rgba, captured.width, captured.height, need_idr)
+                    };
+                    match enc_res {
                         Ok(Some(pkt)) if !pkt.data.is_empty() => {
                             encode_error_streak = 0;
                             static_streak = 0;
                             enc_static.store(0, Ordering::Relaxed);
-                            let cur_backend = encoder.backend_kind();
-                            let cur_codec = encoder.codec_kind();
+                            let (cur_backend, cur_codec) = (encoder.backend_kind(), encoder.codec_kind());
                             if cur_backend != last_reported_backend || cur_codec != last_reported_codec {
                                 last_reported_backend = cur_backend;
                                 last_reported_codec = cur_codec;
@@ -874,33 +888,20 @@ impl VideoPipeline {
                                 debug!(width = pkt.width, height = pkt.height, bytes = pkt.data.len(), keyframe = pkt.keyframe, backend = cur_backend.as_str(), codec = cur_codec.as_str(), "hop2: encoded first video frame");
                             }
                             let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
-                            let header = VideoFrameHeader {
-                                frame_id, pts_us: now_us(), width: pkt.width, height: pkt.height,
-                                codec: cur_codec.wire_id(), flags, payload_len: pkt.data.len() as u32,
-                            };
-                            if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: pkt.data }) {
-                                enc_idr.store(true, Ordering::Relaxed);
-                            }
+                            let header = VideoFrameHeader { frame_id, pts_us: now_us(), width: pkt.width, height: pkt.height, codec: cur_codec.wire_id(), flags, payload_len: pkt.data.len() as u32 };
+                            if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: pkt.data }) { enc_idr.store(true, Ordering::Relaxed); }
                             enc_notify.notify_one();
                             frame_id += 1;
                         }
-                        Ok(Some(_)) => {
-                            static_streak = 0;
-                            enc_static.store(0, Ordering::Relaxed);
-                        }
+                        Ok(Some(_)) => { static_streak = 0; enc_static.store(0, Ordering::Relaxed); }
                         Ok(None) => {
                             static_streak = static_streak.saturating_add(1);
                             enc_static.store(static_streak, Ordering::Relaxed);
                             match encoder.encode_still_refinement_if_due(&captured.rgba, captured.width, captured.height, Instant::now()) {
                                 Ok(Some(pkt)) if !pkt.data.is_empty() => {
                                     let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
-                                    let header = VideoFrameHeader {
-                                        frame_id, pts_us: now_us(), width: pkt.width, height: pkt.height,
-                                        codec: encoder.codec_kind().wire_id(), flags, payload_len: pkt.data.len() as u32,
-                                    };
-                                    if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: pkt.data }) {
-                                        enc_idr.store(true, Ordering::Relaxed);
-                                    }
+                                    let header = VideoFrameHeader { frame_id, pts_us: now_us(), width: pkt.width, height: pkt.height, codec: encoder.codec_kind().wire_id(), flags, payload_len: pkt.data.len() as u32 };
+                                    if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: pkt.data }) { enc_idr.store(true, Ordering::Relaxed); }
                                     enc_notify.notify_one();
                                     frame_id += 1;
                                 }

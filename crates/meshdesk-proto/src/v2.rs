@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    ControlMessage, InputEvent, KeyCode, MAX_CONTROL_FRAME_LEN, MouseButtonKind, read_frame,
-    write_frame,
+    ControlMessage, CursorShapeKind, InputEvent, KeyCode, MAX_CONTROL_FRAME_LEN, MouseButtonKind,
+    read_frame, write_frame,
 };
 
 /// 独立版本化二进制控制协议 v2 ALPN。
@@ -75,6 +75,7 @@ const TAG_HOST_STATUS: u16 = 0x0033;
 const TAG_CLIPBOARD_TEXT: u16 = 0x0034;
 const TAG_SET_VIEWPORT: u16 = 0x0035;
 const TAG_CHAT_TEXT: u16 = 0x0036;
+const TAG_CURSOR_UPDATE: u16 = 0x0037;
 
 /// 协商后的控制流线协议版本（支持 v2 二进制与 v1 JSON 双栈兼容）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +168,13 @@ fn encode_v2_message(msg: &ControlMessage) -> Result<(u8, u16, Vec<u8>)> {
         }
         ControlMessage::ChatText { text } => {
             Ok((V2_FLAG_BINARY, TAG_CHAT_TEXT, text.as_bytes().to_vec()))
+        }
+        ControlMessage::CursorUpdate { x_norm, y_norm, visible, shape } => {
+            let mut buf = Vec::with_capacity(10);
+            let (x, y) = (if x_norm.is_finite() { x_norm.clamp(0.0, 1.0) } else { 0.0 }, if y_norm.is_finite() { y_norm.clamp(0.0, 1.0) } else { 0.0 });
+            buf.extend_from_slice(&x.to_be_bytes()); buf.extend_from_slice(&y.to_be_bytes());
+            buf.push(u8::from(*visible)); buf.push(shape.to_wire_u8());
+            Ok((V2_FLAG_BINARY, TAG_CURSOR_UPDATE, buf))
         }
         ControlMessage::SetViewport {
             logical_width,
@@ -270,6 +278,13 @@ fn decode_v2_payload(version: u8, flags: u8, tag: u16, payload: &[u8]) -> Result
         TAG_CHAT_TEXT => ControlMessage::ChatText {
             text: String::from_utf8(payload.to_vec()).context("invalid utf-8 in v2 chat")?,
         },
+        TAG_CURSOR_UPDATE if payload.len() >= 10 => {
+            let (rx, ry) = (f32::from_be_bytes(payload[0..4].try_into().unwrap()), f32::from_be_bytes(payload[4..8].try_into().unwrap()));
+            ControlMessage::CursorUpdate {
+                x_norm: if rx.is_finite() { rx.clamp(0.0, 1.0) } else { 0.0 }, y_norm: if ry.is_finite() { ry.clamp(0.0, 1.0) } else { 0.0 },
+                visible: payload[8] != 0, shape: CursorShapeKind::from_wire_u8(payload[9]),
+            }
+        }
         TAG_SET_VIEWPORT if payload.len() >= 9 => ControlMessage::SetViewport {
             logical_width: u16::from_be_bytes(payload[0..2].try_into().unwrap()),
             logical_height: u16::from_be_bytes(payload[2..4].try_into().unwrap()),
@@ -471,6 +486,38 @@ mod tests {
             .unwrap()
         {
             Some(ControlMessage::ChatText { text }) => assert_eq!(text, "远控会话测试消息"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_cursor_update_binary_roundtrip_is_20_bytes() {
+        let mut wire = Vec::new();
+        let msg = ControlMessage::CursorUpdate {
+            x_norm: 0.42,
+            y_norm: 0.78,
+            visible: true,
+            shape: CursorShapeKind::Text,
+        };
+        write_frame_v2(&mut wire, &msg).await.unwrap();
+        // 10B 信封头 + 10B 负载 = 20B
+        assert_eq!(wire.len(), 20);
+        let mut cursor = wire.as_slice();
+        match read_control_frame(ControlProtocol::V2Binary, &mut cursor)
+            .await
+            .unwrap()
+        {
+            Some(ControlMessage::CursorUpdate {
+                x_norm,
+                y_norm,
+                visible,
+                shape,
+            }) => {
+                assert!((x_norm - 0.42).abs() < 1e-6);
+                assert!((y_norm - 0.78).abs() < 1e-6);
+                assert!(visible);
+                assert_eq!(shape, CursorShapeKind::Text);
+            }
             other => panic!("unexpected: {other:?}"),
         }
     }
