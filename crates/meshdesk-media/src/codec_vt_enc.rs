@@ -1,13 +1,10 @@
-//! macOS VideoToolbox 硬件加速 H.264 编码器（`VTCompressionSession`）。
-//!
-//! 通过 IOSurface 复用 `CVPixelBuffer`（`32BGRA`），由 GPU/Media Engine 完成缩放与色彩转换，
-//! 输出经 `h264_nal` 转换为标准 Annex-B 码流，与 Linux/Windows `OpenH264` 100% 互通。
-
+//! macOS VideoToolbox 硬件加速 H.264 / HEVC 编码器（`VTCompressionSession`）。
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
+use meshdesk_proto::VideoCodecKind;
 
 use crate::codec::H264EncodedPacket;
 use crate::codec_backend::{CodecBackendKind, VideoEncoderBackend};
@@ -20,6 +17,7 @@ const STILL_REFINE_DELAY: Duration = Duration::from_millis(600);
 const STILL_REFINE_COOLDOWN: Duration = Duration::from_secs(3);
 
 struct EncodeCallbackCtx<'a> {
+    codec: VideoCodecKind,
     avcc: &'a mut Vec<u8>,
     annex_b: &'a mut Vec<u8>,
     keyframe: bool,
@@ -62,52 +60,42 @@ unsafe extern "C" fn vt_encode_callback(
     ctx.keyframe = is_keyframe;
 
     let mut nal_len_size: i32 = 4;
-    let (mut sps_slice, mut pps_slice): (&[u8], &[u8]) = (&[], &[]);
-    // SAFETY: 提取 H.264 参数集（SPS/PPS）与 AVCC 码流字节。
+    let mut params: [&[u8]; 3] = [&[], &[], &[]];
+    let mut param_len = 0usize;
+    // SAFETY: 提取 H.264 (SPS/PPS) 或 HEVC (VPS/SPS/PPS) 参数集与 AVCC/HVCC 码流字节。
     unsafe {
         let fmt = CMSampleBufferGetFormatDescription(sample_buffer);
-        if !fmt.is_null() {
+        if !fmt.is_null() && is_keyframe {
+            let get_ps = match ctx.codec {
+                VideoCodecKind::Hevc => CMVideoFormatDescriptionGetHEVCParameterSetAtIndex,
+                _ => CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+            };
             let (mut ptr, mut sz, mut cnt) = (std::ptr::null(), 0usize, 0usize);
-            if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                fmt, 0, &raw mut ptr, &raw mut sz, &raw mut cnt, &raw mut nal_len_size,
-            ) == 0
-                && !ptr.is_null()
-                && sz > 0
-            {
-                sps_slice = std::slice::from_raw_parts(ptr, sz);
-            }
-            if is_keyframe && cnt >= 2 {
-                let (mut p_ptr, mut p_sz) = (std::ptr::null(), 0usize);
-                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                    fmt, 1, &raw mut p_ptr, &raw mut p_sz, std::ptr::null_mut(), std::ptr::null_mut(),
-                ) == 0
-                    && !p_ptr.is_null()
-                    && p_sz > 0
-                {
-                    pps_slice = std::slice::from_raw_parts(p_ptr, p_sz);
+            if get_ps(fmt, 0, &raw mut ptr, &raw mut sz, &raw mut cnt, &raw mut nal_len_size) == 0 && !ptr.is_null() && sz > 0 {
+                params[0] = std::slice::from_raw_parts(ptr, sz);
+                param_len = 1;
+                for (idx, slot) in params.iter_mut().enumerate().take(cnt.min(3)).skip(1) {
+                    let (mut p_ptr, mut p_sz) = (std::ptr::null(), 0usize);
+                    if get_ps(fmt, idx, &raw mut p_ptr, &raw mut p_sz, std::ptr::null_mut(), std::ptr::null_mut()) == 0 && !p_ptr.is_null() && p_sz > 0 {
+                        *slot = std::slice::from_raw_parts(p_ptr, p_sz);
+                        param_len = idx + 1;
+                    }
                 }
             }
         }
         let block = CMSampleBufferGetDataBuffer(sample_buffer);
-        if block.is_null() {
-            return;
-        }
+        if block.is_null() { return; }
         let total_len = CMBlockBufferGetDataLength(block);
-        if total_len == 0 {
-            return;
-        }
+        if total_len == 0 { return; }
         ctx.avcc.resize(total_len, 0);
-        if CMBlockBufferCopyDataBytes(block, 0, total_len, ctx.avcc.as_mut_ptr().cast::<c_void>()) != 0 {
-            return;
-        }
+        if CMBlockBufferCopyDataBytes(block, 0, total_len, ctx.avcc.as_mut_ptr().cast::<c_void>()) != 0 { return; }
     }
-
-    let param_sets: [&[u8]; 2] = if is_keyframe { [sps_slice, pps_slice] } else { [&[], &[]] };
-    ctx.wrote = avcc_to_annex_b_into(ctx.avcc, nal_len_size.max(1) as usize, &param_sets, ctx.annex_b);
+    ctx.wrote = avcc_to_annex_b_into(ctx.avcc, nal_len_size.max(1) as usize, &params[..param_len], ctx.annex_b);
 }
 
-/// macOS VideoToolbox 硬件 H.264 编码器。
+/// macOS VideoToolbox 硬件 H.264 / HEVC 编码器。
 pub struct VtH264Encoder {
+    codec: VideoCodecKind,
     session: *mut c_void,
     pixel_buf: *mut c_void,
     pixel_buf_dims: (usize, usize),
@@ -130,22 +118,15 @@ unsafe impl Send for VtH264Encoder {}
 
 impl VtH264Encoder {
     pub fn with_settings(max_width: usize, bitrate_kbps: u32, fps: u8) -> Result<Self> {
+        Self::with_codec(VideoCodecKind::H264, max_width, bitrate_kbps, fps)
+    }
+
+    pub fn with_codec(codec: VideoCodecKind, max_width: usize, bitrate_kbps: u32, fps: u8) -> Result<Self> {
         let mut enc = Self {
-            session: std::ptr::null_mut(),
-            pixel_buf: std::ptr::null_mut(),
-            pixel_buf_dims: (0, 0),
-            max_width,
-            bitrate_kbps,
-            fps,
-            encoded_dims: None,
-            encoded_frames: 0,
-            last_fingerprint: None,
-            pending_force_idr: true,
-            last_change_at: Instant::now(),
-            last_refine_at: None,
-            still_refined: false,
-            avcc_scratch: Vec::new(),
-            annex_b_scratch: Vec::new(),
+            codec, session: std::ptr::null_mut(), pixel_buf: std::ptr::null_mut(), pixel_buf_dims: (0, 0),
+            max_width, bitrate_kbps, fps, encoded_dims: None, encoded_frames: 0, last_fingerprint: None,
+            pending_force_idr: true, last_change_at: Instant::now(), last_refine_at: None, still_refined: false,
+            avcc_scratch: Vec::new(), annex_b_scratch: Vec::new(),
         };
         enc.create_session(64, 64)?;
         enc.destroy_session();
@@ -170,16 +151,17 @@ impl VtH264Encoder {
         let spec = unsafe {
             cf_dict(&[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder], &[kCFBooleanTrue])
         };
+        let codec_type = if self.codec == VideoCodecKind::Hevc { K_CM_VIDEO_CODEC_TYPE_HEVC } else { K_CM_VIDEO_CODEC_TYPE_H264 };
         let mut session: *mut c_void = std::ptr::null_mut();
         let status = unsafe {
             VTCompressionSessionCreate(
-                std::ptr::null(), width as i32, height as i32, K_CM_VIDEO_CODEC_TYPE_H264,
+                std::ptr::null(), width as i32, height as i32, codec_type,
                 spec.as_ref().map_or(std::ptr::null(), CfGuard::as_ptr), std::ptr::null(), std::ptr::null(),
                 Some(vt_encode_callback), std::ptr::null_mut(), &raw mut session,
             )
         };
         if status != 0 || session.is_null() {
-            bail!("VTCompressionSessionCreate failed (osstatus={status})");
+            bail!("VTCompressionSessionCreate({:?}) failed (osstatus={status})", self.codec);
         }
         self.session = session;
         self.encoded_dims = Some((width, height));
@@ -193,20 +175,19 @@ impl VtH264Encoder {
     }
 
     fn apply_session_properties(&self) -> Result<()> {
-        if self.session.is_null() {
-            return Ok(());
-        }
-        let br_num = cf_number_i32((self.bitrate_kbps.clamp(400, 100_000) * 1000) as i32)
-            .ok_or_else(|| anyhow!("cf_number bitrate failed"))?;
-        let fps_num = cf_number_i32(self.fps.clamp(5, 120) as i32)
-            .ok_or_else(|| anyhow!("cf_number fps failed"))?;
-        let kf_num = cf_number_i32(PERIODIC_IDR_INTERVAL_FRAMES as i32)
-            .ok_or_else(|| anyhow!("cf_number kf failed"))?;
-        // SAFETY: 设置实时编码、关闭 B 帧重排与 Main Profile（兼顾文字锐度与 OpenH264 互通）。
+        if self.session.is_null() { return Ok(()); }
+        let br_num = cf_number_i32((self.bitrate_kbps.clamp(400, 100_000) * 1000) as i32).ok_or_else(|| anyhow!("cf_number bitrate failed"))?;
+        let fps_num = cf_number_i32(self.fps.clamp(5, 120) as i32).ok_or_else(|| anyhow!("cf_number fps failed"))?;
+        let kf_num = cf_number_i32(PERIODIC_IDR_INTERVAL_FRAMES as i32).ok_or_else(|| anyhow!("cf_number kf failed"))?;
+        let delay_num = cf_number_i32(1).ok_or_else(|| anyhow!("cf_number delay failed"))?;
+        // SAFETY: 设置实时低延迟编码、关闭 B 帧重排、MaxFrameDelay=1 与 Main Profile。
         unsafe {
+            let profile = if self.codec == VideoCodecKind::Hevc { kVTProfileLevel_HEVC_Main_AutoLevel } else { kVTProfileLevel_H264_Main_AutoLevel };
             let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
             let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-            let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+            let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+            let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_MaxFrameDelayCount, delay_num.as_ptr());
+            let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_ProfileLevel, profile);
             let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_AverageBitRate, br_num.as_ptr());
             let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num.as_ptr());
             let _ = VTSessionSetProperty(self.session, kVTCompressionPropertyKey_MaxKeyFrameInterval, kf_num.as_ptr());
@@ -275,7 +256,7 @@ impl VtH264Encoder {
         };
         let fps = self.fps.clamp(5, 120) as i32;
         let mut ctx = EncodeCallbackCtx {
-            avcc: &mut self.avcc_scratch, annex_b: &mut self.annex_b_scratch,
+            codec: self.codec, avcc: &mut self.avcc_scratch, annex_b: &mut self.annex_b_scratch,
             keyframe: false, status: 0, wrote: false,
         };
         let mut info_flags: u32 = 0;
@@ -325,6 +306,9 @@ impl Drop for VtH264Encoder {
 impl VideoEncoderBackend for VtH264Encoder {
     fn backend_kind(&self) -> CodecBackendKind {
         CodecBackendKind::MacosVideoToolbox
+    }
+    fn codec_kind(&self) -> VideoCodecKind {
+        self.codec
     }
 
     fn reconfigure(&mut self, bitrate_kbps: u32, fps: u8) -> Result<()> {

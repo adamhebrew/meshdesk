@@ -6,12 +6,16 @@
 use std::time::Instant;
 
 use anyhow::Result;
+use meshdesk_proto::VideoCodecKind;
 use tracing::warn;
 
 use crate::codec::{H264Decoder, H264EncodedPacket, H264Encoder};
 use crate::codec_backend::{CodecBackendKind, VideoDecoderBackend, VideoEncoderBackend};
 use crate::convert::ColorSpace;
-use crate::h264_nal::{NAL_TYPE_IDR, extract_sps_pps, nal_unit_type, split_annex_b_nals};
+use crate::h264_nal::{
+    NAL_TYPE_IDR, extract_hevc_vps_sps_pps, extract_sps_pps, is_hevc_keyframe_annex_b,
+    nal_unit_type, split_annex_b_nals,
+};
 
 /// 运行期硬编允许的最大连续错误与空包次数，超限即无缝降级为 OpenH264。
 const MAX_ENCODER_RUNTIME_ERRORS: u32 = 2;
@@ -20,7 +24,7 @@ const MAX_ENCODER_CONSECUTIVE_EMPTY: u32 = 3;
 const MAX_DECODER_INITIAL_NONE: u32 = 3;
 const MAX_DECODER_RUNTIME_ERRORS: u32 = 3;
 
-/// 校验 Annex-B 首帧是否同时携带 SPS、PPS 与 IDR，避免残缺首帧导致远端永久黑屏。
+/// 校验 Annex-B H.264 首帧是否同时携带 SPS、PPS 与 IDR，避免残缺首帧导致远端永久黑屏。
 pub fn has_valid_idr_with_param_sets(annex_b: &[u8]) -> bool {
     let (sps, pps) = extract_sps_pps(annex_b);
     if sps.is_none() || pps.is_none() {
@@ -29,6 +33,12 @@ pub fn has_valid_idr_with_param_sets(annex_b: &[u8]) -> bool {
     split_annex_b_nals(annex_b)
         .iter()
         .any(|nal| nal_unit_type(nal) == NAL_TYPE_IDR)
+}
+
+/// 校验 Annex-B HEVC 首帧是否同时携带 VPS、SPS、PPS 与 IDR/CRA 关键帧。
+pub fn has_valid_hevc_idr_with_param_sets(annex_b: &[u8]) -> bool {
+    let (vps, sps, pps) = extract_hevc_vps_sps_pps(annex_b);
+    vps.is_some() && sps.is_some() && pps.is_some() && is_hevc_keyframe_annex_b(annex_b)
 }
 
 /// 具备运行时零黑屏自动降级能力的编码器包装器。
@@ -94,6 +104,14 @@ impl VideoEncoderBackend for AutoFallbackEncoder {
         }
     }
 
+    fn codec_kind(&self) -> VideoCodecKind {
+        if let Some(p) = &self.primary {
+            p.codec_kind()
+        } else {
+            VideoCodecKind::H264
+        }
+    }
+
     fn reconfigure(&mut self, bitrate_kbps: u32, fps: u8) -> Result<()> {
         self.bitrate_kbps = bitrate_kbps;
         self.fps = fps;
@@ -137,10 +155,16 @@ impl VideoEncoderBackend for AutoFallbackEncoder {
         force_idr: bool,
     ) -> Result<Option<H264EncodedPacket>> {
         if let Some(p) = &mut self.primary {
+            let primary_codec = p.codec_kind();
             match p.encode_rgba_if_changed(rgba, src_w, src_h, force_idr) {
                 Ok(Some(pkt)) if !pkt.data.is_empty() => {
-                    if !self.hw_succeeded_once && !has_valid_idr_with_param_sets(&pkt.data) {
-                        let sw = self.switch_to_software("first hardware packet missing SPS/PPS/IDR")?;
+                    let valid_first = if primary_codec == VideoCodecKind::Hevc {
+                        has_valid_hevc_idr_with_param_sets(&pkt.data)
+                    } else {
+                        has_valid_idr_with_param_sets(&pkt.data)
+                    };
+                    if !self.hw_succeeded_once && !valid_first {
+                        let sw = self.switch_to_software("first hardware packet missing parameter sets or IDR")?;
                         return sw.encode_rgba_if_changed(rgba, src_w, src_h, true);
                     }
                     self.hw_succeeded_once = true;
@@ -219,6 +243,14 @@ impl VideoDecoderBackend for AutoFallbackDecoder {
         }
     }
 
+    fn codec_kind(&self) -> VideoCodecKind {
+        if let Some(p) = &self.primary {
+            p.codec_kind()
+        } else {
+            VideoCodecKind::H264
+        }
+    }
+
     fn decode_to_rgba_reuse(
         &mut self,
         frame_id: u64,
@@ -227,6 +259,7 @@ impl VideoDecoderBackend for AutoFallbackDecoder {
         out_rgba: &mut Vec<u8>,
     ) -> Result<Option<(usize, usize)>> {
         if let Some(p) = &mut self.primary {
+            let can_sw_fallback = p.codec_kind() == VideoCodecKind::H264;
             match p.decode_to_rgba_reuse(frame_id, annex_b, color_space, out_rgba) {
                 Ok(Some(dims)) => {
                     self.hw_succeeded_once = true;
@@ -235,7 +268,7 @@ impl VideoDecoderBackend for AutoFallbackDecoder {
                     return Ok(Some(dims));
                 }
                 Ok(None) => {
-                    if !self.hw_succeeded_once && !annex_b.is_empty() {
+                    if can_sw_fallback && !self.hw_succeeded_once && !annex_b.is_empty() {
                         self.consecutive_initial_none =
                             self.consecutive_initial_none.saturating_add(1);
                         if self.consecutive_initial_none >= MAX_DECODER_INITIAL_NONE {
@@ -255,7 +288,9 @@ impl VideoDecoderBackend for AutoFallbackDecoder {
                 }
                 Err(err) => {
                     self.consecutive_errors = self.consecutive_errors.saturating_add(1);
-                    if !self.hw_succeeded_once || self.consecutive_errors >= MAX_DECODER_RUNTIME_ERRORS {
+                    if can_sw_fallback
+                        && (!self.hw_succeeded_once || self.consecutive_errors >= MAX_DECODER_RUNTIME_ERRORS)
+                    {
                         warn!(
                             %err,
                             backend = p.backend_kind().as_str(),
@@ -462,5 +497,46 @@ mod tests {
         assert_eq!(dec.backend_kind(), CodecBackendKind::OpenH264Software);
         assert_eq!(dims, Some((320, 180)));
         assert_eq!(out.len(), 320 * 180 * 4);
+    }
+
+    #[test]
+    fn hevc_param_set_validation_and_fallback_switches_codec_to_h264() {
+        let valid_hevc = [
+            0, 0, 0, 1, 0x40, 0x01, 0xaa,
+            0, 0, 0, 1, 0x42, 0x01, 0xbb,
+            0, 0, 0, 1, 0x44, 0x01, 0xcc,
+            0, 0, 0, 1, 0x26, 0x01, 0xdd,
+        ];
+        assert!(has_valid_hevc_idr_with_param_sets(&valid_hevc));
+        assert!(!has_valid_hevc_idr_with_param_sets(&valid_hevc[7..]));
+
+        struct FailingHevcEncoder;
+        impl VideoEncoderBackend for FailingHevcEncoder {
+            fn backend_kind(&self) -> CodecBackendKind { CodecBackendKind::MacosVideoToolbox }
+            fn codec_kind(&self) -> VideoCodecKind { VideoCodecKind::Hevc }
+            fn reconfigure(&mut self, _: u32, _: u8) -> Result<()> { Ok(()) }
+            fn set_max_width(&mut self, _: usize) -> bool { false }
+            fn force_keyframe(&mut self) {}
+            fn encode_rgba_if_changed(&mut self, _: &[u8], _: usize, _: usize, _: bool) -> Result<Option<H264EncodedPacket>> {
+                Err(anyhow!("simulated hevc hw failure"))
+            }
+            fn encode_still_refinement_if_due(&mut self, _: &[u8], _: usize, _: usize, _: Instant) -> Result<Option<H264EncodedPacket>> {
+                Ok(None)
+            }
+        }
+
+        let mut enc = AutoFallbackEncoder::new(
+            Box::new(FailingHevcEncoder),
+            320,
+            1500,
+            30,
+            ColorSpace::Bt709Full,
+        );
+        assert_eq!(enc.codec_kind(), VideoCodecKind::Hevc);
+        let rgba = synthetic_rgba(320, 180, 51);
+        let pkt = enc.encode_rgba_if_changed(&rgba, 320, 180, true).expect("fallback").expect("pkt");
+        assert_eq!(enc.backend_kind(), CodecBackendKind::OpenH264Software);
+        assert_eq!(enc.codec_kind(), VideoCodecKind::H264);
+        assert!(has_valid_idr_with_param_sets(&pkt.data));
     }
 }

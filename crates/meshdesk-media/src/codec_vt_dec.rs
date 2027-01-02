@@ -1,16 +1,19 @@
-//! macOS VideoToolbox 硬件加速 H.264 解码器（`VTDecompressionSession`）。
+//! macOS VideoToolbox 硬件加速 H.264 / HEVC 解码器（`VTDecompressionSession`）。
 //!
 //! 同步零重排解码输出 `32BGRA` 并原地反交错写入 `out_rgba` 复用缓冲池，零每帧堆分配；
-//! 自动解析 Annex-B SPS/PPS 变化重建解码会话。
+//! 自动解析 Annex-B H.264 (SPS/PPS) 与 HEVC (VPS/SPS/PPS) 参数集变化重建解码会话。
 
 use std::ffi::c_void;
 
 use anyhow::{Result, anyhow, bail};
+use meshdesk_proto::VideoCodecKind;
 
 use crate::codec_backend::{CodecBackendKind, VideoDecoderBackend};
 use crate::codec_vt_ffi::*;
 use crate::convert::ColorSpace;
-use crate::h264_nal::{annex_b_to_avcc_into, extract_sps_pps};
+use crate::h264_nal::{
+    annex_b_to_avcc_into, extract_hevc_vps_sps_pps, extract_sps_pps, hevc_annex_b_to_hvcc_into,
+};
 
 /// 将 `CVPixelBuffer`（`32BGRA`，带行步长 `src_stride`）按行 B↔R 互换写入紧密排列的 RGBA8 缓冲。
 fn copy_bgra_strided_to_rgba(
@@ -82,10 +85,12 @@ unsafe extern "C" fn vt_decode_callback(
     }
 }
 
-/// macOS VideoToolbox 硬件 H.264 解码器。
+/// macOS VideoToolbox 硬件 H.264 / HEVC 解码器。
 pub struct VtH264Decoder {
+    codec: VideoCodecKind,
     session: *mut c_void,
     format_desc: *const c_void,
+    last_vps: Vec<u8>,
     last_sps: Vec<u8>,
     last_pps: Vec<u8>,
     avcc_scratch: Vec<u8>,
@@ -96,9 +101,15 @@ unsafe impl Send for VtH264Decoder {}
 
 impl VtH264Decoder {
     pub fn new() -> Result<Self> {
+        Self::with_codec(VideoCodecKind::H264)
+    }
+
+    pub fn with_codec(codec: VideoCodecKind) -> Result<Self> {
         Ok(Self {
+            codec,
             session: std::ptr::null_mut(),
             format_desc: std::ptr::null(),
+            last_vps: Vec::new(),
             last_sps: Vec::new(),
             last_pps: Vec::new(),
             avcc_scratch: Vec::new(),
@@ -121,36 +132,39 @@ impl VtH264Decoder {
         }
     }
 
-    fn rebuild_session(&mut self, sps: &[u8], pps: &[u8]) -> Result<()> {
+    fn rebuild_session(&mut self, vps: Option<&[u8]>, sps: &[u8], pps: &[u8]) -> Result<()> {
         self.destroy_session();
-        let ptrs = [sps.as_ptr(), pps.as_ptr()];
-        let sizes = [sps.len(), pps.len()];
         let mut fmt: *const c_void = std::ptr::null();
-        // SAFETY: 从 SPS/PPS 构建 CMVideoFormatDescription。
-        let fmt_st = unsafe {
-            CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                std::ptr::null(),
-                2,
-                ptrs.as_ptr(),
-                sizes.as_ptr(),
-                4,
-                &raw mut fmt,
-            )
+        let fmt_st = if self.codec == VideoCodecKind::Hevc {
+            let vps_bytes = vps.ok_or_else(|| anyhow!("HEVC format description missing VPS"))?;
+            let ptrs = [vps_bytes.as_ptr(), sps.as_ptr(), pps.as_ptr()];
+            let sizes = [vps_bytes.len(), sps.len(), pps.len()];
+            // SAFETY: 从 VPS/SPS/PPS 构建 HEVC CMVideoFormatDescription。
+            unsafe {
+                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    std::ptr::null(), 3, ptrs.as_ptr(), sizes.as_ptr(), 4, std::ptr::null(), &raw mut fmt,
+                )
+            }
+        } else {
+            let ptrs = [sps.as_ptr(), pps.as_ptr()];
+            let sizes = [sps.len(), pps.len()];
+            // SAFETY: 从 SPS/PPS 构建 H.264 CMVideoFormatDescription。
+            unsafe {
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    std::ptr::null(), 2, ptrs.as_ptr(), sizes.as_ptr(), 4, &raw mut fmt,
+                )
+            }
         };
         if fmt_st != 0 || fmt.is_null() {
-            bail!("CMVideoFormatDescriptionCreateFromH264ParameterSets failed (osstatus={fmt_st})");
+            bail!("CMVideoFormatDescriptionCreate({:?}) failed (osstatus={fmt_st})", self.codec);
         }
 
         let dec_spec = unsafe {
-            cf_dict(
-                &[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder],
-                &[kCFBooleanTrue],
-            )
+            cf_dict(&[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder], &[kCFBooleanTrue])
         };
         let bgra_num = cf_number_i32(K_CV_PIXEL_FORMAT_32BGRA as i32)
             .ok_or_else(|| anyhow!("cf_number bgra failed"))?;
-        let dst_attrs =
-            unsafe { cf_dict(&[kCVPixelBufferPixelFormatTypeKey], &[bgra_num.as_ptr()]) };
+        let dst_attrs = unsafe { cf_dict(&[kCVPixelBufferPixelFormatTypeKey], &[bgra_num.as_ptr()]) };
         let cb_rec = VTDecompressionOutputCallbackRecord {
             decompression_output_callback: Some(vt_decode_callback),
             decompression_output_ref_con: std::ptr::null_mut(),
@@ -159,20 +173,22 @@ impl VtH264Decoder {
         let mut session: *mut c_void = std::ptr::null_mut();
         let st = unsafe {
             VTDecompressionSessionCreate(
-                std::ptr::null(),
-                fmt,
+                std::ptr::null(), fmt,
                 dec_spec.as_ref().map_or(std::ptr::null(), CfGuard::as_ptr),
                 dst_attrs.as_ref().map_or(std::ptr::null(), CfGuard::as_ptr),
-                &raw const cb_rec,
-                &raw mut session,
+                &raw const cb_rec, &raw mut session,
             )
         };
         if st != 0 || session.is_null() {
             unsafe { CFRelease(fmt) };
-            bail!("VTDecompressionSessionCreate failed (osstatus={st})");
+            bail!("VTDecompressionSessionCreate({:?}) failed (osstatus={st})", self.codec);
         }
         self.format_desc = fmt;
         self.session = session;
+        self.last_vps.clear();
+        if let Some(v) = vps {
+            self.last_vps.extend_from_slice(v);
+        }
         self.last_sps.clear();
         self.last_sps.extend_from_slice(sps);
         self.last_pps.clear();
@@ -192,6 +208,10 @@ impl VideoDecoderBackend for VtH264Decoder {
         CodecBackendKind::MacosVideoToolbox
     }
 
+    fn codec_kind(&self) -> VideoCodecKind {
+        self.codec
+    }
+
     fn decode_to_rgba_reuse(
         &mut self,
         frame_id: u64,
@@ -199,17 +219,31 @@ impl VideoDecoderBackend for VtH264Decoder {
         _color_space: ColorSpace,
         out_rgba: &mut Vec<u8>,
     ) -> Result<Option<(usize, usize)>> {
-        if let (Some(sps), Some(pps)) = extract_sps_pps(annex_b)
+        if self.codec == VideoCodecKind::Hevc {
+            if let (Some(vps), Some(sps), Some(pps)) = extract_hevc_vps_sps_pps(annex_b)
+                && (self.session.is_null()
+                    || self.last_vps.as_slice() != vps
+                    || self.last_sps.as_slice() != sps
+                    || self.last_pps.as_slice() != pps)
+            {
+                self.rebuild_session(Some(vps), sps, pps)?;
+            }
+        } else if let (Some(sps), Some(pps)) = extract_sps_pps(annex_b)
             && (self.session.is_null()
                 || self.last_sps.as_slice() != sps
                 || self.last_pps.as_slice() != pps)
         {
-            self.rebuild_session(sps, pps)?;
+            self.rebuild_session(None, sps, pps)?;
         }
         if self.session.is_null() || self.format_desc.is_null() {
             return Ok(None);
         }
-        if annex_b_to_avcc_into(annex_b, &mut self.avcc_scratch) == 0 {
+        let converted = if self.codec == VideoCodecKind::Hevc {
+            hevc_annex_b_to_hvcc_into(annex_b, &mut self.avcc_scratch)
+        } else {
+            annex_b_to_avcc_into(annex_b, &mut self.avcc_scratch)
+        };
+        if converted == 0 {
             return Ok(None);
         }
 

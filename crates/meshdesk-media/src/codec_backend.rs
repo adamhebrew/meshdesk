@@ -7,7 +7,8 @@
 
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use meshdesk_proto::VideoCodecKind;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use tracing::warn;
 
@@ -128,32 +129,27 @@ impl CodecBackendCapabilities {
     }
 }
 
-/// 按指定偏好探测当前平台首选可用后端。
+/// 按指定偏好探测当前平台首选可用后端（含 HEVC 硬编真实探测）。
 pub fn detect_preferred_backend_for(pref: CodecBackendPreference) -> CodecBackendCapabilities {
     #[cfg(target_os = "macos")]
     if pref != CodecBackendPreference::SoftwareOnly
         && crate::codec_vt_enc::VtH264Encoder::with_settings(64, 1000, 30).is_ok()
     {
+        let supports_hevc_hw = crate::codec_vt_enc::VtH264Encoder::with_codec(VideoCodecKind::Hevc, 64, 1000, 30).is_ok();
         return CodecBackendCapabilities {
-            kind: CodecBackendKind::MacosVideoToolbox,
-            hardware_accelerated: true,
-            supports_bt709_full: true,
-            supports_dynamic_bitrate: true,
-            supports_hevc_hw: false,
+            kind: CodecBackendKind::MacosVideoToolbox, hardware_accelerated: true,
+            supports_bt709_full: true, supports_dynamic_bitrate: true, supports_hevc_hw,
             max_fps: meshdesk_proto::MAX_VIDEO_FPS,
         };
     }
     #[cfg(target_os = "windows")]
     if pref != CodecBackendPreference::SoftwareOnly
-        && crate::codec_mf_enc::MfH264Encoder::with_settings(64, 1000, 30, ColorSpace::Bt709Full)
-            .is_ok()
+        && crate::codec_mf_enc::MfH264Encoder::with_settings(64, 1000, 30, ColorSpace::Bt709Full).is_ok()
     {
+        let supports_hevc_hw = crate::codec_mf_enc::MfH264Encoder::with_codec(VideoCodecKind::Hevc, 64, 1000, 30, ColorSpace::Bt709Full).is_ok();
         return CodecBackendCapabilities {
-            kind: CodecBackendKind::WindowsMediaFoundation,
-            hardware_accelerated: true,
-            supports_bt709_full: true,
-            supports_dynamic_bitrate: true,
-            supports_hevc_hw: false,
+            kind: CodecBackendKind::WindowsMediaFoundation, hardware_accelerated: true,
+            supports_bt709_full: true, supports_dynamic_bitrate: true, supports_hevc_hw,
             max_fps: meshdesk_proto::MAX_VIDEO_FPS,
         };
     }
@@ -173,9 +169,12 @@ pub fn detect_preferred_backend() -> CodecBackendCapabilities {
     detect_preferred_backend_for(CodecBackendPreference::from_env())
 }
 
-/// 统一实时 H.264 编码后端接口。
+/// 统一实时 H.264 / HEVC 编码后端接口。
 pub trait VideoEncoderBackend: Send {
     fn backend_kind(&self) -> CodecBackendKind;
+    fn codec_kind(&self) -> VideoCodecKind {
+        VideoCodecKind::H264
+    }
     fn reconfigure(&mut self, bitrate_kbps: u32, fps: u8) -> Result<()>;
     fn set_max_width(&mut self, max_width: usize) -> bool;
     fn force_keyframe(&mut self);
@@ -195,9 +194,12 @@ pub trait VideoEncoderBackend: Send {
     ) -> Result<Option<H264EncodedPacket>>;
 }
 
-/// 统一实时 H.264 解码后端接口（原地复用 RGBA8 缓冲，避免每帧堆分配）。
+/// 统一实时 H.264 / HEVC 解码后端接口（原地复用 RGBA8 缓冲，避免每帧堆分配）。
 pub trait VideoDecoderBackend: Send {
     fn backend_kind(&self) -> CodecBackendKind;
+    fn codec_kind(&self) -> VideoCodecKind {
+        VideoCodecKind::H264
+    }
     fn decode_to_rgba_reuse(
         &mut self,
         frame_id: u64,
@@ -262,78 +264,56 @@ impl VideoDecoderBackend for H264Decoder {
 }
 
 /// 按当前平台与环境变量偏好创建实时 H.264 编码器（默认硬件优先、运行期异常自动回退软编）。
-pub fn create_video_encoder(
-    max_width: usize,
-    bitrate_kbps: u32,
-    fps: u8,
-    color_space: ColorSpace,
-) -> Result<Box<dyn VideoEncoderBackend>> {
-    create_video_encoder_with_preference(
-        max_width,
-        bitrate_kbps,
-        fps,
-        color_space,
-        CodecBackendPreference::from_env(),
-    )
+pub fn create_video_encoder(max_width: usize, bitrate_kbps: u32, fps: u8, color_space: ColorSpace) -> Result<Box<dyn VideoEncoderBackend>> {
+    create_video_encoder_with_preference(max_width, bitrate_kbps, fps, color_space, CodecBackendPreference::from_env())
 }
 
-pub fn create_video_encoder_with_preference(
+pub fn create_video_encoder_with_preference(max_width: usize, bitrate_kbps: u32, fps: u8, color_space: ColorSpace, pref: CodecBackendPreference) -> Result<Box<dyn VideoEncoderBackend>> {
+    create_video_encoder_for_codec(max_width, bitrate_kbps, fps, color_space, pref, VideoCodecKind::H264)
+}
+
+/// 按协商编解码格式（H.264 / HEVC）与后端偏好创建实时编码器（HEVC 不可用时自动回退 H.264）。
+pub fn create_video_encoder_for_codec(
     max_width: usize,
     bitrate_kbps: u32,
     fps: u8,
     color_space: ColorSpace,
     pref: CodecBackendPreference,
+    codec: VideoCodecKind,
 ) -> Result<Box<dyn VideoEncoderBackend>> {
+    let target = if codec == VideoCodecKind::Hevc { VideoCodecKind::Hevc } else { VideoCodecKind::H264 };
     #[cfg(target_os = "macos")]
     if pref != CodecBackendPreference::SoftwareOnly {
-        match crate::codec_vt_enc::VtH264Encoder::with_settings(max_width, bitrate_kbps, fps) {
+        match crate::codec_vt_enc::VtH264Encoder::with_codec(target, max_width, bitrate_kbps, fps) {
             Ok(vt) if pref == CodecBackendPreference::HardwareOnly => return Ok(Box::new(vt)),
             Ok(vt) => {
-                return Ok(Box::new(AutoFallbackEncoder::new(
-                    Box::new(vt),
-                    max_width,
-                    bitrate_kbps,
-                    fps,
-                    color_space,
-                )));
+                return Ok(Box::new(AutoFallbackEncoder::new(Box::new(vt), max_width, bitrate_kbps, fps, color_space)));
+            }
+            Err(err) if target == VideoCodecKind::Hevc && pref != CodecBackendPreference::HardwareOnly => {
+                warn!(%err, "macOS VideoToolbox HEVC unavailable; falling back to H.264");
+                return create_video_encoder_for_codec(max_width, bitrate_kbps, fps, color_space, pref, VideoCodecKind::H264);
             }
             Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
-            Err(err) => {
-                warn!(%err, "macOS VideoToolbox encoder unavailable; falling back to OpenH264");
-            }
+            Err(err) => warn!(%err, "macOS VideoToolbox encoder unavailable; falling back to OpenH264"),
         }
     }
     #[cfg(target_os = "windows")]
     if pref != CodecBackendPreference::SoftwareOnly {
-        match crate::codec_mf_enc::MfH264Encoder::with_settings(
-            max_width,
-            bitrate_kbps,
-            fps,
-            color_space,
-        ) {
+        match crate::codec_mf_enc::MfH264Encoder::with_codec(target, max_width, bitrate_kbps, fps, color_space) {
             Ok(mf) if pref == CodecBackendPreference::HardwareOnly => return Ok(Box::new(mf)),
             Ok(mf) => {
-                return Ok(Box::new(AutoFallbackEncoder::new(
-                    Box::new(mf),
-                    max_width,
-                    bitrate_kbps,
-                    fps,
-                    color_space,
-                )));
+                return Ok(Box::new(AutoFallbackEncoder::new(Box::new(mf), max_width, bitrate_kbps, fps, color_space)));
+            }
+            Err(err) if target == VideoCodecKind::Hevc && pref != CodecBackendPreference::HardwareOnly => {
+                warn!(%err, "Windows Media Foundation HEVC unavailable; falling back to H.264");
+                return create_video_encoder_for_codec(max_width, bitrate_kbps, fps, color_space, pref, VideoCodecKind::H264);
             }
             Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
-            Err(err) => {
-                warn!(%err, "Windows Media Foundation HW encoder unavailable; falling back to OpenH264");
-            }
+            Err(err) => warn!(%err, "Windows Media Foundation HW encoder unavailable; falling back to OpenH264"),
         }
     }
-    let _ = pref;
-    Ok(Box::new(H264Encoder::with_settings_and_color(
-        max_width,
-        bitrate_kbps,
-        fps,
-        color_space,
-    )?))
+    let _ = (pref, target);
+    Ok(Box::new(H264Encoder::with_settings_and_color(max_width, bitrate_kbps, fps, color_space)?))
 }
 
 /// 按当前平台与环境变量偏好创建实时 H.264 解码器（默认硬件优先、首帧异常自动回退软解）。
@@ -344,29 +324,44 @@ pub fn create_video_decoder() -> Result<Box<dyn VideoDecoderBackend>> {
 pub fn create_video_decoder_with_preference(
     pref: CodecBackendPreference,
 ) -> Result<Box<dyn VideoDecoderBackend>> {
+    create_video_decoder_for_codec(pref, VideoCodecKind::H264)
+}
+
+/// 按实际流编解码格式（H.264 / HEVC）与后端偏好创建实时解码器。
+pub fn create_video_decoder_for_codec(
+    pref: CodecBackendPreference,
+    codec: VideoCodecKind,
+) -> Result<Box<dyn VideoDecoderBackend>> {
     #[cfg(target_os = "macos")]
     if pref != CodecBackendPreference::SoftwareOnly {
-        match crate::codec_vt_dec::VtH264Decoder::new() {
-            Ok(vt) if pref == CodecBackendPreference::HardwareOnly => return Ok(Box::new(vt)),
-            Ok(vt) => return Ok(Box::new(AutoFallbackDecoder::new(Box::new(vt)))),
-            Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
-            Err(err) => {
-                warn!(%err, "macOS VideoToolbox decoder unavailable; falling back to OpenH264");
+        match crate::codec_vt_dec::VtH264Decoder::with_codec(codec) {
+            Ok(vt) if pref == CodecBackendPreference::HardwareOnly || codec != VideoCodecKind::H264 => {
+                return Ok(Box::new(vt));
             }
+            Ok(vt) => return Ok(Box::new(AutoFallbackDecoder::new(Box::new(vt)))),
+            Err(err) if pref == CodecBackendPreference::HardwareOnly || codec != VideoCodecKind::H264 => {
+                return Err(err);
+            }
+            Err(err) => warn!(%err, "macOS VideoToolbox decoder unavailable; falling back to OpenH264"),
         }
     }
     #[cfg(target_os = "windows")]
     if pref != CodecBackendPreference::SoftwareOnly {
-        match crate::codec_mf_dec::MfH264Decoder::new() {
-            Ok(mf) if pref == CodecBackendPreference::HardwareOnly => return Ok(Box::new(mf)),
-            Ok(mf) => return Ok(Box::new(AutoFallbackDecoder::new(Box::new(mf)))),
-            Err(err) if pref == CodecBackendPreference::HardwareOnly => return Err(err),
-            Err(err) => {
-                warn!(%err, "Windows Media Foundation HW decoder unavailable; falling back to OpenH264");
+        match crate::codec_mf_dec::MfH264Decoder::with_codec(codec) {
+            Ok(mf) if pref == CodecBackendPreference::HardwareOnly || codec != VideoCodecKind::H264 => {
+                return Ok(Box::new(mf));
             }
+            Ok(mf) => return Ok(Box::new(AutoFallbackDecoder::new(Box::new(mf)))),
+            Err(err) if pref == CodecBackendPreference::HardwareOnly || codec != VideoCodecKind::H264 => {
+                return Err(err);
+            }
+            Err(err) => warn!(%err, "Windows Media Foundation HW decoder unavailable; falling back to OpenH264"),
         }
     }
     let _ = pref;
+    if codec != VideoCodecKind::H264 {
+        bail!("hardware decoder unavailable for codec {}", codec.as_str());
+    }
     Ok(Box::new(H264Decoder::new()?))
 }
 
@@ -541,5 +536,56 @@ mod tests {
                 .decode_to_rgba_reuse(1, &sw_pkt.data, ColorSpace::Bt709Full, &mut mf_out)
                 .expect("mf decode sw stream");
         }
+    }
+
+    #[test]
+    fn hevc_factory_software_mode_falls_back_encoder_and_rejects_sw_hevc_decoder() {
+        let enc = create_video_encoder_for_codec(
+            320,
+            1500,
+            30,
+            ColorSpace::Bt709Full,
+            CodecBackendPreference::SoftwareOnly,
+            VideoCodecKind::Hevc,
+        )
+        .expect("sw fallback encoder");
+        assert_eq!(enc.backend_kind(), CodecBackendKind::OpenH264Software);
+        assert_eq!(enc.codec_kind(), VideoCodecKind::H264);
+
+        let dec = create_video_decoder_for_codec(
+            CodecBackendPreference::SoftwareOnly,
+            VideoCodecKind::Hevc,
+        );
+        assert!(dec.is_err(), "OpenH264 must not be used for HEVC streams");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_hevc_encode_decode_roundtrip() {
+        let Ok(mut enc) = crate::codec_vt_enc::VtH264Encoder::with_codec(
+            VideoCodecKind::Hevc,
+            320,
+            1500,
+            30,
+        ) else {
+            return;
+        };
+        assert_eq!(enc.codec_kind(), VideoCodecKind::Hevc);
+        let mut dec = crate::codec_vt_dec::VtH264Decoder::with_codec(VideoCodecKind::Hevc)
+            .expect("vt hevc dec");
+        assert_eq!(dec.codec_kind(), VideoCodecKind::Hevc);
+        let rgba = synthetic_rgba(320, 180, 91);
+        let pkt = enc
+            .encode_rgba_if_changed(&rgba, 320, 180, true)
+            .expect("vt hevc encode")
+            .expect("vt hevc packet");
+        assert!(pkt.keyframe);
+        assert!(crate::codec_fallback::has_valid_hevc_idr_with_param_sets(&pkt.data));
+        let mut out = Vec::new();
+        let dims = dec
+            .decode_to_rgba_reuse(1, &pkt.data, ColorSpace::Bt709Full, &mut out)
+            .expect("vt hevc decode");
+        assert_eq!(dims, Some((320, 180)));
+        assert_eq!(out.len(), 320 * 180 * 4);
     }
 }

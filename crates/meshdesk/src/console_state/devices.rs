@@ -7,19 +7,23 @@ use meshdesk_transport::resolve_target_addr;
 
 use super::{ConsoleState, DeviceDraft, SaveOutcome};
 
-/// 将任意节点输入（完整 EndpointId、连接凭证 Ticket 或原始文本）归一化为稳定的去重主键。
+/// 将任意节点输入（完整 EndpointId、连接凭证 Ticket 或 `meshdesk:<id>` 前缀）归一化为稳定的去重主键。
 pub fn canonical_peer_key(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Ok(id) = parse_endpoint_id(trimmed) {
+    let normalized = trimmed
+        .strip_prefix("meshdesk:")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if let Ok(id) = parse_endpoint_id(normalized) {
         return id.to_string();
     }
-    if let Ok(addr) = resolve_target_addr(Some(trimmed), None, None) {
+    if let Ok(addr) = resolve_target_addr(Some(normalized), None, None) {
         return addr.id.to_string();
     }
-    trimmed.to_string()
+    normalized.to_string()
 }
 
 fn default_device_label(display_name: &str, canonical_peer: &str) -> String {

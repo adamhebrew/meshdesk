@@ -9,14 +9,15 @@ use iroh::Endpoint;
 use meshdesk_media::abr::{AudioAutoMuteAction, AudioAutoMuteGuard};
 use meshdesk_media::codec::{RecoveryDecision, VideoRecoveryTracker, VideoWatchdog, WatchdogAction};
 use meshdesk_media::codec_backend::{
-    CodecBackendPreference, create_video_decoder_with_preference, detect_preferred_backend_for,
+    CodecBackendPreference, create_video_decoder_for_codec, create_video_decoder_with_preference,
+    detect_preferred_backend_for,
 };
 use meshdesk_media::convert::ColorSpace;
 use meshdesk_media::freshness::FreshnessSlot;
 use meshdesk_proto::{
     ALPN, ALPN_V2, ControlMessage, ControlProtocol, HostDesktopState, InputEvent,
-    MAX_CHAT_BYTES, MAX_CLIPBOARD_BYTES, encode_mouse_move_datagram, read_control_frame,
-    read_video_frame, write_control_frame,
+    MAX_CHAT_BYTES, MAX_CLIPBOARD_BYTES, VideoCodecKind, encode_mouse_move_datagram,
+    read_control_frame, read_video_frame, write_control_frame,
 };
 use meshdesk_transport::path::{ActivePathKind, inspect_active_path};
 use tokio::runtime::Handle as TokioHandle;
@@ -34,6 +35,7 @@ use super::viewport_sync::{DecoderMetrics, unpack_dims};
 struct EncodedPacket {
     frame_id: u64,
     pts_us: u64,
+    codec: VideoCodecKind,
     keyframe: bool,
     bt709_full: bool,
     payload: Bytes,
@@ -92,26 +94,22 @@ pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
             let mut logged_first_decode = false;
 
             while !dec_stop.load(Ordering::Relaxed) {
-                let Some(pkt) = dec_in.wait_take_timeout(Duration::from_millis(120)) else {
-                    continue;
-                };
-                if dec_paused.load(Ordering::Relaxed) {
-                    continue;
+                let Some(pkt) = dec_in.wait_take_timeout(Duration::from_millis(120)) else { continue; };
+                if dec_paused.load(Ordering::Relaxed) { continue; }
+                if pkt.codec != decoder.codec_kind() {
+                    match create_video_decoder_for_codec(codec_pref, pkt.codec) {
+                        Ok(next) => { decoder = next; dec_metrics.set_backend(decoder.backend_kind()); tracker = VideoRecoveryTracker::new(Duration::from_millis(700)); }
+                        Err(err) => { warn!(%err, codec = pkt.codec.as_str(), session = sid.0, "failed to switch decoder codec"); continue; }
+                    }
                 }
                 match tracker.on_frame(pkt.frame_id, pkt.keyframe, Instant::now()) {
                     RecoveryDecision::Decode => dec_metrics.set_awaiting_idr(false),
                     RecoveryDecision::DropAwaitIdr { request_idr } => {
-                        dec_metrics.set_awaiting_idr(true);
-                        dec_metrics.record_drop();
-                        if request_idr {
-                            let _ = dec_prio_tx.try_send(ControlMessage::RequestKeyframe);
-                        }
+                        dec_metrics.set_awaiting_idr(true); dec_metrics.record_drop();
+                        if request_idr { let _ = dec_prio_tx.try_send(ControlMessage::RequestKeyframe); }
                         continue;
                     }
-                    RecoveryDecision::DropStale => {
-                        dec_metrics.record_drop();
-                        continue;
-                    }
+                    RecoveryDecision::DropStale => { dec_metrics.record_drop(); continue; }
                 }
                 let cs = if pkt.bt709_full { ColorSpace::Bt709Full } else { ColorSpace::Bt601Studio };
                 let mut reuse_rgba = dec_pool.acquire(last_byte_len);
@@ -234,7 +232,7 @@ async fn run_quic_session_loop(
                     }
                     if !paused.load(Ordering::Relaxed) {
                         let pkt = EncodedPacket {
-                            frame_id: hdr.frame_id, pts_us: hdr.pts_us,
+                            frame_id: hdr.frame_id, pts_us: hdr.pts_us, codec: VideoCodecKind::from_wire_id(hdr.codec),
                             keyframe: hdr.is_keyframe(), bt709_full: hdr.is_bt709_full(), payload,
                         };
                         if !slot.push_if_newer(pkt, |old, new| new.frame_id > old.frame_id) {

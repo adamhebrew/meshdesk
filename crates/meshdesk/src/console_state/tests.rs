@@ -293,8 +293,9 @@ fn preset_token_precedence_and_target_resolution() {
 #[test]
 fn favorite_toggle_dedups_by_canonical_endpoint_and_syncs_with_persistence() {
     let mut env = TestEnv::new(AppConfig::default());
-    let peer_id = sample_peer_id(55);
-    let ticket = format!("meshdesk:{peer_id}");
+    let pub_id = SecretKey::from_bytes(&[55; 32]).public();
+    let peer_id = pub_id.to_string();
+    let ticket = meshdesk_transport::EndpointTicket::new(iroh::EndpointAddr::new(pub_id)).to_string();
     let short_code = meshdesk_transport::identity::short_node_code(&peer_id);
 
     // 首次连接未保存节点：自动写入最近记录（非收藏）

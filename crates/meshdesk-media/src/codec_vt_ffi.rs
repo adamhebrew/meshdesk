@@ -1,6 +1,6 @@
 //! macOS `VideoToolbox` / `CoreMedia` / `CoreVideo` / `CoreFoundation` 最小原生 FFI 声明。
 //!
-//! 仅声明硬件 H.264 实时编解码所需符号，零第三方 crate 依赖，原生兼容 Intel (`x86_64`) 与
+//! 仅声明硬件 H.264 / HEVC 实时编解码所需符号，零第三方 crate 依赖，原生兼容 Intel (`x86_64`) 与
 //! Apple Silicon (`aarch64-apple-darwin`) 交叉校验。
 
 #![allow(non_upper_case_globals, dead_code)]
@@ -11,6 +11,7 @@ pub const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 pub const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241; // 'BGRA'
 pub const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 0x0000_0001;
 pub const K_CM_VIDEO_CODEC_TYPE_H264: u32 = 0x6176_6331; // 'avc1'
+pub const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = 0x6876_6331; // 'hvc1'
 pub const K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW: u32 = 1;
 pub const K_CM_TIME_FLAGS_VALID: u32 = 1;
 
@@ -142,6 +143,23 @@ unsafe extern "C" {
         parameter_set_count_out: *mut usize,
         nal_unit_header_length_out: *mut i32,
     ) -> i32;
+    pub fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: *const c_void,
+        parameter_set_count: usize,
+        parameter_set_pointers: *const *const u8,
+        parameter_set_sizes: *const usize,
+        nal_unit_header_length: i32,
+        extensions: *const c_void,
+        format_description_out: *mut *const c_void,
+    ) -> i32;
+    pub fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        video_desc: *const c_void,
+        parameter_set_index: usize,
+        parameter_set_pointer_out: *mut *const u8,
+        parameter_set_size_out: *mut usize,
+        parameter_set_count_out: *mut usize,
+        nal_unit_header_length_out: *mut i32,
+    ) -> i32;
     pub fn CMBlockBufferCreateWithMemoryBlock(
         structure_allocator: *const c_void,
         memory_block: *mut c_void,
@@ -191,9 +209,12 @@ unsafe extern "C" {
     pub static kVTCompressionPropertyKey_AllowFrameReordering: *const c_void;
     pub static kVTCompressionPropertyKey_ProfileLevel: *const c_void;
     pub static kVTProfileLevel_H264_Main_AutoLevel: *const c_void;
+    pub static kVTProfileLevel_HEVC_Main_AutoLevel: *const c_void;
     pub static kVTCompressionPropertyKey_AverageBitRate: *const c_void;
     pub static kVTCompressionPropertyKey_ExpectedFrameRate: *const c_void;
     pub static kVTCompressionPropertyKey_MaxKeyFrameInterval: *const c_void;
+    pub static kVTCompressionPropertyKey_MaxFrameDelayCount: *const c_void;
+    pub static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: *const c_void;
     pub static kVTEncodeFrameOptionKey_ForceKeyFrame: *const c_void;
     pub static kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: *const c_void;
     pub static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: *const c_void;

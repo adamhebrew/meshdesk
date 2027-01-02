@@ -1,15 +1,16 @@
-//! Windows Media Foundation 硬件加速 H.264 解码器（`IMFTransform`）。
+//! Windows Media Foundation 硬件加速 H.264 / HEVC 解码器（`IMFTransform`）。
 //!
-//! 接收标准 Annex-B H.264 码流，启用低延迟解码输出 `MFVideoFormat_NV12`，
+//! 接收标准 Annex-B H.264 / HEVC 码流，启用低延迟解码输出 `MFVideoFormat_NV12`，
 //! 自动响应 `MF_E_TRANSFORM_STREAM_CHANGE` 更新协商分辨率与行步长，
 //! 并通过复用缓冲直接转为紧凑 RGBA8（零每帧堆分配）。
 
 use anyhow::{Result, anyhow};
+use meshdesk_proto::VideoCodecKind;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFTransform, MFT_CATEGORY_VIDEO_DECODER,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFVideoFormat_H264,
-    MFVideoFormat_NV12,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
 use windows::core::{Interface, VARIANT};
 
@@ -22,9 +23,10 @@ use crate::codec_mf_util::{
 use crate::convert::ColorSpace;
 use crate::nv12::nv12_to_rgba8_with_color_into;
 
-/// Windows Media Foundation H.264 解码器。
+/// Windows Media Foundation H.264 / HEVC 解码器。
 pub struct MfH264Decoder {
     _runtime: MfRuntimeGuard,
+    codec: VideoCodecKind,
     mft: Option<IMFTransform>,
     is_async: bool,
     provides_samples: bool,
@@ -39,19 +41,28 @@ unsafe impl Send for MfH264Decoder {}
 impl MfH264Decoder {
     /// 创建硬件加速优先的 Media Foundation H.264 解码器（无 GPU 硬解时返回错误供工厂回退 OpenH264）。
     pub fn new() -> Result<Self> {
-        Self::with_mode(true)
+        Self::with_codec(VideoCodecKind::H264)
+    }
+
+    /// 创建指定编码格式（H.264 / HEVC）的 Media Foundation GPU 硬件解码器。
+    pub fn with_codec(codec: VideoCodecKind) -> Result<Self> {
+        Self::with_mode(codec, true)
     }
 
     #[cfg(test)]
     pub(crate) fn new_sw_mft() -> Result<Self> {
-        Self::with_mode(false)
+        Self::with_mode(VideoCodecKind::H264, false)
     }
 
-    fn with_mode(hardware_only: bool) -> Result<Self> {
+    fn with_mode(codec: VideoCodecKind, hardware_only: bool) -> Result<Self> {
         let runtime = MfRuntimeGuard::init()?;
+        let in_subtype = match codec {
+            VideoCodecKind::Hevc => MFVideoFormat_HEVC,
+            _ => MFVideoFormat_H264,
+        };
         let (mft, is_async) = activate_mft(
             MFT_CATEGORY_VIDEO_DECODER,
-            MFVideoFormat_H264,
+            in_subtype,
             MFVideoFormat_NV12,
             hardware_only,
         )?;
@@ -61,11 +72,11 @@ impl MfH264Decoder {
             let _ = unsafe { api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true)) };
         }
 
-        let in_mt = build_video_media_type(MFVideoFormat_H264, 0, 0, 0)?;
-        // SAFETY: 为解码器设置 H.264 输入媒体类型并选择 NV12 输出。
+        let in_mt = build_video_media_type(in_subtype, 0, 0, 0)?;
+        // SAFETY: 为解码器设置压缩输入媒体类型并选择 NV12 输出。
         unsafe {
             mft.SetInputType(0, &in_mt, 0)
-                .map_err(|e| anyhow!("decoder SetInputType(H264): {e}"))?;
+                .map_err(|e| anyhow!("decoder SetInputType({codec:?}): {e}"))?;
         }
         select_output_subtype(&mft, MFVideoFormat_NV12)?;
         let (provides_samples, min_out_bytes) = query_output_stream_alloc(&mft)?;
@@ -81,6 +92,7 @@ impl MfH264Decoder {
 
         Ok(Self {
             _runtime: runtime,
+            codec,
             mft: Some(mft),
             is_async,
             provides_samples,
@@ -116,6 +128,10 @@ impl Drop for MfH264Decoder {
 impl VideoDecoderBackend for MfH264Decoder {
     fn backend_kind(&self) -> CodecBackendKind {
         CodecBackendKind::WindowsMediaFoundation
+    }
+
+    fn codec_kind(&self) -> VideoCodecKind {
+        self.codec
     }
 
     fn decode_to_rgba_reuse(

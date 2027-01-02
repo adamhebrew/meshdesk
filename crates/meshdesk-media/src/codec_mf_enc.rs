@@ -1,19 +1,21 @@
-//! Windows Media Foundation 硬件加速 H.264 编码器（`IMFTransform` + `ICodecAPI`）。
+//! Windows Media Foundation 硬件加速 H.264 / HEVC 编码器（`IMFTransform` + `ICodecAPI`）。
 //!
 //! 优先启用 GPU 硬件 MFT（NVENC / Intel QSV / AMD AMF），通过 `CODECAPI_AVLowLatencyMode` 关闭重排缓冲，
-//! 输入复用 `NV12` 缓冲（零每帧堆分配），输出标准 Annex-B 码流，与 macOS VideoToolbox 及 OpenH264 100% 互通。
+//! 输入复用 `NV12` 缓冲（零每帧堆分配），输出标准 Annex-B 码流，与 macOS VideoToolbox 及 OpenH264 互通。
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
+use meshdesk_proto::VideoCodecKind;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
     ICodecAPI, IMFTransform, MF_MT_AVG_BITRATE, MF_MT_MPEG2_PROFILE, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFVideoFormat_H264,
-    MFVideoFormat_NV12, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, eAVEncCommonRateControlMode_CBR,
+    eAVEncH264VProfile_Main,
 };
 use windows::core::{Interface, VARIANT};
 
@@ -27,16 +29,17 @@ use crate::convert::{
     ColorSpace, ScaleLutCache, compute_target_dims, frame_fingerprint_rgba,
     rgba_to_i420_scaled_with_color_cached_into,
 };
-use crate::h264_nal::{NAL_TYPE_IDR, nal_unit_type, split_annex_b_nals};
+use crate::h264_nal::{NAL_TYPE_IDR, is_hevc_keyframe_annex_b, nal_unit_type, split_annex_b_nals};
 use crate::nv12::i420_to_nv12_into;
 
 const PERIODIC_IDR_INTERVAL_FRAMES: u64 = 180;
 const STILL_REFINE_DELAY: Duration = Duration::from_millis(600);
 const STILL_REFINE_COOLDOWN: Duration = Duration::from_secs(3);
 
-/// Windows Media Foundation H.264 编码器。
+/// Windows Media Foundation H.264 / HEVC 编码器。
 pub struct MfH264Encoder {
     _runtime: MfRuntimeGuard,
+    codec: VideoCodecKind,
     mft: Option<IMFTransform>,
     is_async: bool,
     hardware_only: bool,
@@ -64,55 +67,28 @@ unsafe impl Send for MfH264Encoder {}
 
 impl MfH264Encoder {
     /// 创建硬件加速优先的 Media Foundation H.264 编码器（无 GPU 硬编时返回错误供工厂回退 OpenH264）。
-    pub fn with_settings(
-        max_width: usize,
-        bitrate_kbps: u32,
-        fps: u8,
-        color_space: ColorSpace,
-    ) -> Result<Self> {
-        Self::with_mode(max_width, bitrate_kbps, fps, color_space, true)
+    pub fn with_settings(max_width: usize, bitrate_kbps: u32, fps: u8, color_space: ColorSpace) -> Result<Self> {
+        Self::with_codec(VideoCodecKind::H264, max_width, bitrate_kbps, fps, color_space)
+    }
+
+    /// 创建指定编码格式（H.264 / HEVC）的 Media Foundation GPU 硬件编码器。
+    pub fn with_codec(codec: VideoCodecKind, max_width: usize, bitrate_kbps: u32, fps: u8, color_space: ColorSpace) -> Result<Self> {
+        Self::with_mode(codec, max_width, bitrate_kbps, fps, color_space, true)
     }
 
     #[cfg(test)]
-    pub(crate) fn with_settings_sw_mft(
-        max_width: usize,
-        bitrate_kbps: u32,
-        fps: u8,
-        color_space: ColorSpace,
-    ) -> Result<Self> {
-        Self::with_mode(max_width, bitrate_kbps, fps, color_space, false)
+    pub(crate) fn with_settings_sw_mft(max_width: usize, bitrate_kbps: u32, fps: u8, color_space: ColorSpace) -> Result<Self> {
+        Self::with_mode(VideoCodecKind::H264, max_width, bitrate_kbps, fps, color_space, false)
     }
 
-    fn with_mode(
-        max_width: usize,
-        bitrate_kbps: u32,
-        fps: u8,
-        color_space: ColorSpace,
-        hardware_only: bool,
-    ) -> Result<Self> {
+    fn with_mode(codec: VideoCodecKind, max_width: usize, bitrate_kbps: u32, fps: u8, color_space: ColorSpace, hardware_only: bool) -> Result<Self> {
         let runtime = MfRuntimeGuard::init()?;
         let mut enc = Self {
-            _runtime: runtime,
-            mft: None,
-            is_async: false,
-            hardware_only,
-            provides_samples: false,
-            min_out_bytes: 256 * 1024,
-            max_width,
-            bitrate_kbps,
-            fps,
-            color_space,
-            encoded_dims: None,
-            encoded_frames: 0,
-            last_fingerprint: None,
-            pending_force_idr: true,
-            last_change_at: Instant::now(),
-            last_refine_at: None,
-            still_refined: false,
-            lut_cache: ScaleLutCache::default(),
-            i420_scratch: Vec::new(),
-            nv12_scratch: Vec::new(),
-            annex_b_scratch: Vec::new(),
+            _runtime: runtime, codec, mft: None, is_async: false, hardware_only, provides_samples: false,
+            min_out_bytes: 256 * 1024, max_width, bitrate_kbps, fps, color_space, encoded_dims: None,
+            encoded_frames: 0, last_fingerprint: None, pending_force_idr: true, last_change_at: Instant::now(),
+            last_refine_at: None, still_refined: false, lut_cache: ScaleLutCache::default(),
+            i420_scratch: Vec::new(), nv12_scratch: Vec::new(), annex_b_scratch: Vec::new(),
         };
         // 启动前做一次真实 MFT 激活探测，无硬编环境立刻暴露并回退至 OpenH264
         enc.rebuild_session(64, 64)?;
@@ -133,23 +109,29 @@ impl MfH264Encoder {
 
     fn rebuild_session(&mut self, width: usize, height: usize) -> Result<()> {
         self.destroy_session();
+        let out_subtype = match self.codec {
+            VideoCodecKind::Hevc => MFVideoFormat_HEVC,
+            _ => MFVideoFormat_H264,
+        };
         let (mft, is_async) = activate_mft(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFVideoFormat_NV12,
-            MFVideoFormat_H264,
+            out_subtype,
             self.hardware_only,
         )?;
 
         let fps = u32::from(self.fps.clamp(5, 120));
         let bitrate_bps = self.bitrate_kbps.clamp(400, 100_000) * 1000;
 
-        let out_mt = build_video_media_type(MFVideoFormat_H264, width as u32, height as u32, fps)?;
-        // SAFETY: 设置 H.264 Main Profile 与目标码率，并先设置输出类型再设置输入类型（MF 编码器标准顺序）。
+        let out_mt = build_video_media_type(out_subtype, width as u32, height as u32, fps)?;
+        // SAFETY: 设置目标码率（H.264 显式指定 Main Profile；HEVC 省略 MPEG2_PROFILE 以兼容各厂商驱动）。
         unsafe {
             out_mt.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
-            out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            if self.codec != VideoCodecKind::Hevc {
+                out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            }
             mft.SetOutputType(0, &out_mt, 0)
-                .map_err(|e| anyhow!("encoder SetOutputType(H264): {e}"))?;
+                .map_err(|e| anyhow!("encoder SetOutputType({:?}): {e}", self.codec))?;
         }
 
         let in_mt = build_video_media_type(MFVideoFormat_NV12, width as u32, height as u32, fps)?;
@@ -200,15 +182,7 @@ impl MfH264Encoder {
         }
     }
 
-    fn encode_inner(
-        &mut self,
-        rgba: &[u8],
-        src_w: usize,
-        src_h: usize,
-        dst_w: usize,
-        dst_h: usize,
-        want_idr: bool,
-    ) -> Result<H264EncodedPacket> {
+    fn encode_inner(&mut self, rgba: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize, want_idr: bool) -> Result<H264EncodedPacket> {
         if rgba.len() < src_w.saturating_mul(src_h).saturating_mul(4) {
             bail!("rgba buffer too small for {src_w}x{src_h}");
         }
@@ -216,16 +190,7 @@ impl MfH264Encoder {
             self.rebuild_session(dst_w, dst_h)?;
         }
 
-        rgba_to_i420_scaled_with_color_cached_into(
-            rgba,
-            src_w,
-            src_h,
-            dst_w,
-            dst_h,
-            self.color_space,
-            &mut self.lut_cache,
-            &mut self.i420_scratch,
-        );
+        rgba_to_i420_scaled_with_color_cached_into(rgba, src_w, src_h, dst_w, dst_h, self.color_space, &mut self.lut_cache, &mut self.i420_scratch);
         i420_to_nv12_into(&self.i420_scratch, dst_w, dst_h, &mut self.nv12_scratch);
 
         let fps = i64::from(self.fps.clamp(5, 120));
@@ -281,9 +246,13 @@ impl MfH264Encoder {
             });
         }
 
-        let has_idr_nal = split_annex_b_nals(&self.annex_b_scratch)
-            .iter()
-            .any(|nal| nal_unit_type(nal) == NAL_TYPE_IDR);
+        let has_idr_nal = if self.codec == VideoCodecKind::Hevc {
+            is_hevc_keyframe_annex_b(&self.annex_b_scratch)
+        } else {
+            split_annex_b_nals(&self.annex_b_scratch)
+                .iter()
+                .any(|nal| nal_unit_type(nal) == NAL_TYPE_IDR)
+        };
         self.pending_force_idr = false;
         self.encoded_frames += 1;
         Ok(H264EncodedPacket {
@@ -304,6 +273,10 @@ impl Drop for MfH264Encoder {
 impl VideoEncoderBackend for MfH264Encoder {
     fn backend_kind(&self) -> CodecBackendKind {
         CodecBackendKind::WindowsMediaFoundation
+    }
+
+    fn codec_kind(&self) -> VideoCodecKind {
+        self.codec
     }
 
     fn reconfigure(&mut self, bitrate_kbps: u32, fps: u8) -> Result<()> {

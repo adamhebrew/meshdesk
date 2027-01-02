@@ -131,6 +131,67 @@ pub fn avcc_to_annex_b_into(
     wrote_any
 }
 
+/// H.265 (HEVC) NAL 单元类型常量（取首字节 `(byte >> 1) & 0x3F`）。
+pub const HEVC_NAL_IDR_W_RADL: u8 = 19;
+pub const HEVC_NAL_IDR_N_LP: u8 = 20;
+pub const HEVC_NAL_CRA_NUT: u8 = 21;
+pub const HEVC_NAL_VPS: u8 = 32;
+pub const HEVC_NAL_SPS: u8 = 33;
+pub const HEVC_NAL_PPS: u8 = 34;
+pub const HEVC_NAL_AUD: u8 = 35;
+
+/// 返回 HEVC NAL 单元类型（`(first_byte >> 1) & 0x3F`）。
+#[inline]
+pub fn hevc_nal_unit_type(nal: &[u8]) -> u8 {
+    nal.first().map_or(0, |b| (b >> 1) & 0x3F)
+}
+
+/// 从 HEVC Annex-B 帧中提取最新的 VPS (32)、SPS (33) 与 PPS (34)。
+pub fn extract_hevc_vps_sps_pps(annex_b: &[u8]) -> (Option<&[u8]>, Option<&[u8]>, Option<&[u8]>) {
+    let (mut vps, mut sps, mut pps) = (None, None, None);
+    for nal in split_annex_b_nals(annex_b) {
+        match hevc_nal_unit_type(nal) {
+            HEVC_NAL_VPS => vps = Some(nal),
+            HEVC_NAL_SPS => sps = Some(nal),
+            HEVC_NAL_PPS => pps = Some(nal),
+            _ => {}
+        }
+    }
+    (vps, sps, pps)
+}
+
+/// 判断 HEVC Annex-B 帧是否包含 IDR / CRA 随机访问关键帧。
+pub fn is_hevc_keyframe_annex_b(annex_b: &[u8]) -> bool {
+    split_annex_b_nals(annex_b).iter().any(|nal| {
+        matches!(
+            hevc_nal_unit_type(nal),
+            HEVC_NAL_IDR_W_RADL | HEVC_NAL_IDR_N_LP | HEVC_NAL_CRA_NUT
+        )
+    })
+}
+
+/// 将 HEVC Annex-B 帧中的非参数集 NAL 写入复用缓冲 `out`（HVCC 4 字节大端长度前缀）。
+pub fn hevc_annex_b_to_hvcc_into(annex_b: &[u8], out: &mut Vec<u8>) -> usize {
+    out.clear();
+    let mut count = 0usize;
+    for nal in split_annex_b_nals(annex_b) {
+        let ntype = hevc_nal_unit_type(nal);
+        if matches!(
+            ntype,
+            HEVC_NAL_VPS | HEVC_NAL_SPS | HEVC_NAL_PPS | HEVC_NAL_AUD
+        ) {
+            continue;
+        }
+        let Ok(nlen) = u32::try_from(nal.len()) else {
+            continue;
+        };
+        out.extend_from_slice(&nlen.to_be_bytes());
+        out.extend_from_slice(nal);
+        count += 1;
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +233,29 @@ mod tests {
         let bad = [0x00, 0x00, 0x00, 0x10, 0x65, 0x01];
         let mut out = Vec::new();
         assert!(!avcc_to_annex_b_into(&bad, 4, &[], &mut out));
+    }
+
+    #[test]
+    fn hevc_parameter_set_extraction_and_hvcc_roundtrip() {
+        let vps = [HEVC_NAL_VPS << 1, 0x01, 0xAA];
+        let sps = [HEVC_NAL_SPS << 1, 0x01, 0xBB];
+        let pps = [HEVC_NAL_PPS << 1, 0x01, 0xCC];
+        let idr = [HEVC_NAL_IDR_W_RADL << 1, 0x01, 0x11, 0x22];
+
+        let mut annex_b = Vec::new();
+        for nal in [&vps[..], &sps[..], &pps[..], &idr[..]] {
+            annex_b.extend_from_slice(&[0, 0, 0, 1]);
+            annex_b.extend_from_slice(nal);
+        }
+        let (gv, gs, gp) = extract_hevc_vps_sps_pps(&annex_b);
+        assert_eq!(gv, Some(vps.as_slice()));
+        assert_eq!(gs, Some(sps.as_slice()));
+        assert_eq!(gp, Some(pps.as_slice()));
+        assert!(is_hevc_keyframe_annex_b(&annex_b));
+
+        let mut hvcc = Vec::new();
+        assert_eq!(hevc_annex_b_to_hvcc_into(&annex_b, &mut hvcc), 1);
+        assert_eq!(&hvcc[..4], &(idr.len() as u32).to_be_bytes());
+        assert_eq!(&hvcc[4..], &idr);
     }
 }

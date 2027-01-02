@@ -8,7 +8,7 @@ use meshdesk_media::{
     abr::{AdaptiveController, recommended_bitrate_kbps},
     capture::{CapturedFrame, ScreenCapturer},
     codec_backend::{
-        CodecBackendKind, CodecBackendPreference, create_video_encoder_with_preference,
+        CodecBackendKind, CodecBackendPreference, create_video_encoder_for_codec,
         detect_preferred_backend_for,
     },
     convert::{ColorSpace, compute_target_dims},
@@ -21,9 +21,9 @@ use meshdesk_media::{
     },
 };
 use meshdesk_proto::{
-    CODEC_H264, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_COLOR_BT709_FULL,
-    FLAG_KEYFRAME, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs,
-    RemoteDisplayModeInfo, VideoFrameHeader, negotiate_video_stream,
+    ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_COLOR_BT709_FULL, FLAG_KEYFRAME,
+    HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs, RemoteDisplayModeInfo,
+    VideoCodecKind, VideoFrameHeader, negotiate_video_stream,
 };
 use meshdesk_transport::config::default_data_dir;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
@@ -70,6 +70,7 @@ pub struct InitialStreamLayout {
     pub monitor_count: usize,
     pub max_width: u16,
     pub codec_backend: CodecBackendPreference,
+    pub negotiated_codec: VideoCodecKind,
     pub negotiated_video_caps: u32,
     pub gop_stream_enabled: bool,
     pub max_fps: u8,
@@ -184,9 +185,9 @@ fn emit_stream_info(
     capturer: &ScreenCapturer,
     capture_dims: Option<(u16, u16)>,
     encoder_backend: &AtomicU8,
-    stream_meta: (usize, u8, u32),
+    stream_meta: (usize, u8, u32, u8),
 ) {
-    let (max_width, fps, video_caps) = stream_meta;
+    let (max_width, fps, video_caps, codec_id) = stream_meta;
     let (sw, sh) = capturer.screen_dimensions();
     let (cap_w, cap_h) = capture_dims.unwrap_or_else(|| capturer.physical_dimensions());
     let (ew, eh) = compute_target_dims(cap_w as usize, cap_h as usize, max_width);
@@ -209,7 +210,7 @@ fn emit_stream_info(
         width: ew as u16,
         height: eh as u16,
         fps,
-        codec: "h264".to_string(),
+        codec: VideoCodecKind::from_wire_id(codec_id).as_str().to_string(),
         screen_width: sw,
         screen_height: sh,
         capture_width: cap_w,
@@ -315,6 +316,7 @@ impl VideoPipeline {
             monitor_count,
             max_width: params.max_width,
             codec_backend: params.codec_backend,
+            negotiated_codec: neg.codec,
             negotiated_video_caps: neg.negotiated_caps,
             gop_stream_enabled: neg.gop_stream_enabled,
             max_fps,
@@ -356,8 +358,9 @@ impl VideoPipeline {
         let cur_fps_shared = Arc::new(AtomicU8::new(layout.fps));
         let static_streak_shared = Arc::new(AtomicU32::new(0));
         let active_encoder_backend = Arc::new(AtomicU8::new(CodecBackendKind::OpenH264Software.to_u8()));
+        let active_video_codec = Arc::new(AtomicU8::new(layout.negotiated_codec.wire_id()));
 
-        // 1) 独立采图线程：与 H.264 编码流水线重叠执行，通过容量=1 的 captured_slot 丢旧保新
+        // 1) 独立采图线程：与视频编码流水线重叠执行，通过容量=1 的 captured_slot 丢旧保新
         let cap_stop = Arc::clone(&stop_flag);
         let cap_idr = Arc::clone(&force_idr);
         let cap_wake = Arc::clone(&wake_requested);
@@ -370,6 +373,7 @@ impl VideoPipeline {
         let cap_fps = Arc::clone(&cur_fps_shared);
         let cap_static = Arc::clone(&static_streak_shared);
         let cap_enc_backend = Arc::clone(&active_encoder_backend);
+        let cap_codec = Arc::clone(&active_video_codec);
         let cap_wake_sig = Arc::clone(&capture_wake);
         let cap_exit_sig = exit_signal.clone();
 
@@ -429,7 +433,7 @@ impl VideoPipeline {
                                     &new_cap,
                                     None,
                                     &cap_enc_backend,
-                                    (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
+                                    (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
                                 );
                                 capturer = new_cap;
                                 info!(monitor = cur_mon, bounds = ?cur_bounds, "host wake refreshed capturer");
@@ -489,7 +493,7 @@ impl VideoPipeline {
                                     &new_cap,
                                     Some((cw, ch)),
                                     &cap_enc_backend,
-                                    (mw, cur_fps, layout.negotiated_video_caps),
+                                    (mw, cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
                                 );
                                 cur_mon = new_cap.monitor_index();
                                 cur_bounds = new_cap.monitor_bounds();
@@ -518,7 +522,7 @@ impl VideoPipeline {
                                 &new_cap,
                                 None,
                                 &cap_enc_backend,
-                                (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
+                                (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
                             );
                             capturer = new_cap;
                             cap_idr.store(true, Ordering::Relaxed);
@@ -562,7 +566,7 @@ impl VideoPipeline {
                                     &new_cap,
                                     None,
                                     &cap_enc_backend,
-                                    (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
+                                    (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
                                 );
                                 capturer = new_cap;
                                 cap_idr.store(true, Ordering::Relaxed);
@@ -599,7 +603,7 @@ impl VideoPipeline {
                                         &new_cap,
                                         None,
                                         &cap_enc_backend,
-                                        (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
+                                        (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
                                     );
                                     capturer = new_cap;
                                     cap_idr.store(true, Ordering::Relaxed);
@@ -643,7 +647,7 @@ impl VideoPipeline {
                                         &capturer,
                                         Some(cap_u16),
                                         &cap_enc_backend,
-                                        (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
+                                        (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
                                     );
                                 }
                             } else if last_frame_dims.is_some_and(|prev| prev != dims) {
@@ -664,7 +668,7 @@ impl VideoPipeline {
                                         &new_cap,
                                         Some(cap_u16),
                                         &cap_enc_backend,
-                                        (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
+                                        (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
                                     );
                                     capturer = new_cap;
                                 }
@@ -714,7 +718,7 @@ impl VideoPipeline {
                                             &new_cap,
                                             None,
                                             &cap_enc_backend,
-                                            (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps),
+                                            (cap_max_w.load(Ordering::Relaxed), cur_fps, layout.negotiated_video_caps, cap_codec.load(Ordering::Relaxed)),
                                         );
                                         cur_mon = new_cap.monitor_index();
                                         cur_bounds = new_cap.monitor_bounds();
@@ -761,6 +765,7 @@ impl VideoPipeline {
         let enc_fps = Arc::clone(&cur_fps_shared);
         let enc_static = Arc::clone(&static_streak_shared);
         let enc_backend_shared = Arc::clone(&active_encoder_backend);
+        let enc_codec_shared = Arc::clone(&active_video_codec);
         let enc_exit_sig = exit_signal.clone();
 
         std::thread::Builder::new()
@@ -776,9 +781,9 @@ impl VideoPipeline {
                         hidpi: m.is_hidpi,
                     })
                     .collect();
-                let send_enc_info = |w: u16, h: u16, fps: u8, backend: CodecBackendKind| {
+                let send_enc_info = |w: u16, h: u16, fps: u8, backend: CodecBackendKind, codec: VideoCodecKind| {
                     let _ = enc_ctrl_tx.try_send(ControlMessage::StreamInfo {
-                        width: w, height: h, fps, codec: "h264".to_string(),
+                        width: w, height: h, fps, codec: codec.as_str().to_string(),
                         screen_width: layout.screen_width, screen_height: layout.screen_height,
                         capture_width: layout.capture_width, capture_height: layout.capture_height,
                         monitor_index: layout.monitor_index, monitor_count: layout.monitor_count,
@@ -790,19 +795,21 @@ impl VideoPipeline {
                         video_caps: layout.negotiated_video_caps,
                     });
                 };
-                let mut encoder = match create_video_encoder_with_preference(
-                    layout.max_width as usize, layout.bitrate_kbps, layout.fps, layout.color_space, layout.codec_backend,
+                let mut encoder = match create_video_encoder_for_codec(
+                    layout.max_width as usize, layout.bitrate_kbps, layout.fps, layout.color_space, layout.codec_backend, layout.negotiated_codec,
                 ) {
                     Ok(e) => {
                         let kind = e.backend_kind();
+                        let codec = e.codec_kind();
                         enc_backend_shared.store(kind.to_u8(), Ordering::Relaxed);
-                        info!(backend = kind.as_str(), "initialized host video encoder backend");
-                        send_enc_info(layout.enc_width, layout.enc_height, layout.fps, kind);
+                        enc_codec_shared.store(codec.wire_id(), Ordering::Relaxed);
+                        info!(backend = kind.as_str(), codec = codec.as_str(), "initialized host video encoder backend");
+                        send_enc_info(layout.enc_width, layout.enc_height, layout.fps, kind, codec);
                         e
                     }
                     Err(err) => {
-                        let reason = format!("被控端 H.264 编码器初始化失败：{err}");
-                        error!(%err, "failed to create H.264 encoder");
+                        let reason = format!("被控端视频编码器初始化失败：{err}");
+                        error!(%err, "failed to create video encoder");
                         let _ = enc_ctrl_tx.try_send(ControlMessage::AuthFailed { reason: reason.clone() });
                         enc_stop.store(true, Ordering::Relaxed);
                         enc_exit_sig.notify_fatal(reason);
@@ -814,6 +821,7 @@ impl VideoPipeline {
                 let mut static_streak: u32 = 0;
                 let mut encode_error_streak: u32 = 0;
                 let mut last_reported_backend = encoder.backend_kind();
+                let mut last_reported_codec = encoder.codec_kind();
 
                 while !enc_stop.load(Ordering::Relaxed) {
                     let (do_reconf, do_max_w, target_br, target_fps, target_max_w) = {
@@ -832,7 +840,7 @@ impl VideoPipeline {
                     }
                     if do_reconf {
                         if let Err(err) = encoder.reconfigure(target_br, target_fps) {
-                            warn!(%err, "failed to reconfigure H.264 encoder");
+                            warn!(%err, "failed to reconfigure video encoder");
                         } else {
                             let clamped_fps = target_fps.clamp(5, layout.max_fps);
                             enc_fps.store(clamped_fps, Ordering::Relaxed);
@@ -848,19 +856,22 @@ impl VideoPipeline {
                             static_streak = 0;
                             enc_static.store(0, Ordering::Relaxed);
                             let cur_backend = encoder.backend_kind();
-                            if cur_backend != last_reported_backend {
+                            let cur_codec = encoder.codec_kind();
+                            if cur_backend != last_reported_backend || cur_codec != last_reported_codec {
                                 last_reported_backend = cur_backend;
+                                last_reported_codec = cur_codec;
                                 enc_backend_shared.store(cur_backend.to_u8(), Ordering::Relaxed);
-                                warn!(backend = cur_backend.as_str(), "hop2: encoder backend switched at runtime");
-                                send_enc_info(pkt.width, pkt.height, enc_fps.load(Ordering::Relaxed), cur_backend);
+                                enc_codec_shared.store(cur_codec.wire_id(), Ordering::Relaxed);
+                                warn!(backend = cur_backend.as_str(), codec = cur_codec.as_str(), "hop2: encoder backend/codec switched at runtime");
+                                send_enc_info(pkt.width, pkt.height, enc_fps.load(Ordering::Relaxed), cur_backend, cur_codec);
                             }
                             if frame_id == 1 {
-                                debug!(width = pkt.width, height = pkt.height, bytes = pkt.data.len(), keyframe = pkt.keyframe, backend = cur_backend.as_str(), "hop2: encoded first H.264 frame");
+                                debug!(width = pkt.width, height = pkt.height, bytes = pkt.data.len(), keyframe = pkt.keyframe, backend = cur_backend.as_str(), codec = cur_codec.as_str(), "hop2: encoded first video frame");
                             }
                             let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
                             let header = VideoFrameHeader {
                                 frame_id, pts_us: now_us(), width: pkt.width, height: pkt.height,
-                                codec: CODEC_H264, flags, payload_len: pkt.data.len() as u32,
+                                codec: cur_codec.wire_id(), flags, payload_len: pkt.data.len() as u32,
                             };
                             if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: pkt.data }) {
                                 enc_idr.store(true, Ordering::Relaxed);
@@ -880,7 +891,7 @@ impl VideoPipeline {
                                     let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
                                     let header = VideoFrameHeader {
                                         frame_id, pts_us: now_us(), width: pkt.width, height: pkt.height,
-                                        codec: CODEC_H264, flags, payload_len: pkt.data.len() as u32,
+                                        codec: encoder.codec_kind().wire_id(), flags, payload_len: pkt.data.len() as u32,
                                     };
                                     if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: pkt.data }) {
                                         enc_idr.store(true, Ordering::Relaxed);

@@ -6,10 +6,14 @@
 //! - 切到后台或关闭标签时调用 `clear()` 立即释放 GPU 纹理显存与影子对比缓冲。
 
 use eframe::egui::{self, ColorImage, TextureFilter, TextureHandle, TextureOptions};
+use meshdesk_media::convert::frame_fingerprint_rgba;
 
 use crate::state::session::ViewportScaleMode;
 
 use super::frame_pool::RgbaFrame;
+
+/// 超过 1080p 的高分辨率帧（如 1440p/4K）启用直通上传快路径，避免每帧 33MB 影子缓冲全量扫描与拷贝。
+const HIGH_RES_DIRECT_UPLOAD_PIXELS: usize = 1920 * 1080;
 
 /// 计算两帧等尺寸 RGBA8 缓冲的最小变化包围盒 `[x, y, width, height]`。
 /// 若像素完全一致（或尺寸无效）返回 `None`，调用方可跳过本次 GPU 上传。
@@ -93,6 +97,7 @@ pub struct UploadStats {
 pub struct VideoTexturePresenter {
     texture: Option<TextureHandle>,
     last_frame_id: u64,
+    last_fingerprint: Option<u64>,
     width: usize,
     height: usize,
     last_filter: TextureFilter,
@@ -112,6 +117,7 @@ impl VideoTexturePresenter {
         Self {
             texture: None,
             last_frame_id: 0,
+            last_fingerprint: None,
             width: 0,
             height: 0,
             last_filter: TextureFilter::Linear,
@@ -159,14 +165,31 @@ impl VideoTexturePresenter {
             minification: filter,
             ..TextureOptions::LINEAR
         };
+        let high_res_direct = frame.width.saturating_mul(frame.height) > HIGH_RES_DIRECT_UPLOAD_PIXELS;
+        let fp = high_res_direct.then(|| frame_fingerprint_rgba(curr, frame.width, frame.height));
 
-        // 同尺寸、同采样模式下走脏矩形局部上传；像素零变化则直接跳过 GPU 上传
-        if self.width == frame.width
+        if high_res_direct {
+            if !self.prev_rgba.is_empty() {
+                self.prev_rgba.clear();
+                self.prev_rgba.shrink_to_fit();
+            }
+            if self.width == frame.width
+                && self.height == frame.height
+                && self.last_filter == filter
+                && self.texture.is_some()
+                && self.last_fingerprint == fp
+            {
+                self.last_frame_id = frame.frame_id;
+                self.stats.skipped_static = self.stats.skipped_static.saturating_add(1);
+                return false;
+            }
+        } else if self.width == frame.width
             && self.height == frame.height
             && self.last_filter == filter
             && self.prev_rgba.len() == byte_len
             && let Some(handle) = self.texture.as_mut()
         {
+            // <=1080p 走脏矩形局部上传；像素零变化则直接跳过 GPU 上传
             match compute_dirty_rect_rgba(&self.prev_rgba, curr, frame.width, frame.height) {
                 None => {
                     self.last_frame_id = frame.frame_id;
@@ -208,6 +231,7 @@ impl VideoTexturePresenter {
                         width = frame.width,
                         height = frame.height,
                         frame_id = frame.frame_id,
+                        high_res_direct,
                         "hop6: uploaded first GPU video texture"
                     );
                 }
@@ -215,9 +239,12 @@ impl VideoTexturePresenter {
             }
         }
 
-        self.prev_rgba.clear();
-        self.prev_rgba.extend_from_slice(curr);
+        if !high_res_direct {
+            self.prev_rgba.clear();
+            self.prev_rgba.extend_from_slice(curr);
+        }
         self.last_frame_id = frame.frame_id;
+        self.last_fingerprint = fp;
         self.width = frame.width;
         self.height = frame.height;
         self.last_filter = filter;
@@ -229,6 +256,7 @@ impl VideoTexturePresenter {
     pub fn clear(&mut self) {
         self.texture = None;
         self.last_frame_id = 0;
+        self.last_fingerprint = None;
         self.width = 0;
         self.height = 0;
         self.prev_rgba.clear();
@@ -236,5 +264,53 @@ impl VideoTexturePresenter {
         self.sub_rgba_scratch.clear();
         self.sub_rgba_scratch.shrink_to_fit();
         self.stats = UploadStats::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_res_fast_path_skips_shadow_copy_and_dedups_static_frames() {
+        let ctx = egui::Context::default();
+        let mut presenter = VideoTexturePresenter::new();
+        let (w, h) = (2560, 1440);
+        let mut rgba = vec![128u8; w * h * 4];
+
+        let frame1 = RgbaFrame {
+            frame_id: 1,
+            pts_us: 1000,
+            width: w,
+            height: h,
+            rgba: rgba.clone(),
+        };
+        assert!(presenter.present_if_newer(&ctx, "test-4k", &frame1, ViewportScaleMode::Adaptive));
+        assert!(presenter.prev_rgba.is_empty(), "high-res fast path must not keep shadow buffer");
+        assert_eq!(presenter.upload_stats().full_uploads, 1);
+
+        // 像素完全一致但 frame_id 递增 -> 经 O(1) 指纹跳过上传
+        let frame2 = RgbaFrame {
+            frame_id: 2,
+            pts_us: 2000,
+            width: w,
+            height: h,
+            rgba: rgba.clone(),
+        };
+        assert!(!presenter.present_if_newer(&ctx, "test-4k", &frame2, ViewportScaleMode::Adaptive));
+        assert_eq!(presenter.upload_stats().skipped_static, 1);
+
+        // 修改像素 -> 触发直通上传
+        rgba.fill(64);
+        let frame3 = RgbaFrame {
+            frame_id: 3,
+            pts_us: 3000,
+            width: w,
+            height: h,
+            rgba,
+        };
+        assert!(presenter.present_if_newer(&ctx, "test-4k", &frame3, ViewportScaleMode::Adaptive));
+        assert_eq!(presenter.upload_stats().full_uploads, 2);
+        assert!(presenter.prev_rgba.is_empty());
     }
 }

@@ -15,7 +15,7 @@ use iroh::{
     endpoint::{IdleTimeout, QuicTransportConfig, presets},
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
-use iroh_tickets::endpoint::EndpointTicket;
+pub use iroh_tickets::endpoint::EndpointTicket;
 
 /// NAT 保活探测周期（15 秒）：防止家用/企业路由器在静止画面期间回收 UDP NAT 映射。
 pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
