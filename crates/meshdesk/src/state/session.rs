@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use meshdesk_proto::CursorShapeKind;
+use meshdesk_proto::{ChromaMode, CursorShapeKind};
 
 /// 单进程多标签会话唯一标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -150,6 +150,7 @@ pub struct RemoteSessionState {
     pub muted: bool,
     pub clipboard_sync: bool,
     pub quality: QualityPreset,
+    pub chroma_mode: ChromaMode,
     pub scale_mode: ViewportScaleMode,
     pub zoom_pct: u16,
     pub match_host_display: bool,
@@ -179,6 +180,7 @@ impl RemoteSessionState {
             muted: false,
             clipboard_sync: true,
             quality: QualityPreset::Crisp,
+            chroma_mode: ChromaMode::AutoSmart,
             scale_mode: ViewportScaleMode::Adaptive,
             zoom_pct: 100,
             match_host_display: false,

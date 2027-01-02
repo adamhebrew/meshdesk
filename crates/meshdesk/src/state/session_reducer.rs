@@ -47,6 +47,15 @@ impl WorkspaceState {
                     });
                 }
             }
+            UiAction::SetSessionChromaMode(id, mode) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.chroma_mode = mode;
+                    effects.push(StateEffect::SetChromaMode {
+                        session_id: id,
+                        mode,
+                    });
+                }
+            }
             UiAction::SetSessionScaleMode(id, m) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.scale_mode = m;

@@ -24,6 +24,7 @@ pub mod dirty_tiles;
 pub mod display_mode;
 pub mod freshness;
 pub mod h264_nal;
+pub mod i444_sharpen;
 pub mod input;
 pub mod nv12;
 pub mod planar;

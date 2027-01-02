@@ -526,6 +526,7 @@ impl ProtocolHandler for SessionHandler {
                 ControlMessage::SetVirtualDisplay { enabled, width, height, refresh_hz, exclusive } => {
                     if let Some(active) = &pipeline { active.set_virtual_display(enabled, width, height, refresh_hz, exclusive); }
                 }
+                ControlMessage::SetChromaMode { mode } => { if let Some(active) = &pipeline { active.set_chroma_mode(mode); } }
                 ControlMessage::RequestKeyframe => { if let Some(active) = &pipeline { active.request_keyframe(); } }
                 ControlMessage::WakeHost => {
                     info!(%peer_id, "wake & capture refresh requested by client");

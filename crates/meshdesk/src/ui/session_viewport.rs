@@ -332,16 +332,16 @@ fn paint_remote_cursor_overlay(
         image_rect.left() + cursor.x_norm() * image_rect.width(),
         image_rect.top() + cursor.y_norm() * image_rect.height(),
     );
-    let outline = Stroke::new(1.2, Color32::from_rgb(15, 23, 42));
+    let outline = Stroke::new(1.2_f32, Color32::from_rgb(15, 23, 42));
     let head = vec![tip, tip + egui::vec2(0.0, 15.0), tip + egui::vec2(11.0, 10.0)];
     painter.add(egui::Shape::convex_polygon(head, Color32::WHITE, outline));
     painter.line_segment(
         [tip + egui::vec2(4.5, 11.2), tip + egui::vec2(8.5, 16.5)],
-        Stroke::new(2.2, Color32::from_rgb(15, 23, 42)),
+        Stroke::new(2.2_f32, Color32::from_rgb(15, 23, 42)),
     );
     painter.line_segment(
         [tip + egui::vec2(4.5, 11.2), tip + egui::vec2(8.0, 15.8)],
-        Stroke::new(1.2, Color32::WHITE),
+        Stroke::new(1.2_f32, Color32::WHITE),
     );
 }
 

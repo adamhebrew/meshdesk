@@ -14,9 +14,10 @@ use meshdesk_media::codec_backend::{
 };
 use meshdesk_media::convert::ColorSpace;
 use meshdesk_media::freshness::FreshnessSlot;
+use meshdesk_media::i444_sharpen::decode_i444_sharpen_into;
 use meshdesk_proto::{
-    ALPN, ALPN_V2, ControlMessage, ControlProtocol, HostDesktopState, InputEvent,
-    MAX_CHAT_BYTES, MAX_CLIPBOARD_BYTES, VideoCodecKind, encode_mouse_move_datagram,
+    ALPN, ALPN_V2, CODEC_I444_SHARPEN, ControlMessage, ControlProtocol, HostDesktopState,
+    InputEvent, MAX_CHAT_BYTES, MAX_CLIPBOARD_BYTES, VideoCodecKind, encode_mouse_move_datagram,
     read_control_frame, read_video_frame, write_control_frame,
 };
 use meshdesk_transport::path::{ActivePathKind, inspect_active_path};
@@ -33,12 +34,8 @@ use super::manager::{SessionEvent, SessionLaunchParams};
 use super::viewport_sync::{DecoderMetrics, unpack_dims};
 
 struct EncodedPacket {
-    frame_id: u64,
-    pts_us: u64,
-    codec: VideoCodecKind,
-    keyframe: bool,
-    bt709_full: bool,
-    payload: Bytes,
+    frame_id: u64, pts_us: u64, codec: VideoCodecKind, is_i444_sharpen: bool,
+    keyframe: bool, bt709_full: bool, payload: Bytes,
 }
 
 pub(super) struct RemoteWorkerConfig {
@@ -96,6 +93,14 @@ pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
             while !dec_stop.load(Ordering::Relaxed) {
                 let Some(pkt) = dec_in.wait_take_timeout(Duration::from_millis(120)) else { continue; };
                 if dec_paused.load(Ordering::Relaxed) { continue; }
+                if pkt.is_i444_sharpen {
+                    let (mut reuse_buf, dec_t0) = (dec_pool.acquire(last_byte_len), Instant::now());
+                    match decode_i444_sharpen_into(&pkt.payload, &mut reuse_buf) {
+                        Ok(layout) => { dec_metrics.record_decoded(layout.width, layout.height, dec_t0.elapsed()); last_byte_len = reuse_buf.len(); if let Some(d) = dec_out.push_returning_evicted(VideoFrame { frame_id: pkt.frame_id, pts_us: pkt.pts_us, payload: FramePayload::Planar(layout), data: reuse_buf }) { dec_pool.release(d.data); } (dec_repaint)(); }
+                        Err(err) => { dec_pool.release(reuse_buf); warn!(%err, session = sid.0, frame_id = pkt.frame_id, "hop5: i444 sharpen decode error"); }
+                    }
+                    continue;
+                }
                 if pkt.codec != decoder.codec_kind() {
                     match create_video_decoder_for_codec(codec_pref, pkt.codec) {
                         Ok(next) => { decoder = next; dec_metrics.set_backend(decoder.backend_kind()); tracker = VideoRecoveryTracker::new(Duration::from_millis(700)); }
@@ -186,7 +191,8 @@ async fn run_quic_session_loop(
     };
 
     let client_video_caps = detect_preferred_backend_for(CodecBackendPreference::resolve(cfg.params.codec_backend.as_deref())).to_video_caps_mask()
-        | meshdesk_proto::VIDEO_CAP_VIRTUAL_DISPLAY_4K | meshdesk_proto::VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY | meshdesk_proto::VIDEO_CAP_CURSOR_LAYER;
+        | meshdesk_proto::VIDEO_CAP_VIRTUAL_DISPLAY_4K | meshdesk_proto::VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY
+        | meshdesk_proto::VIDEO_CAP_CURSOR_LAYER | meshdesk_proto::VIDEO_CAP_CHROMA_444;
     let start = ControlMessage::StartStream {
         max_width: cfg.params.max_width, fps: cfg.params.fps, bitrate_kbps: cfg.params.bitrate_kbps,
         monitor_index: cfg.params.monitor_index, access_token: cfg.params.access_token.clone(),
@@ -231,6 +237,7 @@ async fn run_quic_session_loop(
                     if !paused.load(Ordering::Relaxed) {
                         let pkt = EncodedPacket {
                             frame_id: hdr.frame_id, pts_us: hdr.pts_us, codec: VideoCodecKind::from_wire_id(hdr.codec),
+                            is_i444_sharpen: hdr.codec == CODEC_I444_SHARPEN,
                             keyframe: hdr.is_keyframe(), bt709_full: hdr.is_bt709_full(), payload,
                         };
                         if !slot.push_if_newer(pkt, |old, new| new.frame_id > old.frame_id) {
@@ -268,19 +275,11 @@ async fn run_quic_session_loop(
             }
             res = read_control_frame(protocol, &mut recv) => {
                 match res {
-                    Ok(Some(ControlMessage::StreamInfo {
-                        width, height, fps, screen_width, screen_height,
-                        monitor_index, monitor_count, capture_width, capture_height,
-                        encoder_backend, video_caps, ..
-                    })) => {
-                        telemetry.encode_width = width;
-                        telemetry.encode_height = height;
+                    Ok(Some(ControlMessage::StreamInfo { width, height, fps, screen_width, screen_height, monitor_index, monitor_count, capture_width, capture_height, encoder_backend, video_caps, .. })) => {
+                        telemetry.encode_width = width; telemetry.encode_height = height; telemetry.decoded_fps = fps;
                         telemetry.capture_width = if capture_width > 0 { capture_width } else { screen_width };
                         telemetry.capture_height = if capture_height > 0 { capture_height } else { screen_height };
-                        telemetry.decoded_fps = fps;
-                        telemetry.monitor_index = monitor_index;
-                        telemetry.monitor_count = monitor_count.max(1);
-                        telemetry.host_video_caps = video_caps;
+                        telemetry.monitor_index = monitor_index; telemetry.monitor_count = monitor_count.max(1); telemetry.host_video_caps = video_caps;
                         if !encoder_backend.is_empty() { telemetry.encoder_backend = encoder_backend; }
                         telemetry.decoder_backend = metrics.backend_str().to_string();
                         notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Telemetry { session_id: sid, telemetry: telemetry.clone() });

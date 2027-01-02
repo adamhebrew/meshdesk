@@ -247,4 +247,19 @@ fn chat_unread_counter_and_incoming_approval_modal_work() {
     let eff_vdd_restore = ws.apply(UiAction::RestoreSessionHostDisplay(id));
     assert!(!ws.remotes[&id].virtual_display_4k);
     assert_eq!(eff_vdd_restore, vec![StateEffect::RestoreHostDisplay(id)]);
+
+    // 4:4:4 chroma sharpening mode toggle emits SetChromaMode
+    assert_eq!(ws.remotes[&id].chroma_mode, meshdesk_proto::ChromaMode::AutoSmart);
+    let eff_444 = ws.apply(UiAction::SetSessionChromaMode(
+        id,
+        meshdesk_proto::ChromaMode::Always444,
+    ));
+    assert_eq!(ws.remotes[&id].chroma_mode, meshdesk_proto::ChromaMode::Always444);
+    assert_eq!(
+        eff_444,
+        vec![StateEffect::SetChromaMode {
+            session_id: id,
+            mode: meshdesk_proto::ChromaMode::Always444,
+        }]
+    );
 }

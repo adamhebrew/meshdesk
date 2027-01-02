@@ -16,6 +16,7 @@ use meshdesk_media::{
     dirty_tiles::DirtyTileTracker,
     display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
     freshness::FreshnessSlot,
+    i444_sharpen::{DEFAULT_MAX_SHARPEN_BYTES, DEFAULT_STATIC_SHARPEN_DELAY, StaticSharpenScheduler, encode_i444_sharpen_rgba},
     input::MonitorBounds,
     power::{
         DisplayAwakeGuard, attach_thread_to_active_input_desktop, is_input_desktop_accessible,
@@ -27,9 +28,10 @@ use meshdesk_media::{
     },
 };
 use meshdesk_proto::{
-    ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE, FLAG_COLOR_BT709_FULL, FLAG_KEYFRAME,
-    HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE, InputEvent, PlatformOs, RemoteDisplayModeInfo,
-    VIDEO_CAP_CURSOR_LAYER, VideoCodecKind, VideoFrameHeader, negotiate_video_stream,
+    CODEC_I444_SHARPEN, ChromaMode, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE,
+    FLAG_COLOR_BT709_FULL, FLAG_KEYFRAME, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE,
+    InputEvent, PlatformOs, RemoteDisplayModeInfo, VIDEO_CAP_CHROMA_444, VIDEO_CAP_CURSOR_LAYER,
+    VideoCodecKind, VideoFrameHeader, negotiate_video_stream,
 };
 use meshdesk_transport::config::default_data_dir;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
@@ -261,13 +263,8 @@ fn now_us() -> u64 {
 /// 被控端实时视频采图、H.264 编码、ABR 自适应调节与 QUIC 单向流发送管线。
 /// 持有生命周期句柄；`Drop` 时自动置位停止标志以终止采图线程与发送任务。
 pub struct VideoPipeline {
-    stop_flag: Arc<AtomicBool>,
-    force_idr: Arc<AtomicBool>,
-    wake_requested: Arc<AtomicBool>,
-    capture_wake: Arc<CaptureWakeSignal>,
-    abr: AdaptiveController,
-    settings: Arc<Mutex<DynamicStreamSettings>>,
-    capture_dims: Arc<Mutex<(u16, u16)>>,
+    stop_flag: Arc<AtomicBool>, force_idr: Arc<AtomicBool>, wake_requested: Arc<AtomicBool>, chroma_mode: Arc<AtomicU8>,
+    capture_wake: Arc<CaptureWakeSignal>, abr: AdaptiveController, settings: Arc<Mutex<DynamicStreamSettings>>, capture_dims: Arc<Mutex<(u16, u16)>>,
 }
 
 impl VideoPipeline {
@@ -280,7 +277,7 @@ impl VideoPipeline {
         let monitor_count = monitors.len();
         let host_caps = detect_preferred_backend_for(params.codec_backend).to_video_caps_mask()
             | detect_virtual_display_capabilities().to_video_caps_mask()
-            | VIDEO_CAP_CURSOR_LAYER;
+            | VIDEO_CAP_CURSOR_LAYER | VIDEO_CAP_CHROMA_444;
         let init_br_req = if params.bitrate_kbps > 0 {
             params.bitrate_kbps
         } else {
@@ -344,25 +341,14 @@ impl VideoPipeline {
         capture_wake: Arc<CaptureWakeSignal>,
         exit_signal: PipelineExitSignal,
     ) -> Self {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let force_idr = Arc::new(AtomicBool::new(false));
-        let wake_requested = Arc::new(AtomicBool::new(false));
+        let (stop_flag, force_idr, wake_requested) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let chroma_mode = Arc::new(AtomicU8::new(ChromaMode::AutoSmart.to_wire_u8()));
         let active_max_width = Arc::new(AtomicUsize::new(layout.max_width as usize));
         let capture_dims = Arc::new(Mutex::new((layout.capture_width, layout.capture_height)));
         let settings = Arc::new(Mutex::new(DynamicStreamSettings {
-            bitrate_kbps: layout.bitrate_kbps,
-            fps: layout.fps,
-            monitor_index: layout.monitor_index,
-            max_width: layout.max_width as usize,
-            viewport_logical: (0, 0),
-            viewport_scale_x100: 100,
-            request_host_mode_match: false,
-            reconfigure_encoder: false,
-            switch_monitor: false,
-            update_max_width: false,
-            update_host_mode: false,
-            restore_host_mode: false,
-            pending_virtual_display: None,
+            bitrate_kbps: layout.bitrate_kbps, fps: layout.fps, monitor_index: layout.monitor_index, max_width: layout.max_width as usize,
+            viewport_logical: (0, 0), viewport_scale_x100: 100, request_host_mode_match: false, reconfigure_encoder: false,
+            switch_monitor: false, update_max_width: false, update_host_mode: false, restore_host_mode: false, pending_virtual_display: None,
         }));
         let abr = AdaptiveController::new(layout.bitrate_kbps, layout.fps);
         let captured_slot = FreshnessSlot::<CapturedFrame>::shared();
@@ -779,6 +765,7 @@ impl VideoPipeline {
         let enc_static = Arc::clone(&static_streak_shared);
         let enc_backend_shared = Arc::clone(&active_encoder_backend);
         let enc_codec_shared = Arc::clone(&active_video_codec);
+        let enc_chroma = Arc::clone(&chroma_mode);
         let enc_exit_sig = exit_signal.clone();
 
         std::thread::Builder::new()
@@ -834,8 +821,17 @@ impl VideoPipeline {
                 let mut static_streak: u32 = 0;
                 let mut encode_error_streak: u32 = 0;
                 let mut dirty_tracker = DirtyTileTracker::new();
+                let chroma_444_ok = (layout.negotiated_video_caps & VIDEO_CAP_CHROMA_444) != 0;
+                let mut sharpen_sched = StaticSharpenScheduler::new(DEFAULT_STATIC_SHARPEN_DELAY);
+                let mut i444_buf = Vec::new();
                 let mut last_reported_backend = encoder.backend_kind();
                 let mut last_reported_codec = encoder.codec_kind();
+                let mut emit_i444 = |cap: &CapturedFrame, fid: &mut u64| -> bool {
+                    let Some((sw, sh, data)) = encode_i444_sharpen_rgba(&cap.rgba, cap.width, cap.height, enc_max_w.load(Ordering::Relaxed), layout.color_space, DEFAULT_MAX_SHARPEN_BYTES, &mut i444_buf) else { return false; };
+                    let header = VideoFrameHeader { frame_id: *fid, pts_us: now_us(), width: sw, height: sh, codec: CODEC_I444_SHARPEN, flags: FLAG_KEYFRAME | color_flag, payload_len: data.len() as u32 };
+                    if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: data }) { enc_idr.store(true, Ordering::Relaxed); }
+                    enc_notify.notify_one(); *fid += 1; true
+                };
 
                 while !enc_stop.load(Ordering::Relaxed) {
                     let (do_reconf, do_max_w, target_br, target_fps, target_max_w) = {
@@ -863,9 +859,15 @@ impl VideoPipeline {
                     }
 
                     let Some(captured) = enc_in.wait_take_timeout(Duration::from_millis(120)) else { continue; };
+                    let now = Instant::now();
+                    sharpen_sched.set_mode(ChromaMode::from_wire_u8(enc_chroma.load(Ordering::Relaxed)), now);
                     let need_idr = enc_idr.swap(false, Ordering::Relaxed);
                     let dirty = dirty_tracker.inspect_rgba(&captured.rgba, captured.width, captured.height);
-                    let enc_res = if !need_idr && dirty.is_static() {
+                    let is_motion = need_idr || !dirty.is_static();
+                    if is_motion && chroma_444_ok && sharpen_sched.on_motion_frame(now) && emit_i444(&captured, &mut frame_id) {
+                        sharpen_sched.mark_sharpened(); static_streak = 0; enc_static.store(0, Ordering::Relaxed); continue;
+                    }
+                    let enc_res = if !is_motion {
                         Ok(None)
                     } else {
                         encoder.encode_rgba_if_changed(&captured.rgba, captured.width, captured.height, need_idr)
@@ -897,7 +899,8 @@ impl VideoPipeline {
                         Ok(None) => {
                             static_streak = static_streak.saturating_add(1);
                             enc_static.store(static_streak, Ordering::Relaxed);
-                            match encoder.encode_still_refinement_if_due(&captured.rgba, captured.width, captured.height, Instant::now()) {
+                            if chroma_444_ok && sharpen_sched.should_sharpen_still(now) && emit_i444(&captured, &mut frame_id) { continue; }
+                            match encoder.encode_still_refinement_if_due(&captured.rgba, captured.width, captured.height, now) {
                                 Ok(Some(pkt)) if !pkt.data.is_empty() => {
                                     let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;
                                     let header = VideoFrameHeader { frame_id, pts_us: now_us(), width: pkt.width, height: pkt.height, codec: encoder.codec_kind().wire_id(), flags, payload_len: pkt.data.len() as u32 };
@@ -936,15 +939,7 @@ impl VideoPipeline {
             layout.gop_stream_enabled,
         );
 
-        Self {
-            stop_flag,
-            force_idr,
-            wake_requested,
-            capture_wake,
-            abr,
-            settings,
-            capture_dims,
-        }
+        Self { stop_flag, force_idr, wake_requested, chroma_mode, capture_wake, abr, settings, capture_dims }
     }
 
     pub fn on_feedback(&mut self, rtt_ms: f32, decoded_fps: u8, dropped_frames: u64, direct: bool) {
@@ -1014,6 +1009,7 @@ impl VideoPipeline {
         self.force_idr.store(true, Ordering::Relaxed);
         self.capture_wake.notify();
     }
+    pub fn set_chroma_mode(&self, mode: ChromaMode) { self.chroma_mode.store(mode.to_wire_u8(), Ordering::Relaxed); self.capture_wake.notify(); }
 
     pub fn request_keyframe(&self) {
         self.force_idr.store(true, Ordering::Relaxed);

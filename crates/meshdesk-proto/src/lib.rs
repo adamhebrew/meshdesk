@@ -6,8 +6,8 @@ pub use self::v2::{
     read_frame_v2, write_control_frame, write_frame_v2,
 };
 pub use self::video_caps::{
-    CODEC_AV1, CODEC_H264, CODEC_HEVC, CursorShapeKind, DEFAULT_VIDEO_FPS, MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS, MIN_VIDEO_FPS,
-    VIDEO_CAP_AV1, VIDEO_CAP_CURSOR_LAYER, VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY, VIDEO_CAP_GOP_STREAM_V1, VIDEO_CAP_H264, VIDEO_CAP_HEVC,
+    CODEC_AV1, CODEC_H264, CODEC_HEVC, CODEC_I444_SHARPEN, ChromaMode, CursorShapeKind, DEFAULT_VIDEO_FPS, MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS, MIN_VIDEO_FPS,
+    VIDEO_CAP_AV1, VIDEO_CAP_CHROMA_444, VIDEO_CAP_CURSOR_LAYER, VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY, VIDEO_CAP_GOP_STREAM_V1, VIDEO_CAP_H264, VIDEO_CAP_HEVC,
     VIDEO_CAP_HIGH_FPS_120, VIDEO_CAP_VIRTUAL_DISPLAY_4K, VideoCodecKind, VideoNegotiationResult, negotiate_video_stream,
 };
 
@@ -363,6 +363,8 @@ pub enum ControlMessage {
     SetVirtualDisplay { enabled: bool, #[serde(default = "default_vdd_w")] width: u16, #[serde(default = "default_vdd_h")] height: u16, #[serde(default = "default_vdd_hz")] refresh_hz: u16, #[serde(default = "default_true")] exclusive: bool },
     /// 被控端下发的独立硬件光标位置与形态更新（仅向声明 `VIDEO_CAP_CURSOR_LAYER` 的客户端下发）
     CursorUpdate { x_norm: f32, y_norm: f32, #[serde(default = "default_true")] visible: bool, #[serde(default)] shape: CursorShapeKind },
+    /// 客户端请求动态切换 4:4:4 色度锐化模式（仅对支持 `VIDEO_CAP_CHROMA_444` 的被控端生效）
+    SetChromaMode { #[serde(default)] mode: ChromaMode },
 }
 
 /// 文件传输允许的最大相对目录嵌套深度。

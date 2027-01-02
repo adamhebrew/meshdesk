@@ -343,6 +343,16 @@ fn render_popover(
                             actions.push(UiAction::ToggleSessionVirtualDisplay4k(sid));
                         }
                     });
+                    ui.add_space(6.0);
+                    let host_supports_444 = (session.telemetry.host_video_caps & meshdesk_proto::VIDEO_CAP_CHROMA_444) != 0;
+                    ui.horizontal(|ui| {
+                        ui.label("文字锐化：");
+                        let tip = if host_supports_444 { "智能 4:4:4：运动走硬件 4:2:0，静止 300ms 自动无损补帧消除 4K 小字彩边" } else { "当前被控端版本暂不支持 4:4:4 全色度锐化" };
+                        for mode in [meshdesk_proto::ChromaMode::AutoSmart, meshdesk_proto::ChromaMode::Always444, meshdesk_proto::ChromaMode::Standard420] {
+                            let btn = ui.add_enabled(host_supports_444, egui::Button::new(mode.label_zh()).selected(session.chroma_mode == mode));
+                            if btn.on_hover_text(tip).on_disabled_hover_text(tip).clicked() { actions.push(UiAction::SetSessionChromaMode(sid, mode)); }
+                        }
+                    });
                 }
                 ToolbarPopover::Actions => {
                     ui.label(egui::RichText::new("远端操作与输入").strong());

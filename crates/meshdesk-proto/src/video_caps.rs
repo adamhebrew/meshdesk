@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub const CODEC_H264: u8 = 1;
 pub const CODEC_HEVC: u8 = 2;
 pub const CODEC_AV1: u8 = 3;
+/// 全色度无损 4:4:4 平面锐化帧（`I444` + PackBits RLE，不中断硬件 4:2:0 解码器会话）。
+pub const CODEC_I444_SHARPEN: u8 = 4;
 
 /// 视频帧率与码率边界常量。
 pub const MIN_VIDEO_FPS: u8 = 5;
@@ -27,6 +29,47 @@ pub const VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY: u32 = 1 << 5;
 pub const VIDEO_CAP_GOP_STREAM_V1: u32 = 1 << 6;
 /// 独立硬件光标层能力：被控端通过控制流下发轻量 `CursorUpdate`，主控端零延迟本地渲染。
 pub const VIDEO_CAP_CURSOR_LAYER: u32 = 1 << 7;
+/// 全色度 4:4:4 静止自动锐化与手动 4:4:4 模式能力（消除 4K 小字红蓝彩边模糊）。
+pub const VIDEO_CAP_CHROMA_444: u32 = 1 << 8;
+
+/// 色度子采样与 4:4:4 文字锐化模式（由主控端工具栏动态切换，默认 `AutoSmart`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromaMode {
+    /// 智能混编：运动画面走硬件 4:2:0（60~120fps），静止 300ms 后自动补发 1 帧无损 4:4:4 锐化帧。
+    #[default]
+    AutoSmart,
+    /// 全时 4:4:4：每次画面变更优先发送无损 4:4:4 锐化帧（超预算复杂画面自动回退 4:2:0）。
+    Always444,
+    /// 省流 4:2:0：仅使用硬件/软件 4:2:0 视频流，不发送 4:4:4 锐化帧。
+    Standard420,
+}
+
+impl ChromaMode {
+    pub const fn to_wire_u8(self) -> u8 {
+        match self {
+            Self::AutoSmart => 0,
+            Self::Always444 => 1,
+            Self::Standard420 => 2,
+        }
+    }
+
+    pub const fn from_wire_u8(id: u8) -> Self {
+        match id {
+            1 => Self::Always444,
+            2 => Self::Standard420,
+            _ => Self::AutoSmart,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::AutoSmart => "智能 4:4:4",
+            Self::Always444 => "全时 4:4:4",
+            Self::Standard420 => "省流 4:2:0",
+        }
+    }
+}
 
 /// 独立硬件光标形态枚举（由被控端实时采样并下发至主控端零延迟本地渲染）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -141,6 +184,10 @@ pub struct VideoNegotiationResult {
 impl VideoNegotiationResult {
     pub const fn cursor_layer_enabled(&self) -> bool {
         (self.negotiated_caps & VIDEO_CAP_CURSOR_LAYER) != 0
+    }
+
+    pub const fn chroma_444_enabled(&self) -> bool {
+        (self.negotiated_caps & VIDEO_CAP_CHROMA_444) != 0
     }
 }
 
@@ -271,5 +318,22 @@ mod tests {
             assert_eq!(CursorShapeKind::from_wire_u8(shape.to_wire_u8()), shape);
         }
         assert_eq!(CursorShapeKind::from_wire_u8(255), CursorShapeKind::Default);
+    }
+
+    #[test]
+    fn chroma_mode_roundtrips_wire_u8_and_negotiates_cap() {
+        for mode in [ChromaMode::AutoSmart, ChromaMode::Always444, ChromaMode::Standard420] {
+            assert_eq!(ChromaMode::from_wire_u8(mode.to_wire_u8()), mode);
+        }
+        assert_eq!(ChromaMode::from_wire_u8(99), ChromaMode::AutoSmart);
+        let both = negotiate_video_stream(
+            VIDEO_CAP_H264 | VIDEO_CAP_CHROMA_444,
+            VIDEO_CAP_H264 | VIDEO_CAP_CHROMA_444,
+            60,
+            20_000,
+        );
+        assert!(both.chroma_444_enabled());
+        let legacy = negotiate_video_stream(0, VIDEO_CAP_H264 | VIDEO_CAP_CHROMA_444, 60, 20_000);
+        assert!(!legacy.chroma_444_enabled());
     }
 }

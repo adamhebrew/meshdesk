@@ -300,6 +300,11 @@ impl SessionManager {
                     });
                 }
             }
+            StateEffect::SetChromaMode { session_id, mode } => {
+                if let Some(h) = self.actives.get(session_id) {
+                    let _ = h.prio_tx.try_send(ControlMessage::SetChromaMode { mode: *mode });
+                }
+            }
             StateEffect::SendKeyframeRequest(id) => {
                 if let Some(h) = self.actives.get(id) {
                     let _ = h.prio_tx.try_send(ControlMessage::RequestKeyframe);

@@ -1,5 +1,7 @@
 //! 状态机动作 (`UiAction`) 与副作用指令 (`StateEffect`) 定义。
 
+use meshdesk_proto::ChromaMode;
+
 use super::home::{HomeSubTab, HomeViewMode, IncomingApprovalPrompt, SettingsSection};
 use super::session::{
     QualityPreset, RemoteCursorState, SessionId, SessionTelemetry, ToolbarPopover,
@@ -48,6 +50,7 @@ pub enum UiAction {
     ToggleSessionMute(SessionId),
     ToggleSessionClipboard(SessionId),
     SetSessionQuality(SessionId, QualityPreset),
+    SetSessionChromaMode(SessionId, ChromaMode),
     SetSessionScaleMode(SessionId, ViewportScaleMode),
     SetSessionZoomPct(SessionId, u16),
     ResetSessionViewport(SessionId),
@@ -121,6 +124,10 @@ pub enum StateEffect {
         height: u16,
         refresh_hz: u16,
         exclusive: bool,
+    },
+    SetChromaMode {
+        session_id: SessionId,
+        mode: ChromaMode,
     },
     SendKeyframeRequest(SessionId),
     SendWakeHost(SessionId),

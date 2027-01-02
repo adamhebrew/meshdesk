@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    ControlMessage, CursorShapeKind, InputEvent, KeyCode, MAX_CONTROL_FRAME_LEN, MouseButtonKind,
-    read_frame, write_frame,
+    ChromaMode, ControlMessage, CursorShapeKind, InputEvent, KeyCode, MAX_CONTROL_FRAME_LEN,
+    MouseButtonKind, read_frame, write_frame,
 };
 
 /// 独立版本化二进制控制协议 v2 ALPN。
@@ -76,6 +76,7 @@ const TAG_CLIPBOARD_TEXT: u16 = 0x0034;
 const TAG_SET_VIEWPORT: u16 = 0x0035;
 const TAG_CHAT_TEXT: u16 = 0x0036;
 const TAG_CURSOR_UPDATE: u16 = 0x0037;
+const TAG_SET_CHROMA_MODE: u16 = 0x0038;
 
 /// 协商后的控制流线协议版本（支持 v2 二进制与 v1 JSON 双栈兼容）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,20 +156,10 @@ fn encode_v2_message(msg: &ControlMessage) -> Result<(u8, u16, Vec<u8>)> {
         ControlMessage::RequestKeyframe => Ok((V2_FLAG_BINARY, TAG_REQUEST_KEYFRAME, Vec::new())),
         ControlMessage::WakeHost => Ok((V2_FLAG_BINARY, TAG_WAKE_HOST, Vec::new())),
         ControlMessage::SendSas => Ok((V2_FLAG_BINARY, TAG_SEND_SAS, Vec::new())),
-        ControlMessage::SwitchMonitor { monitor_index } => Ok((
-            V2_FLAG_BINARY,
-            TAG_SWITCH_MONITOR,
-            (*monitor_index as u32).to_be_bytes().to_vec(),
-        )),
-        ControlMessage::RestoreHostDisplay => {
-            Ok((V2_FLAG_BINARY, TAG_RESTORE_HOST_DISPLAY, Vec::new()))
-        }
-        ControlMessage::ClipboardText { text } => {
-            Ok((V2_FLAG_BINARY, TAG_CLIPBOARD_TEXT, text.as_bytes().to_vec()))
-        }
-        ControlMessage::ChatText { text } => {
-            Ok((V2_FLAG_BINARY, TAG_CHAT_TEXT, text.as_bytes().to_vec()))
-        }
+        ControlMessage::SwitchMonitor { monitor_index } => Ok((V2_FLAG_BINARY, TAG_SWITCH_MONITOR, (*monitor_index as u32).to_be_bytes().to_vec())),
+        ControlMessage::RestoreHostDisplay => Ok((V2_FLAG_BINARY, TAG_RESTORE_HOST_DISPLAY, Vec::new())),
+        ControlMessage::ClipboardText { text } => Ok((V2_FLAG_BINARY, TAG_CLIPBOARD_TEXT, text.as_bytes().to_vec())),
+        ControlMessage::ChatText { text } => Ok((V2_FLAG_BINARY, TAG_CHAT_TEXT, text.as_bytes().to_vec())),
         ControlMessage::CursorUpdate { x_norm, y_norm, visible, shape } => {
             let mut buf = Vec::with_capacity(10);
             let (x, y) = (if x_norm.is_finite() { x_norm.clamp(0.0, 1.0) } else { 0.0 }, if y_norm.is_finite() { y_norm.clamp(0.0, 1.0) } else { 0.0 });
@@ -176,6 +167,7 @@ fn encode_v2_message(msg: &ControlMessage) -> Result<(u8, u16, Vec<u8>)> {
             buf.push(u8::from(*visible)); buf.push(shape.to_wire_u8());
             Ok((V2_FLAG_BINARY, TAG_CURSOR_UPDATE, buf))
         }
+        ControlMessage::SetChromaMode { mode } => Ok((V2_FLAG_BINARY, TAG_SET_CHROMA_MODE, vec![mode.to_wire_u8()])),
         ControlMessage::SetViewport {
             logical_width,
             logical_height,
@@ -285,6 +277,7 @@ fn decode_v2_payload(version: u8, flags: u8, tag: u16, payload: &[u8]) -> Result
                 visible: payload[8] != 0, shape: CursorShapeKind::from_wire_u8(payload[9]),
             }
         }
+        TAG_SET_CHROMA_MODE if !payload.is_empty() => ControlMessage::SetChromaMode { mode: ChromaMode::from_wire_u8(payload[0]) },
         TAG_SET_VIEWPORT if payload.len() >= 9 => ControlMessage::SetViewport {
             logical_width: u16::from_be_bytes(payload[0..2].try_into().unwrap()),
             logical_height: u16::from_be_bytes(payload[2..4].try_into().unwrap()),
@@ -518,6 +511,18 @@ mod tests {
                 assert!(visible);
                 assert_eq!(shape, CursorShapeKind::Text);
             }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_set_chroma_mode_binary_roundtrip_is_11_bytes() {
+        let mut wire = Vec::new();
+        write_frame_v2(&mut wire, &ControlMessage::SetChromaMode { mode: ChromaMode::Always444 }).await.unwrap();
+        assert_eq!(wire.len(), 11);
+        let mut cursor = wire.as_slice();
+        match read_control_frame(ControlProtocol::V2Binary, &mut cursor).await.unwrap() {
+            Some(ControlMessage::SetChromaMode { mode }) => assert_eq!(mode, ChromaMode::Always444),
             other => panic!("unexpected: {other:?}"),
         }
     }
