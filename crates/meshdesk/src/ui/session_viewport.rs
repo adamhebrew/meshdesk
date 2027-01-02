@@ -109,7 +109,7 @@ pub fn render_session_viewport(
     );
     let needs_scroll = draw_size.x > avail.x + 0.5 || draw_size.y > avail.y + 0.5;
 
-    let paint_and_input = |ui: &mut egui::Ui, image_rect: egui::Rect, response: &egui::Response| {
+    let mut paint_and_input = |ui: &mut egui::Ui, image_rect: egui::Rect, response: &egui::Response| {
         ui.painter().image(
             tex_id,
             image_rect,

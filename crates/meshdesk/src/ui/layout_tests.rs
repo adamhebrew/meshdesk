@@ -54,6 +54,7 @@ fn home_connect_bar_speed_button_never_overflows_or_overlaps() {
                         local_peer_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                         local_ticket: "ticket-sample",
                         host_enabled: true,
+                        host_unattended_access: true,
                         access_token: "ABCD-EFGH-IJKL-MNOP-QRST-UVWX",
                         reveal_token: true,
                         allowlist_count: 1,

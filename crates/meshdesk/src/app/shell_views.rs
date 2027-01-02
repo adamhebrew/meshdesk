@@ -28,19 +28,19 @@ impl MeshDeskShell {
     /// 记录已连接远端节点到最近设备列表（按规范 EndpointId 去重）。
     pub(super) fn record_connected_peer(&mut self, raw_target: &str, canonical_id: Option<&str>) {
         let key = canonical_id.unwrap_or(raw_target);
-        let fallback_name = (raw_target.trim() != key).then_some(raw_target.trim());
+        let fallback_name = if raw_target.trim() != key { raw_target.trim() } else { "" };
         self.console.touch_or_record_connected_device(key, fallback_name);
     }
 
     /// 在活跃远控会话中一键切换收藏状态并实时同步首页与持久化配置。
     pub(super) fn handle_toggle_device_favorite(&mut self, peer_id: &str, display_name: &str) {
-        let fallback = (!display_name.trim().is_empty()).then_some(display_name.trim());
-        match self.console.toggle_favorite_for_peer(peer_id, fallback) {
-            Ok((pinned, name)) => {
+        match self.console.toggle_favorite_for_peer(peer_id, display_name) {
+            Ok((pinned, _)) => {
+                let label = if display_name.trim().is_empty() { peer_id } else { display_name.trim() };
                 let message = if pinned {
-                    format!("已收藏设备「{name}」到首页常用列表")
+                    format!("已收藏设备「{label}」到首页常用列表")
                 } else {
-                    format!("已取消收藏设备「{name}」")
+                    format!("已取消收藏设备「{label}」")
                 };
                 let _ = self.workspace.apply(UiAction::SetNotice { message, is_error: false });
             }

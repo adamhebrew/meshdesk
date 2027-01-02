@@ -298,14 +298,14 @@ fn favorite_toggle_dedups_by_canonical_endpoint_and_syncs_with_persistence() {
     let short_code = meshdesk_transport::identity::short_node_code(&peer_id);
 
     // 首次连接未保存节点：自动写入最近记录（非收藏）
-    env.state.touch_or_record_connected_device(&peer_id, Some("测试主机"));
+    env.state.touch_or_record_connected_device(&peer_id, "测试主机");
     assert_eq!(env.state.devices().len(), 1);
     assert!(!env.state.is_peer_pinned(&peer_id));
 
     // 会话内点击收藏（即使以 ticket 传入，也按规范 EndpointId 去重更新）
-    let (pinned, name) = env.state.toggle_favorite_for_peer(&ticket, Some("测试主机")).unwrap();
+    let (pinned, _) = env.state.toggle_favorite_for_peer(&ticket, "测试主机").unwrap();
     assert!(pinned);
-    assert_eq!(name, "测试主机");
+    assert_eq!(env.state.devices()[0].name, "测试主机");
     assert_eq!(env.state.devices().len(), 1);
     assert!(env.state.is_peer_pinned(&peer_id));
     assert!(env.state.is_peer_pinned(&ticket));
@@ -322,7 +322,7 @@ fn favorite_toggle_dedups_by_canonical_endpoint_and_syncs_with_persistence() {
     assert!(reloaded.devices[0].pinned);
 
     // 再次切换取消收藏
-    let (pinned2, _) = env.state.toggle_favorite_for_peer(&peer_id, None).unwrap();
+    let (pinned2, _) = env.state.toggle_favorite_for_peer(&peer_id, "").unwrap();
     assert!(!pinned2);
     assert!(!env.state.is_peer_pinned(&peer_id));
 }
