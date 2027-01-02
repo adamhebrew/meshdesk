@@ -119,6 +119,9 @@ pub(super) fn spawn_input_injector_thread(
                     }
                 }
             }
+            // 通道关闭（会话断开/重连）时立即显式释放全部已按下修饰键与鼠标键，杜绝被控端卡键
+            injector.release_all();
+            debug!("input injector thread exiting; released all held keys and buttons");
         })
         .ok();
 }

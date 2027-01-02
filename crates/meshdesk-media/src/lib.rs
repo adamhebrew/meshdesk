@@ -32,6 +32,7 @@ pub mod freshness;
 pub mod h264_nal;
 pub mod i444_sharpen;
 pub mod input;
+pub mod input_unicode;
 pub mod nv12;
 pub mod planar;
 pub mod power;

@@ -2,7 +2,7 @@
 //!
 //! - 完整映射 `egui::Key`（字母/数字/功能键/方向键/符号键）与修饰键（`Shift`/`Ctrl`/`Alt`/`Meta`）；
 //! - 支持 `Smart`（macOS Command ↔ 远端 Control 智能映射）与 `Raw` 两种模式；
-//! - 支持 IME Unicode 文本提交（中文/符号直通 `InputEvent::Text`），在聊天框等组件聚焦时自动让出键盘；
+//! - 支持 IME 组合态防泄露（Preedit 期间拦截按键按下，Commit 后直通 `InputEvent::Text`），在聊天框等组件聚焦时自动让出键盘并释放修饰键；
 //! - 追踪拖拽按键与窗口失焦状态，画布外松开鼠标仍下发释放，窗口失焦自动下发 `ReleaseAll` 杜绝卡键。
 
 use eframe::egui::{self, Vec2};
@@ -16,10 +16,13 @@ pub struct ViewportInputTracker {
     buttons_down: [bool; 3],
     mods_down: [bool; 4], // [shift, ctrl, alt, meta]
     was_focused: bool,
+    was_keyboard_active: bool,
+    ime_composing: bool,
 }
 
 impl ViewportInputTracker {
     pub fn reset_if_needed(&mut self, inputs_out: &mut Vec<InputEvent>) {
+        self.ime_composing = false;
         if self.buttons_down.iter().any(|&b| b) || self.mods_down.iter().any(|&m| m) {
             self.buttons_down = [false; 3];
             self.mods_down = [false; 4];
@@ -41,14 +44,20 @@ impl ViewportInputTracker {
         if self.was_focused && !focused {
             self.reset_if_needed(inputs_out);
             self.was_focused = false;
+            self.was_keyboard_active = false;
             return;
         }
         self.was_focused = focused;
 
         self.collect_pointer(ui, rect, pointer_active, inputs_out);
-        if keyboard_active && !ui.ctx().wants_keyboard_input() {
+        let kb_now = keyboard_active && !ui.ctx().wants_keyboard_input();
+        if kb_now {
             self.collect_keyboard(ui, keymap_mode, inputs_out);
+        } else if self.was_keyboard_active {
+            // 聊天框/工具栏输入接管键盘焦点时立即释放远端修饰键，杜绝卡键
+            self.reset_if_needed(inputs_out);
         }
+        self.was_keyboard_active = kb_now;
     }
 
     fn collect_pointer(
@@ -150,22 +159,45 @@ impl ViewportInputTracker {
             }
 
             let shortcut_mod = ctrl_now || i.modifiers.alt || meta_now;
+            let mut ime_committed_this_frame = false;
             for ev in &i.events {
                 match ev {
+                    egui::Event::Ime(ime_ev) => match ime_ev {
+                        egui::ImeEvent::Enabled | egui::ImeEvent::Disabled => {
+                            self.ime_composing = false;
+                        }
+                        egui::ImeEvent::Preedit(preedit) => {
+                            self.ime_composing = !preedit.is_empty();
+                        }
+                        egui::ImeEvent::Commit(text) => {
+                            self.ime_composing = false;
+                            if !shortcut_mod && !text.is_empty() {
+                                ime_committed_this_frame = true;
+                                inputs_out.push(InputEvent::Text { text: text.clone() });
+                            }
+                        }
+                    },
                     egui::Event::Key {
                         key,
                         pressed,
                         ..
                     } => {
-                        if let Some(kc) = map_egui_key(*key) {
+                        if should_forward_key(self.ime_composing, *pressed)
+                            && let Some(kc) = map_egui_key(*key)
+                        {
                             inputs_out.push(InputEvent::Key {
                                 key: kc,
                                 pressed: *pressed,
                             });
                         }
                     }
-                    egui::Event::Text(text) if !shortcut_mod && !text.is_empty() => {
-                        // 仅对非 ASCII（如中文/日文 IME）走 Text 直通，避免与标准英文 Key 事件重复输入
+                    egui::Event::Text(text)
+                        if !shortcut_mod
+                            && !text.is_empty()
+                            && !self.ime_composing
+                            && !ime_committed_this_frame =>
+                    {
+                        // 仅对非 ASCII（如 Emoji/未走 ImeEvent::Commit 的输入法）走 Text 直通，避免与 Key/Commit 重复
                         if !text.is_ascii() {
                             inputs_out.push(InputEvent::Text { text: text.clone() });
                         }
@@ -259,6 +291,11 @@ pub fn map_egui_key(key: egui::Key) -> Option<KeyCode> {
     })
 }
 
+/// IME 组合态期间拦截按键按下（防止拼音字母泄漏到远端），但放行抬起事件杜绝卡键。
+pub fn should_forward_key(ime_composing: bool, pressed: bool) -> bool {
+    !ime_composing || !pressed
+}
+
 /// 合并同一渲染帧内连续的 `MouseMove` 事件，仅保留最新坐标，同时严格保持与按键/滚轮的相对顺序。
 pub fn coalesce_input_events(events: Vec<InputEvent>) -> Vec<InputEvent> {
     let mut out: Vec<InputEvent> = Vec::with_capacity(events.len());
@@ -286,6 +323,33 @@ mod tests {
         assert_eq!(map_egui_key(egui::Key::Escape), Some(KeyCode::Escape));
         assert_eq!(map_egui_key(egui::Key::F12), Some(KeyCode::F(12)));
         assert_eq!(map_egui_key(egui::Key::Slash), Some(KeyCode::Char('/')));
+    }
+
+    #[test]
+    fn ime_composing_blocks_key_down_but_allows_key_up() {
+        assert!(should_forward_key(false, true));
+        assert!(should_forward_key(false, false));
+        assert!(!should_forward_key(true, true));
+        assert!(should_forward_key(true, false));
+    }
+
+    #[test]
+    fn reset_if_needed_emits_release_all_and_clears_ime_state() {
+        let mut tracker = ViewportInputTracker {
+            buttons_down: [false; 3],
+            mods_down: [false, true, false, false],
+            was_focused: true,
+            was_keyboard_active: true,
+            ime_composing: true,
+        };
+        let mut out = Vec::new();
+        tracker.reset_if_needed(&mut out);
+        assert_eq!(out, vec![InputEvent::ReleaseAll]);
+        assert!(!tracker.ime_composing);
+        assert!(tracker.mods_down.iter().all(|&m| !m));
+        // 幂等：再次调用不应重复下发 ReleaseAll
+        tracker.reset_if_needed(&mut out);
+        assert_eq!(out.len(), 1);
     }
 
     #[test]

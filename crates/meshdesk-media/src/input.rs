@@ -1441,11 +1441,7 @@ impl InputInjector {
                 self.inject_physical_hid(hid_code, pressed, fallback)?;
             }
             InputEvent::Text { text } => {
-                if !text.is_empty() && !text.contains('\0') {
-                    self.enigo
-                        .text(&text)
-                        .map_err(|e| anyhow!("text inject failed: {e}"))?;
-                }
+                crate::input_unicode::inject_unicode_text(&mut self.enigo, &text)?;
             }
             InputEvent::ReleaseAll => {
                 self.release_all();
