@@ -332,7 +332,7 @@ fn render_popover(
                     ui.horizontal(|ui| {
                         let vdd_btn = ui.add_enabled(
                             host_supports_vdd,
-                            egui::Button::selectable(session.virtual_display_4k, "4K 独占虚拟屏"),
+                            egui::Button::new("4K 独占虚拟屏").selected(session.virtual_display_4k),
                         );
                         let tip = if host_supports_vdd {
                             "低分辨率物理屏按需启用 4K@60Hz 独占虚拟屏（断连或退出时自动恢复物理屏）"
