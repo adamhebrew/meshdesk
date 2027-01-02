@@ -12,6 +12,7 @@ use tracing::warn;
 use crate::codec::{H264Decoder, H264EncodedPacket, H264Encoder};
 use crate::codec_backend::{CodecBackendKind, VideoDecoderBackend, VideoEncoderBackend};
 use crate::convert::ColorSpace;
+use crate::planar::PlanarFrameLayout;
 use crate::h264_nal::{
     NAL_TYPE_IDR, extract_hevc_vps_sps_pps, extract_sps_pps, is_hevc_keyframe_annex_b,
     nal_unit_type, split_annex_b_nals,
@@ -311,6 +312,68 @@ impl VideoDecoderBackend for AutoFallbackDecoder {
             .as_mut()
             .expect("fallback initialized")
             .decode_to_rgba_with_color_reuse(frame_id, annex_b, color_space, out_rgba)
+    }
+
+    fn decode_to_planar_reuse(
+        &mut self,
+        frame_id: u64,
+        annex_b: &[u8],
+        color_space: ColorSpace,
+        out_planar: &mut Vec<u8>,
+    ) -> Result<Option<PlanarFrameLayout>> {
+        if let Some(p) = &mut self.primary {
+            let can_sw_fallback = p.codec_kind() == VideoCodecKind::H264;
+            match p.decode_to_planar_reuse(frame_id, annex_b, color_space, out_planar) {
+                Ok(Some(layout)) => {
+                    self.hw_succeeded_once = true;
+                    self.consecutive_initial_none = 0;
+                    self.consecutive_errors = 0;
+                    return Ok(Some(layout));
+                }
+                Ok(None) => {
+                    if can_sw_fallback && !self.hw_succeeded_once && !annex_b.is_empty() {
+                        self.consecutive_initial_none =
+                            self.consecutive_initial_none.saturating_add(1);
+                        if self.consecutive_initial_none >= MAX_DECODER_INITIAL_NONE {
+                            warn!(
+                                backend = p.backend_kind().as_str(),
+                                frame_id,
+                                streak = self.consecutive_initial_none,
+                                "hardware planar decoder produced no initial frames; switching to OpenH264"
+                            );
+                            self.primary = None;
+                        } else {
+                            return Ok(None);
+                        }
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                Err(err) => {
+                    self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                    if can_sw_fallback
+                        && (!self.hw_succeeded_once || self.consecutive_errors >= MAX_DECODER_RUNTIME_ERRORS)
+                    {
+                        warn!(
+                            %err,
+                            backend = p.backend_kind().as_str(),
+                            frame_id,
+                            "hardware planar decoder failed; switching to OpenH264"
+                        );
+                        self.primary = None;
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        if self.fallback.is_none() {
+            self.fallback = Some(H264Decoder::new()?);
+        }
+        self.fallback
+            .as_mut()
+            .expect("fallback initialized")
+            .decode_to_planar_with_color_reuse(frame_id, annex_b, color_space, out_planar)
     }
 }
 

@@ -15,6 +15,7 @@ use crate::convert::{
     i420_to_rgba8_with_color_into, i420_to_xrgb_u32_with_color_into,
     rgba_to_i420_scaled_with_color_cached_into,
 };
+use crate::planar::{PlanarFrameLayout, pack_i420_planes_into};
 
 /// 定期 IDR 间隔（约 6 秒 @ 30fps）：在具备闭环 `RequestKeyframe` 与发送端丢帧补 IDR 后，
 /// 适当拉长周期 IDR 可减少平稳链路上的带宽毛刺。
@@ -674,36 +675,44 @@ impl H264Decoder {
         Ok(None)
     }
 
-    /// 按指定色彩矩阵原地解码到借用的 `out_rgba` 中，返回 `(width, height)`；失败或无输出时调用方仍保有缓冲以便归还池。
-    pub fn decode_to_rgba_with_color_reuse(
-        &mut self,
-        frame_id: u64,
-        annex_b: &[u8],
-        color_space: ColorSpace,
-        out_rgba: &mut Vec<u8>,
-    ) -> Result<Option<(usize, usize)>> {
-        let mut decoded_dims = None;
-        let mut last_err: Option<String> = None;
+    /// 按指定色彩矩阵原地解码为紧凑 I420 平面（零 CPU 转色），供客户端 GPU Shader 直渲。
+    pub fn decode_to_planar_with_color_reuse(
+        &mut self, frame_id: u64, annex_b: &[u8], color_space: ColorSpace, out_planar: &mut Vec<u8>,
+    ) -> Result<Option<PlanarFrameLayout>> {
+        let (mut decoded, mut last_err) = (None, None);
         for nal in nal_units(annex_b) {
             match self.decoder.decode(nal) {
                 Ok(Some(yuv)) => {
-                    let (w, h) = yuv.dimensions();
-                    let (ys, us, vs) = yuv.strides();
-                    i420_to_rgba8_with_color_into(
-                        yuv.y(), yuv.u(), yuv.v(), ys, us, vs, w, h, color_space, out_rgba,
-                    );
+                    let ((w, h), (ys, us, vs)) = (yuv.dimensions(), yuv.strides());
+                    decoded = pack_i420_planes_into(yuv.y(), yuv.u(), yuv.v(), ys, us, vs, w, h, color_space, out_planar);
+                }
+                Ok(None) => {}
+                Err(err) => last_err = Some(err.to_string()),
+            }
+        }
+        if let Some(layout) = decoded { return Ok(Some(layout)); }
+        if let Some(err) = last_err { return Err(anyhow!("openh264 planar decode failed on frame {frame_id}: {err}")); }
+        Ok(None)
+    }
+
+    /// 按指定色彩矩阵原地解码到借用的 `out_rgba` 中，返回 `(width, height)`；失败或无输出时调用方仍保有缓冲以便归还池。
+    pub fn decode_to_rgba_with_color_reuse(
+        &mut self, frame_id: u64, annex_b: &[u8], color_space: ColorSpace, out_rgba: &mut Vec<u8>,
+    ) -> Result<Option<(usize, usize)>> {
+        let (mut decoded_dims, mut last_err) = (None, None);
+        for nal in nal_units(annex_b) {
+            match self.decoder.decode(nal) {
+                Ok(Some(yuv)) => {
+                    let ((w, h), (ys, us, vs)) = (yuv.dimensions(), yuv.strides());
+                    i420_to_rgba8_with_color_into(yuv.y(), yuv.u(), yuv.v(), ys, us, vs, w, h, color_space, out_rgba);
                     decoded_dims = Some((w, h));
                 }
                 Ok(None) => {}
                 Err(err) => last_err = Some(err.to_string()),
             }
         }
-        if let Some(dims) = decoded_dims {
-            return Ok(Some(dims));
-        }
-        if let Some(err) = last_err {
-            return Err(anyhow!("openh264 decode failed on frame {frame_id}: {err}"));
-        }
+        if let Some(dims) = decoded_dims { return Ok(Some(dims)); }
+        if let Some(err) = last_err { return Err(anyhow!("openh264 decode failed on frame {frame_id}: {err}")); }
         Ok(None)
     }
 

@@ -53,7 +53,7 @@ pub fn render_session_viewport(
         return;
     }
 
-    let Some(tex_id) = presenter.texture_id() else {
+    if !presenter.has_frame() {
         input_tracker.reset_if_needed(inputs_out);
         ui.centered_and_justified(|ui| {
             theme.card_frame().show(ui, |ui| {
@@ -94,7 +94,7 @@ pub fn render_session_viewport(
             });
         });
         return;
-    };
+    }
 
     let (fw, fh) = presenter.dimensions();
     let avail = ui.available_size();
@@ -110,12 +110,16 @@ pub fn render_session_viewport(
     let needs_scroll = draw_size.x > avail.x + 0.5 || draw_size.y > avail.y + 0.5;
 
     let mut paint_and_input = |ui: &mut egui::Ui, image_rect: egui::Rect, response: &egui::Response| {
-        ui.painter().image(
-            tex_id,
-            image_rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        if let Some(cb) = presenter.paint_callback(image_rect) {
+            ui.painter().add(cb);
+        } else if let Some(tex_id) = presenter.texture_id() {
+            ui.painter().image(
+                tex_id,
+                image_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
 
         // 点击远控画面空白处自动关闭已打开的工具栏二级弹窗
         if session.open_popover.is_some() && response.clicked() {

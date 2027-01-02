@@ -107,9 +107,41 @@ pub fn nv12_to_rgba8_with_color_into(
         out_rgba.resize(out_len, 0);
     }
 
-    let lut = crate::convert_fast::yuv_decode_lut(color_space);
     let y_plane = &nv12[..y_bytes];
     let uv_plane = &nv12[y_bytes..y_bytes + uv_bytes];
+
+    if (width & 1) == 0 && (height & 1) == 0 {
+        let (range, matrix) = match color_space {
+            crate::convert::ColorSpace::Bt709Full => {
+                (yuv::YuvRange::Full, yuv::YuvStandardMatrix::Bt709)
+            }
+            crate::convert::ColorSpace::Bt601Studio => {
+                (yuv::YuvRange::Limited, yuv::YuvStandardMatrix::Bt601)
+            }
+        };
+        let bi_planar = yuv::YuvBiPlanarImage {
+            y_plane,
+            y_stride: stride as u32,
+            uv_plane,
+            uv_stride: stride as u32,
+            width: width as u32,
+            height: height as u32,
+        };
+        if yuv::yuv_nv12_to_rgba(
+            &bi_planar,
+            out_rgba,
+            row_bytes as u32,
+            range,
+            matrix,
+            yuv::YuvConversionMode::Balanced,
+        )
+        .is_ok()
+        {
+            return true;
+        }
+    }
+
+    let lut = crate::convert_fast::yuv_decode_lut(color_space);
 
     for by in 0..uv_h {
         let dy0 = by * 2;
@@ -237,7 +269,14 @@ mod tests {
                 cs,
                 &mut direct_rgba
             ));
-            assert_eq!(direct_rgba, ref_rgba);
+            assert_eq!(direct_rgba.len(), ref_rgba.len());
+            let max_diff = direct_rgba
+                .iter()
+                .zip(ref_rgba.iter())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(max_diff <= 2, "NV12 SIMD vs LUT channel diff {max_diff} > 2 for {cs:?}");
         }
     }
 }

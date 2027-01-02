@@ -16,6 +16,7 @@ use crate::codec::{H264Decoder, H264EncodedPacket, H264Encoder};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::codec_fallback::{AutoFallbackDecoder, AutoFallbackEncoder};
 use crate::convert::ColorSpace;
+use crate::planar::PlanarFrameLayout;
 
 /// 支持的视频编解码后端类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +208,17 @@ pub trait VideoDecoderBackend: Send {
         color_space: ColorSpace,
         out_rgba: &mut Vec<u8>,
     ) -> Result<Option<(usize, usize)>>;
+
+    /// 原地解码为紧凑平面 YUV（NV12 / I420），供客户端 GPU Shader 零转色直渲。
+    fn decode_to_planar_reuse(
+        &mut self,
+        _frame_id: u64,
+        _annex_b: &[u8],
+        _color_space: ColorSpace,
+        _out_planar: &mut Vec<u8>,
+    ) -> Result<Option<PlanarFrameLayout>> {
+        Ok(None)
+    }
 }
 
 impl VideoEncoderBackend for H264Encoder {
@@ -260,6 +272,22 @@ impl VideoDecoderBackend for H264Decoder {
         out_rgba: &mut Vec<u8>,
     ) -> Result<Option<(usize, usize)>> {
         H264Decoder::decode_to_rgba_with_color_reuse(self, frame_id, annex_b, color_space, out_rgba)
+    }
+
+    fn decode_to_planar_reuse(
+        &mut self,
+        frame_id: u64,
+        annex_b: &[u8],
+        color_space: ColorSpace,
+        out_planar: &mut Vec<u8>,
+    ) -> Result<Option<PlanarFrameLayout>> {
+        H264Decoder::decode_to_planar_with_color_reuse(
+            self,
+            frame_id,
+            annex_b,
+            color_space,
+            out_planar,
+        )
     }
 }
 
@@ -428,6 +456,14 @@ mod tests {
             .expect("decode");
         assert_eq!(dims, Some((320, 180)));
         assert_eq!(out.len(), 320 * 180 * 4);
+
+        let mut planar_out = Vec::new();
+        let layout = dec
+            .decode_to_planar_reuse(2, &pkt.data, ColorSpace::Bt709Full, &mut planar_out)
+            .expect("planar decode")
+            .expect("planar layout");
+        assert_eq!((layout.width, layout.height), (320, 180));
+        assert_eq!(planar_out.len(), layout.total_bytes());
     }
 
     #[test]

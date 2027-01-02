@@ -25,7 +25,7 @@ use tokio::sync::{Semaphore, mpsc as tokio_mpsc};
 use tracing::{debug, warn};
 
 use crate::console_tasks::RepaintHook;
-use crate::render::frame_pool::{FrameBufferPool, RgbaFrame};
+use crate::render::frame_pool::{FrameBufferPool, FramePayload, VideoFrame};
 use crate::state::session::{LinkPathKind, SessionId, SessionTelemetry};
 
 use super::aux_workers::{AuxWorkersConfig, spawn_session_aux_workers};
@@ -51,7 +51,7 @@ pub(super) struct RemoteWorkerConfig {
     pub muted_flag: Arc<AtomicBool>,
     pub clipboard_enabled: Arc<AtomicBool>,
     pub frame_pool: Arc<FrameBufferPool>,
-    pub latest_frame: Arc<FreshnessSlot<RgbaFrame>>,
+    pub latest_frame: Arc<FreshnessSlot<VideoFrame>>,
     pub prio_tx: tokio_mpsc::Sender<ControlMessage>,
     pub prio_rx: tokio_mpsc::Receiver<ControlMessage>,
     pub ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
@@ -112,34 +112,34 @@ pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
                     RecoveryDecision::DropStale => { dec_metrics.record_drop(); continue; }
                 }
                 let cs = if pkt.bt709_full { ColorSpace::Bt709Full } else { ColorSpace::Bt601Studio };
-                let mut reuse_rgba = dec_pool.acquire(last_byte_len);
+                let mut reuse_buf = dec_pool.acquire(last_byte_len);
                 let dec_t0 = Instant::now();
-                match decoder.decode_to_rgba_reuse(pkt.frame_id, &pkt.payload, cs, &mut reuse_rgba) {
-                    Ok(Some((width, height))) => {
+                match decoder.decode_to_planar_reuse(pkt.frame_id, &pkt.payload, cs, &mut reuse_buf) {
+                    Ok(Some(layout)) => {
                         dec_metrics.set_backend(decoder.backend_kind());
-                        dec_metrics.record_decoded(width, height, dec_t0.elapsed());
+                        dec_metrics.record_decoded(layout.width, layout.height, dec_t0.elapsed());
                         if !logged_first_decode {
                             logged_first_decode = true;
-                            debug!(session = sid.0, frame_id = pkt.frame_id, width, height, backend = decoder.backend_kind().as_str(), "hop5: decoded first video frame");
+                            debug!(session = sid.0, frame_id = pkt.frame_id, width = layout.width, height = layout.height, format = ?layout.format, backend = decoder.backend_kind().as_str(), "hop5: decoded first planar video frame");
                         }
-                        last_byte_len = reuse_rgba.len();
-                        if let Some(dropped) = dec_out.push_returning_evicted(RgbaFrame {
-                            frame_id: pkt.frame_id, pts_us: pkt.pts_us, width, height, rgba: reuse_rgba,
+                        last_byte_len = reuse_buf.len();
+                        if let Some(dropped) = dec_out.push_returning_evicted(VideoFrame {
+                            frame_id: pkt.frame_id, pts_us: pkt.pts_us, payload: FramePayload::Planar(layout), data: reuse_buf,
                         }) {
-                            dec_pool.release(dropped.rgba);
+                            dec_pool.release(dropped.data);
                         }
                         (dec_repaint)();
                     }
                     Ok(None) => {
                         dec_metrics.set_backend(decoder.backend_kind());
-                        dec_pool.release(reuse_rgba);
+                        dec_pool.release(reuse_buf);
                         if !logged_first_decode {
                             debug!(session = sid.0, frame_id = pkt.frame_id, keyframe = pkt.keyframe, "hop5: decoder returned None before first frame");
                         }
                     }
                     Err(err) => {
                         dec_metrics.set_backend(decoder.backend_kind());
-                        dec_pool.release(reuse_rgba);
+                        dec_pool.release(reuse_buf);
                         dec_metrics.set_awaiting_idr(true);
                         dec_metrics.record_drop();
                         if tracker.on_decode_error(Instant::now()) {

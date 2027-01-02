@@ -32,6 +32,7 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xcap = "0.10"
+yuv = "0.8"
 
 meshdesk-proto = { path = "crates/meshdesk-proto" }
 meshdesk-transport = { path = "crates/meshdesk-transport" }

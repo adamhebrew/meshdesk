@@ -1,7 +1,7 @@
 //! macOS VideoToolbox 硬件加速 H.264 / HEVC 解码器（`VTDecompressionSession`）。
 //!
-//! 同步零重排解码输出 `32BGRA` 并原地反交错写入 `out_rgba` 复用缓冲池，零每帧堆分配；
-//! 自动解析 Annex-B H.264 (SPS/PPS) 与 HEVC (VPS/SPS/PPS) 参数集变化重建解码会话。
+//! 直接请求原生 `420f`（Full-Range Bi-Planar NV12）输出，经 `decode_to_planar_reuse`
+//! 零转色直出紧凑 NV12 平面供客户端 GPU Shader 渲染；同时保留 `decode_to_rgba_reuse` 兼容回退。
 
 use std::ffi::c_void;
 
@@ -14,37 +14,16 @@ use crate::convert::ColorSpace;
 use crate::h264_nal::{
     annex_b_to_avcc_into, extract_hevc_vps_sps_pps, extract_sps_pps, hevc_annex_b_to_hvcc_into,
 };
+use crate::planar::{PlanarFrameLayout, pack_nv12_two_planes_into, planar_to_rgba8_into};
 
-/// 将 `CVPixelBuffer`（`32BGRA`，带行步长 `src_stride`）按行 B↔R 互换写入紧密排列的 RGBA8 缓冲。
-fn copy_bgra_strided_to_rgba(
-    src: &[u8],
-    src_stride: usize,
-    width: usize,
-    height: usize,
-    out_rgba: &mut Vec<u8>,
-) {
-    let row_bytes = width * 4;
-    out_rgba.resize(row_bytes * height, 0);
-    for y in 0..height {
-        let srow = &src[y * src_stride..y * src_stride + row_bytes];
-        let drow = &mut out_rgba[y * row_bytes..(y + 1) * row_bytes];
-        for (s, d) in srow
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(drow.as_chunks_mut::<4>().0.iter_mut())
-        {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = 255;
-        }
-    }
+enum VtDecodeTarget<'a> {
+    Planar { out_planar: &'a mut Vec<u8>, color_space: ColorSpace },
+    Rgba { out_rgba: &'a mut Vec<u8>, nv12_scratch: &'a mut Vec<u8>, color_space: ColorSpace },
 }
 
 struct DecodeCallbackCtx<'a> {
-    out_rgba: &'a mut Vec<u8>,
-    dims: Option<(usize, usize)>,
+    target: VtDecodeTarget<'a>,
+    layout: Option<PlanarFrameLayout>,
     status: i32,
 }
 
@@ -66,20 +45,36 @@ unsafe extern "C" fn vt_decode_callback(
     if status != 0 || image_buffer.is_null() {
         return;
     }
-
-    // SAFETY: 只读锁定解码输出 CVPixelBuffer 并反交错写入复用 RGBA8 缓冲。
+    // SAFETY: 只读锁定解码输出 CVPixelBuffer 并直接读取 Y / UV 双平面。
     unsafe {
         if CVPixelBufferLockBaseAddress(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) != 0 {
             return;
         }
-        let w = CVPixelBufferGetWidth(image_buffer);
-        let h = CVPixelBufferGetHeight(image_buffer);
-        let stride = CVPixelBufferGetBytesPerRow(image_buffer);
-        let base = CVPixelBufferGetBaseAddress(image_buffer);
-        if !base.is_null() && w > 0 && h > 0 && stride >= w * 4 {
-            let src = std::slice::from_raw_parts(base, stride * h);
-            copy_bgra_strided_to_rgba(src, stride, w, h, ctx.out_rgba);
-            ctx.dims = Some((w, h));
+        let (w, h) = (CVPixelBufferGetWidth(image_buffer), CVPixelBufferGetHeight(image_buffer));
+        if w >= 2 && h >= 2 && CVPixelBufferIsPlanar(image_buffer) != 0 {
+            let y_base = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0);
+            let uv_base = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1);
+            let y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
+            let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1);
+            if !y_base.is_null() && !uv_base.is_null() && y_stride >= w && uv_stride >= (w / 2) * 2 {
+                let y_s = std::slice::from_raw_parts(y_base, y_stride * h);
+                let uv_s = std::slice::from_raw_parts(uv_base, uv_stride * (h / 2));
+                match &mut ctx.target {
+                    VtDecodeTarget::Planar { out_planar, color_space } => {
+                        ctx.layout = pack_nv12_two_planes_into(
+                            y_s, y_stride, uv_s, uv_stride, w, h, *color_space, out_planar,
+                        );
+                    }
+                    VtDecodeTarget::Rgba { out_rgba, nv12_scratch, color_space } => {
+                        if let Some(layout) = pack_nv12_two_planes_into(
+                            y_s, y_stride, uv_s, uv_stride, w, h, *color_space, nv12_scratch,
+                        ) && planar_to_rgba8_into(nv12_scratch, layout, out_rgba)
+                        {
+                            ctx.layout = Some(layout);
+                        }
+                    }
+                }
+            }
         }
         let _ = CVPixelBufferUnlockBaseAddress(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
     }
@@ -94,13 +89,13 @@ pub struct VtH264Decoder {
     last_sps: Vec<u8>,
     last_pps: Vec<u8>,
     avcc_scratch: Vec<u8>,
+    nv12_scratch: Vec<u8>,
 }
 
 // SAFETY: VtH264Decoder 独占持有的 VTDecompressionSession 仅在单解码线程内访问。
 unsafe impl Send for VtH264Decoder {}
 
 impl VtH264Decoder {
-
     pub fn with_codec(codec: VideoCodecKind) -> Result<Self> {
         Ok(Self {
             codec,
@@ -110,6 +105,7 @@ impl VtH264Decoder {
             last_sps: Vec::new(),
             last_pps: Vec::new(),
             avcc_scratch: Vec::new(),
+            nv12_scratch: Vec::new(),
         })
     }
 
@@ -133,9 +129,9 @@ impl VtH264Decoder {
         self.destroy_session();
         let mut fmt: *const c_void = std::ptr::null();
         let fmt_st = if self.codec == VideoCodecKind::Hevc {
-            let vps_bytes = vps.ok_or_else(|| anyhow!("HEVC format description missing VPS"))?;
-            let ptrs = [vps_bytes.as_ptr(), sps.as_ptr(), pps.as_ptr()];
-            let sizes = [vps_bytes.len(), sps.len(), pps.len()];
+            let vps_b = vps.ok_or_else(|| anyhow!("HEVC format description missing VPS"))?;
+            let ptrs = [vps_b.as_ptr(), sps.as_ptr(), pps.as_ptr()];
+            let sizes = [vps_b.len(), sps.len(), pps.len()];
             // SAFETY: 从 VPS/SPS/PPS 构建 HEVC CMVideoFormatDescription。
             unsafe {
                 CMVideoFormatDescriptionCreateFromHEVCParameterSets(
@@ -159,9 +155,9 @@ impl VtH264Decoder {
         let dec_spec = unsafe {
             cf_dict(&[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder], &[kCFBooleanTrue])
         };
-        let bgra_num = cf_number_i32(K_CV_PIXEL_FORMAT_32BGRA as i32)
-            .ok_or_else(|| anyhow!("cf_number bgra failed"))?;
-        let dst_attrs = unsafe { cf_dict(&[kCVPixelBufferPixelFormatTypeKey], &[bgra_num.as_ptr()]) };
+        let nv12_num = cf_number_i32(K_CV_PIXEL_FORMAT_420F as i32)
+            .ok_or_else(|| anyhow!("cf_number 420f failed"))?;
+        let dst_attrs = unsafe { cf_dict(&[kCVPixelBufferPixelFormatTypeKey], &[nv12_num.as_ptr()]) };
         let cb_rec = VTDecompressionOutputCallbackRecord {
             decompression_output_callback: Some(vt_decode_callback),
             decompression_output_ref_con: std::ptr::null_mut(),
@@ -183,39 +179,20 @@ impl VtH264Decoder {
         self.format_desc = fmt;
         self.session = session;
         self.last_vps.clear();
-        if let Some(v) = vps {
-            self.last_vps.extend_from_slice(v);
-        }
+        if let Some(v) = vps { self.last_vps.extend_from_slice(v); }
         self.last_sps.clear();
         self.last_sps.extend_from_slice(sps);
         self.last_pps.clear();
         self.last_pps.extend_from_slice(pps);
         Ok(())
     }
-}
 
-impl Drop for VtH264Decoder {
-    fn drop(&mut self) {
-        self.destroy_session();
-    }
-}
-
-impl VideoDecoderBackend for VtH264Decoder {
-    fn backend_kind(&self) -> CodecBackendKind {
-        CodecBackendKind::MacosVideoToolbox
-    }
-
-    fn codec_kind(&self) -> VideoCodecKind {
-        self.codec
-    }
-
-    fn decode_to_rgba_reuse(
+    fn decode_inner(
         &mut self,
         frame_id: u64,
         annex_b: &[u8],
-        _color_space: ColorSpace,
-        out_rgba: &mut Vec<u8>,
-    ) -> Result<Option<(usize, usize)>> {
+        target: VtDecodeTarget<'_>,
+    ) -> Result<Option<PlanarFrameLayout>> {
         if self.codec == VideoCodecKind::Hevc {
             if let (Some(vps), Some(sps), Some(pps)) = extract_hevc_vps_sps_pps(annex_b)
                 && (self.session.is_null()
@@ -246,18 +223,11 @@ impl VideoDecoderBackend for VtH264Decoder {
 
         let len = self.avcc_scratch.len();
         let mut block: *mut c_void = std::ptr::null_mut();
-        // SAFETY: 分配 CMBlockBuffer 并拷贝 AVCC 载荷，随后封装为 CMSampleBuffer 同步解码。
+        // SAFETY: 分配 CMBlockBuffer 并拷贝 AVCC/HVCC 载荷，随后封装为 CMSampleBuffer 同步解码。
         let blk_st = unsafe {
             CMBlockBufferCreateWithMemoryBlock(
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                len,
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                len,
-                K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW,
-                &raw mut block,
+                std::ptr::null(), std::ptr::null_mut(), len, std::ptr::null(), std::ptr::null(),
+                0, len, K_CM_BLOCK_BUFFER_ASSURE_MEMORY_NOW, &raw mut block,
             )
         };
         if blk_st != 0 || block.is_null() {
@@ -265,12 +235,7 @@ impl VideoDecoderBackend for VtH264Decoder {
         }
         let _block_guard = CfGuard::new(block.cast_const());
         let rep_st = unsafe {
-            CMBlockBufferReplaceDataBytes(
-                self.avcc_scratch.as_ptr().cast::<c_void>(),
-                block,
-                0,
-                len,
-            )
+            CMBlockBufferReplaceDataBytes(self.avcc_scratch.as_ptr().cast::<c_void>(), block, 0, len)
         };
         if rep_st != 0 {
             bail!("CMBlockBufferReplaceDataBytes failed (osstatus={rep_st})");
@@ -284,15 +249,8 @@ impl VideoDecoderBackend for VtH264Decoder {
         let mut sbuf: *mut c_void = std::ptr::null_mut();
         let sb_st = unsafe {
             CMSampleBufferCreateReady(
-                std::ptr::null(),
-                block,
-                self.format_desc,
-                1,
-                1,
-                &raw const timing,
-                1,
-                &raw const len,
-                &raw mut sbuf,
+                std::ptr::null(), block, self.format_desc, 1, 1,
+                &raw const timing, 1, &raw const len, &raw mut sbuf,
             )
         };
         if sb_st != 0 || sbuf.is_null() {
@@ -300,32 +258,62 @@ impl VideoDecoderBackend for VtH264Decoder {
         }
         let _sbuf_guard = CfGuard::new(sbuf.cast_const());
 
-        let mut ctx = DecodeCallbackCtx {
-            out_rgba,
-            dims: None,
-            status: 0,
-        };
+        let mut ctx = DecodeCallbackCtx { target, layout: None, status: 0 };
         let mut info_flags: u32 = 0;
         let dec_st = unsafe {
             VTDecompressionSessionDecodeFrame(
-                self.session,
-                sbuf,
-                0,
-                (&raw mut ctx).cast::<c_void>(),
-                &raw mut info_flags,
+                self.session, sbuf, 0, (&raw mut ctx).cast::<c_void>(), &raw mut info_flags,
             )
         };
         if dec_st != 0 {
-            bail!(
-                "VTDecompressionSessionDecodeFrame failed on frame {frame_id} (osstatus={dec_st})"
-            );
+            bail!("VTDecompressionSessionDecodeFrame failed on frame {frame_id} (osstatus={dec_st})");
         }
         if ctx.status != 0 {
-            bail!(
-                "VTDecompressionOutputCallback error on frame {frame_id} (osstatus={})",
-                ctx.status
-            );
+            bail!("VTDecompressionOutputCallback error on frame {frame_id} (osstatus={})", ctx.status);
         }
-        Ok(ctx.dims)
+        Ok(ctx.layout)
+    }
+}
+
+impl Drop for VtH264Decoder {
+    fn drop(&mut self) {
+        self.destroy_session();
+    }
+}
+
+impl VideoDecoderBackend for VtH264Decoder {
+    fn backend_kind(&self) -> CodecBackendKind {
+        CodecBackendKind::MacosVideoToolbox
+    }
+
+    fn codec_kind(&self) -> VideoCodecKind {
+        self.codec
+    }
+
+    fn decode_to_rgba_reuse(
+        &mut self,
+        frame_id: u64,
+        annex_b: &[u8],
+        color_space: ColorSpace,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<Option<(usize, usize)>> {
+        let mut nv12_scratch = std::mem::take(&mut self.nv12_scratch);
+        let res = self.decode_inner(
+            frame_id,
+            annex_b,
+            VtDecodeTarget::Rgba { out_rgba, nv12_scratch: &mut nv12_scratch, color_space },
+        );
+        self.nv12_scratch = nv12_scratch;
+        Ok(res?.map(|l| (l.width, l.height)))
+    }
+
+    fn decode_to_planar_reuse(
+        &mut self,
+        frame_id: u64,
+        annex_b: &[u8],
+        color_space: ColorSpace,
+        out_planar: &mut Vec<u8>,
+    ) -> Result<Option<PlanarFrameLayout>> {
+        self.decode_inner(frame_id, annex_b, VtDecodeTarget::Planar { out_planar, color_space })
     }
 }

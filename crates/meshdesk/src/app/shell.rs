@@ -307,7 +307,7 @@ impl eframe::App for MeshDeskShell {
                 TabId::Remote(sid) => {
                     if let Some(frame) = self.sessions.take_latest_frame(sid) {
                         if let (Some(sess), Some(pres)) = (self.workspace.remotes.get_mut(&sid), self.presenters.get_mut(&sid)) {
-                            pres.present_if_newer(ctx, &format!("meshdesk_remote_{}", sid.0), &frame, sess.scale_mode);
+                            pres.present_video_if_newer(ctx, &format!("meshdesk_remote_{}", sid.0), &frame, sess.scale_mode);
                             let st = pres.upload_stats();
                             (sess.telemetry.partial_uploads, sess.telemetry.full_uploads, sess.telemetry.skipped_static_frames) =
                                 (st.partial_uploads, st.full_uploads, st.skipped_static);

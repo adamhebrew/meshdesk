@@ -12,7 +12,7 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::console_tasks::RepaintHook;
-use crate::render::frame_pool::{FrameBufferPool, RgbaFrame};
+use crate::render::frame_pool::{FrameBufferPool, VideoFrame};
 use crate::state::actions::StateEffect;
 use crate::state::session::{QualityPreset, SessionId, SessionTelemetry, ViewportScaleMode};
 
@@ -66,7 +66,7 @@ struct ActiveRemoteHandle {
     clipboard_enabled: Arc<AtomicBool>,
     prio_tx: tokio_mpsc::Sender<ControlMessage>,
     ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
-    latest_frame: Arc<FreshnessSlot<RgbaFrame>>,
+    latest_frame: Arc<FreshnessSlot<VideoFrame>>,
     viewport_sync: ViewportSyncTracker,
 }
 
@@ -115,7 +115,7 @@ impl SessionManager {
         let video_paused = Arc::new(AtomicBool::new(false));
         let muted_flag = Arc::new(AtomicBool::new(false));
         let clipboard_enabled = Arc::new(AtomicBool::new(true));
-        let latest_frame = FreshnessSlot::<RgbaFrame>::shared();
+        let latest_frame = FreshnessSlot::<VideoFrame>::shared();
         let (prio_tx, prio_rx) = tokio_mpsc::channel::<ControlMessage>(64);
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ControlMessage>(256);
 
@@ -154,13 +154,13 @@ impl SessionManager {
     }
 
     /// 从当前活跃会话的 `FreshnessSlot` 取走最新一帧（若无新帧返回 `None`，零拷贝）。
-    pub fn take_latest_frame(&self, session_id: SessionId) -> Option<RgbaFrame> {
+    pub fn take_latest_frame(&self, session_id: SessionId) -> Option<VideoFrame> {
         self.actives.get(&session_id)?.latest_frame.try_take()
     }
 
     /// 渲染上传完毕后将旧帧缓冲归还给全局共享池（零热路径分配）。
-    pub fn recycle_frame(&self, frame: RgbaFrame) {
-        self.frame_pool.release(frame.rgba);
+    pub fn recycle_frame(&self, frame: VideoFrame) {
+        self.frame_pool.release(frame.data);
     }
 
     /// 发送键鼠输入事件（通过有界普通控制队列，不阻塞 UI 线程）。
@@ -216,7 +216,7 @@ impl SessionManager {
                     h.video_paused.store(true, Ordering::Relaxed);
                     // 1A 策略：立即将暂存未渲染帧归还全局缓冲池
                     if let Some(stale) = h.latest_frame.try_take() {
-                        self.frame_pool.release(stale.rgba);
+                        self.frame_pool.release(stale.data);
                     }
                 }
             }
@@ -324,7 +324,7 @@ impl SessionManager {
         if let Some(h) = self.actives.remove(&session_id) {
             h.stop_flag.store(true, Ordering::Relaxed);
             if let Some(stale) = h.latest_frame.try_take() {
-                self.frame_pool.release(stale.rgba);
+                self.frame_pool.release(stale.data);
             }
         }
         if self.actives.is_empty() {

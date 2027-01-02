@@ -1,8 +1,8 @@
 //! Windows Media Foundation 硬件加速 H.264 / HEVC 解码器（`IMFTransform`）。
 //!
 //! 接收标准 Annex-B H.264 / HEVC 码流，启用低延迟解码输出 `MFVideoFormat_NV12`，
-//! 自动响应 `MF_E_TRANSFORM_STREAM_CHANGE` 更新协商分辨率与行步长，
-//! 并通过复用缓冲直接转为紧凑 RGBA8（零每帧堆分配）。
+//! 自动响应 `MF_E_TRANSFORM_STREAM_CHANGE` 更新协商分辨率与行步长；
+//! 通过 `decode_to_planar_reuse` 零转色直出紧凑 NV12 平面供 GPU Shader 渲染。
 
 use anyhow::{Result, anyhow};
 use meshdesk_proto::VideoCodecKind;
@@ -22,6 +22,7 @@ use crate::codec_mf_util::{
 };
 use crate::convert::ColorSpace;
 use crate::nv12::nv12_to_rgba8_with_color_into;
+use crate::planar::{PlanarFrameLayout, pack_nv12_strided_into};
 
 /// Windows Media Foundation H.264 / HEVC 解码器。
 pub struct MfH264Decoder {
@@ -39,7 +40,6 @@ pub struct MfH264Decoder {
 unsafe impl Send for MfH264Decoder {}
 
 impl MfH264Decoder {
-
     /// 创建指定编码格式（H.264 / HEVC）的 Media Foundation GPU 硬件解码器。
     pub fn with_codec(codec: VideoCodecKind) -> Result<Self> {
         Self::with_mode(codec, true)
@@ -107,36 +107,12 @@ impl MfH264Decoder {
         self.out_layout = read_output_video_layout(mft)?;
         Ok(())
     }
-}
 
-impl Drop for MfH264Decoder {
-    fn drop(&mut self) {
-        if let Some(mft) = self.mft.take() {
-            // SAFETY: 优雅结束流并清空 MFT 状态后释放 COM 引用。
-            unsafe {
-                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-                let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-            }
-        }
-    }
-}
-
-impl VideoDecoderBackend for MfH264Decoder {
-    fn backend_kind(&self) -> CodecBackendKind {
-        CodecBackendKind::WindowsMediaFoundation
-    }
-
-    fn codec_kind(&self) -> VideoCodecKind {
-        self.codec
-    }
-
-    fn decode_to_rgba_reuse(
+    fn decode_to_nv12_scratch(
         &mut self,
         frame_id: u64,
         annex_b: &[u8],
-        color_space: ColorSpace,
-        out_rgba: &mut Vec<u8>,
-    ) -> Result<Option<(usize, usize)>> {
+    ) -> Result<Option<(usize, usize, usize)>> {
         if annex_b.is_empty() {
             return Ok(None);
         }
@@ -145,7 +121,7 @@ impl VideoDecoderBackend for MfH264Decoder {
         if self.is_async {
             async_wait_event(mft, false)?;
         }
-        // SAFETY: 投递 Annex-B H.264 样本至解码 MFT。
+        // SAFETY: 投递 Annex-B 压缩样本至解码 MFT。
         unsafe { mft.ProcessInput(0, &sample, 0) }
             .map_err(|e| anyhow!("decoder ProcessInput(frame {frame_id}): {e}"))?;
 
@@ -180,7 +156,41 @@ impl VideoDecoderBackend for MfH264Decoder {
             let mft = self.mft.as_ref().expect("mft initialized");
             self.out_layout = read_output_video_layout(mft)?;
         }
-        let (w, h, stride) = self.out_layout;
+        Ok(Some(self.out_layout))
+    }
+}
+
+impl Drop for MfH264Decoder {
+    fn drop(&mut self) {
+        if let Some(mft) = self.mft.take() {
+            // SAFETY: 优雅结束流并清空 MFT 状态后释放 COM 引用。
+            unsafe {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            }
+        }
+    }
+}
+
+impl VideoDecoderBackend for MfH264Decoder {
+    fn backend_kind(&self) -> CodecBackendKind {
+        CodecBackendKind::WindowsMediaFoundation
+    }
+
+    fn codec_kind(&self) -> VideoCodecKind {
+        self.codec
+    }
+
+    fn decode_to_rgba_reuse(
+        &mut self,
+        frame_id: u64,
+        annex_b: &[u8],
+        color_space: ColorSpace,
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some((w, h, stride)) = self.decode_to_nv12_scratch(frame_id, annex_b)? else {
+            return Ok(None);
+        };
         if !nv12_to_rgba8_with_color_into(
             &self.nv12_scratch,
             w,
@@ -192,5 +202,25 @@ impl VideoDecoderBackend for MfH264Decoder {
             return Ok(None);
         }
         Ok(Some((w, h)))
+    }
+
+    fn decode_to_planar_reuse(
+        &mut self,
+        frame_id: u64,
+        annex_b: &[u8],
+        color_space: ColorSpace,
+        out_planar: &mut Vec<u8>,
+    ) -> Result<Option<PlanarFrameLayout>> {
+        let Some((w, h, stride)) = self.decode_to_nv12_scratch(frame_id, annex_b)? else {
+            return Ok(None);
+        };
+        Ok(pack_nv12_strided_into(
+            &self.nv12_scratch,
+            w,
+            h,
+            stride,
+            color_space,
+            out_planar,
+        ))
     }
 }

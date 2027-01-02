@@ -126,23 +126,35 @@ fn rgba_to_i420_1to1_impl<const BT709: bool>(
     }
 }
 
-/// 1:1 无缩放 RGBA8 → I420 单态化无边界检查快路径。
+/// 1:1 无缩放 RGBA8 → I420 快路径：优先纯 Rust `yuv` SIMD（SSE4.1/AVX2/NEON），异常回退标量路径。
 pub(crate) fn rgba_to_i420_1to1(
-    rgba: &[u8],
-    width: usize,
-    height: usize,
-    color_space: ColorSpace,
-    y_plane: &mut [u8],
-    u_plane: &mut [u8],
-    v_plane: &mut [u8],
+    rgba: &[u8], width: usize, height: usize, color_space: ColorSpace,
+    y_plane: &mut [u8], u_plane: &mut [u8], v_plane: &mut [u8],
 ) {
+    let (uv_w, uv_h) = (width / 2, height / 2);
+    if width >= 2 && height >= 2 && (width & 1) == 0 && (height & 1) == 0
+        && rgba.len() >= width.saturating_mul(height).saturating_mul(4)
+        && y_plane.len() >= width.saturating_mul(height)
+        && u_plane.len() >= uv_w.saturating_mul(uv_h)
+        && v_plane.len() >= uv_w.saturating_mul(uv_h)
+    {
+        let (range, matrix) = match color_space {
+            ColorSpace::Bt709Full => (yuv::YuvRange::Full, yuv::YuvStandardMatrix::Bt709),
+            ColorSpace::Bt601Studio => (yuv::YuvRange::Limited, yuv::YuvStandardMatrix::Bt601),
+        };
+        let mut planar = yuv::YuvPlanarImageMut {
+            y_plane: yuv::BufferStoreMut::Borrowed(y_plane), y_stride: width as u32,
+            u_plane: yuv::BufferStoreMut::Borrowed(u_plane), u_stride: uv_w as u32,
+            v_plane: yuv::BufferStoreMut::Borrowed(v_plane), v_stride: uv_w as u32,
+            width: width as u32, height: height as u32,
+        };
+        if yuv::rgba_to_yuv420(&mut planar, rgba, (width * 4) as u32, range, matrix, yuv::YuvConversionMode::Balanced).is_ok() {
+            return;
+        }
+    }
     match color_space {
-        ColorSpace::Bt709Full => {
-            rgba_to_i420_1to1_impl::<true>(rgba, width, height, y_plane, u_plane, v_plane);
-        }
-        ColorSpace::Bt601Studio => {
-            rgba_to_i420_1to1_impl::<false>(rgba, width, height, y_plane, u_plane, v_plane);
-        }
+        ColorSpace::Bt709Full => rgba_to_i420_1to1_impl::<true>(rgba, width, height, y_plane, u_plane, v_plane),
+        ColorSpace::Bt601Studio => rgba_to_i420_1to1_impl::<false>(rgba, width, height, y_plane, u_plane, v_plane),
     }
 }
 
@@ -259,16 +271,9 @@ fn pack_xrgb_px_lut(y_c: i32, r_cr: i32, g_cbcr: i32, b_cb: i32) -> u32 {
 /// 查表加速的 I420 → RGBA8 转换（2×2 成对行迭代，零乘法、零边界检查）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn i420_to_rgba8_lut(
-    y_plane: &[u8],
-    u_plane: &[u8],
-    v_plane: &[u8],
-    y_stride: usize,
-    u_stride: usize,
-    v_stride: usize,
-    width: usize,
-    height: usize,
-    color_space: ColorSpace,
-    out: &mut [u8],
+    y_plane: &[u8], u_plane: &[u8], v_plane: &[u8],
+    y_stride: usize, u_stride: usize, v_stride: usize,
+    width: usize, height: usize, color_space: ColorSpace, out: &mut [u8],
 ) {
     let lut = match color_space {
         ColorSpace::Bt709Full => &BT709_FULL_LUT,
@@ -331,16 +336,9 @@ pub(crate) fn i420_to_rgba8_lut(
 /// 查表加速的 I420 → XRGB `u32` 转换（2×2 成对行迭代，零乘法、零边界检查）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn i420_to_xrgb_u32_lut(
-    y_plane: &[u8],
-    u_plane: &[u8],
-    v_plane: &[u8],
-    y_stride: usize,
-    u_stride: usize,
-    v_stride: usize,
-    width: usize,
-    height: usize,
-    color_space: ColorSpace,
-    out: &mut [u32],
+    y_plane: &[u8], u_plane: &[u8], v_plane: &[u8],
+    y_stride: usize, u_stride: usize, v_stride: usize,
+    width: usize, height: usize, color_space: ColorSpace, out: &mut [u32],
 ) {
     let lut = match color_space {
         ColorSpace::Bt709Full => &BT709_FULL_LUT,

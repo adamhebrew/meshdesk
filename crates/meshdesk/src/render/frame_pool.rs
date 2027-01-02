@@ -1,14 +1,15 @@
-//! 全局共享有界 RGBA 帧缓冲池。
+//! 全局共享有界视频帧缓冲池（同时承载原生平面 YUV 与 RGBA8 回退帧）。
 //!
-//! 针对多标签 4K 远控场景（单帧 31.64 MiB）设计：
-//! - 全进程所有远控标签共享同一有界池（默认最多缓存 3 块缓冲），
-//!   避免每个标签各自持有 2 块 4K 缓冲导致 RSS 线性膨胀；
-//! - 后台标签按 1A 策略归还缓冲，切回前台直接复用已有内存，热路径零堆分配；
+//! 针对多标签 4K 远控场景设计：
+//! - 平面 YUV（NV12 / I420）单帧 4K 仅占 11.86 MiB（较 RGBA8 31.64 MiB 降低 62.5%）；
+//! - 全进程所有远控标签共享同一有界池（默认最多缓存 3 块缓冲），热路径零堆分配；
 //! - 全部远控标签关闭后调用 `shrink_unused()` 确定性释放闲置缓冲。
 
 use std::sync::Mutex;
 
-/// 可直接上传给 `egui::ColorImage` / GPU 纹理的 RGBA8 视频帧。
+use meshdesk_media::planar::PlanarFrameLayout;
+
+/// 可直接上传给 `egui::ColorImage` 的 RGBA8 视频帧（兼容回退路径）。
 #[derive(Debug)]
 pub struct RgbaFrame {
     pub frame_id: u64,
@@ -16,6 +17,31 @@ pub struct RgbaFrame {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
+}
+
+/// 统一客户端视频帧载体：优先原生平面 YUV（GPU Shader 零转色直渲），兼容 RGBA8 回退。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePayload {
+    Rgba { width: usize, height: usize },
+    Planar(PlanarFrameLayout),
+}
+
+/// 解码线程投递给 GPU 呈现器的统一帧结构（共享同一 `FrameBufferPool`）。
+#[derive(Debug)]
+pub struct VideoFrame {
+    pub frame_id: u64,
+    pub pts_us: u64,
+    pub payload: FramePayload,
+    pub data: Vec<u8>,
+}
+
+impl VideoFrame {
+    pub fn dimensions(&self) -> (usize, usize) {
+        match self.payload {
+            FramePayload::Rgba { width, height } => (width, height),
+            FramePayload::Planar(layout) => (layout.width, layout.height),
+        }
+    }
 }
 
 /// 全局共享有界帧缓冲池。

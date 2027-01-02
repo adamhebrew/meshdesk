@@ -24,6 +24,7 @@ pub mod freshness;
 pub mod h264_nal;
 pub mod input;
 pub mod nv12;
+pub mod planar;
 pub mod power;
 pub mod virtual_display;
 #[cfg(target_os = "macos")]

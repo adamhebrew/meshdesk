@@ -9,6 +9,7 @@ use std::ffi::c_void;
 
 pub const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 pub const K_CV_PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241; // 'BGRA'
+pub const K_CV_PIXEL_FORMAT_420F: u32 = 0x3432_3066; // '420f' (Full-Range NV12)
 pub const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 0x0000_0001;
 pub const K_CM_VIDEO_CODEC_TYPE_H264: u32 = 0x6176_6331; // 'avc1'
 pub const K_CM_VIDEO_CODEC_TYPE_HEVC: u32 = 0x6876_6331; // 'hvc1'
@@ -121,6 +122,15 @@ unsafe extern "C" {
     pub fn CVPixelBufferGetBytesPerRow(pixel_buffer: *mut c_void) -> usize;
     pub fn CVPixelBufferGetWidth(pixel_buffer: *mut c_void) -> usize;
     pub fn CVPixelBufferGetHeight(pixel_buffer: *mut c_void) -> usize;
+    pub fn CVPixelBufferIsPlanar(pixel_buffer: *mut c_void) -> u8;
+    pub fn CVPixelBufferGetBaseAddressOfPlane(
+        pixel_buffer: *mut c_void,
+        plane_index: usize,
+    ) -> *mut u8;
+    pub fn CVPixelBufferGetBytesPerRowOfPlane(
+        pixel_buffer: *mut c_void,
+        plane_index: usize,
+    ) -> usize;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
