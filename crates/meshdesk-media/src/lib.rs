@@ -7,6 +7,7 @@ pub(crate) mod capture_dxgi;
 pub(crate) mod capture_macos;
 pub mod capture_swizzle;
 pub mod clipboard;
+pub mod clipboard_image;
 pub mod codec;
 pub mod codec_backend;
 pub mod codec_fallback;

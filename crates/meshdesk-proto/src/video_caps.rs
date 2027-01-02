@@ -31,6 +31,8 @@ pub const VIDEO_CAP_GOP_STREAM_V1: u32 = 1 << 6;
 pub const VIDEO_CAP_CURSOR_LAYER: u32 = 1 << 7;
 /// 全色度 4:4:4 静止自动锐化与手动 4:4:4 模式能力（消除 4K 小字红蓝彩边模糊）。
 pub const VIDEO_CAP_CHROMA_444: u32 = 1 << 8;
+/// 双向剪贴板 PNG 图片分块同步能力（向后兼容：旧端未声明此位时仅同步文本）。
+pub const VIDEO_CAP_CLIPBOARD_IMAGE: u32 = 1 << 9;
 
 /// 色度子采样与 4:4:4 文字锐化模式（由主控端工具栏动态切换，默认 `AutoSmart`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

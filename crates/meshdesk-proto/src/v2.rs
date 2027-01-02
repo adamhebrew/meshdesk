@@ -77,6 +77,7 @@ const TAG_SET_VIEWPORT: u16 = 0x0035;
 const TAG_CHAT_TEXT: u16 = 0x0036;
 const TAG_CURSOR_UPDATE: u16 = 0x0037;
 const TAG_SET_CHROMA_MODE: u16 = 0x0038;
+const TAG_CLIPBOARD_IMAGE_CHUNK: u16 = 0x0039;
 
 /// 协商后的控制流线协议版本（支持 v2 二进制与 v1 JSON 双栈兼容）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +160,12 @@ fn encode_v2_message(msg: &ControlMessage) -> Result<(u8, u16, Vec<u8>)> {
         ControlMessage::SwitchMonitor { monitor_index } => Ok((V2_FLAG_BINARY, TAG_SWITCH_MONITOR, (*monitor_index as u32).to_be_bytes().to_vec())),
         ControlMessage::RestoreHostDisplay => Ok((V2_FLAG_BINARY, TAG_RESTORE_HOST_DISPLAY, Vec::new())),
         ControlMessage::ClipboardText { text } => Ok((V2_FLAG_BINARY, TAG_CLIPBOARD_TEXT, text.as_bytes().to_vec())),
+        ControlMessage::ClipboardImageChunk { transfer_id, total_bytes, offset, sha256, data } => {
+            let mut buf = Vec::with_capacity(44 + data.len());
+            buf.extend_from_slice(&transfer_id.to_be_bytes()); buf.extend_from_slice(&total_bytes.to_be_bytes());
+            buf.extend_from_slice(&offset.to_be_bytes()); buf.extend_from_slice(sha256); buf.extend_from_slice(data);
+            Ok((V2_FLAG_BINARY, TAG_CLIPBOARD_IMAGE_CHUNK, buf))
+        }
         ControlMessage::ChatText { text } => Ok((V2_FLAG_BINARY, TAG_CHAT_TEXT, text.as_bytes().to_vec())),
         ControlMessage::CursorUpdate { x_norm, y_norm, visible, shape } => {
             let mut buf = Vec::with_capacity(10);
@@ -267,6 +274,13 @@ fn decode_v2_payload(version: u8, flags: u8, tag: u16, payload: &[u8]) -> Result
         TAG_CLIPBOARD_TEXT => ControlMessage::ClipboardText {
             text: String::from_utf8(payload.to_vec()).context("invalid utf-8 in v2 clipboard")?,
         },
+        TAG_CLIPBOARD_IMAGE_CHUNK if payload.len() >= 44 => {
+            let mut sha256 = [0u8; 32]; sha256.copy_from_slice(&payload[12..44]);
+            ControlMessage::ClipboardImageChunk {
+                transfer_id: u32::from_be_bytes(payload[0..4].try_into().unwrap()), total_bytes: u32::from_be_bytes(payload[4..8].try_into().unwrap()),
+                offset: u32::from_be_bytes(payload[8..12].try_into().unwrap()), sha256, data: payload[44..].to_vec(),
+            }
+        },
         TAG_CHAT_TEXT => ControlMessage::ChatText {
             text: String::from_utf8(payload.to_vec()).context("invalid utf-8 in v2 chat")?,
         },
@@ -297,62 +311,35 @@ fn decode_v2_payload(version: u8, flags: u8, tag: u16, payload: &[u8]) -> Result
 }
 
 /// 写入一条版本化二进制 v2 控制帧。
-pub async fn write_frame_v2<W>(writer: &mut W, msg: &ControlMessage) -> Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
+pub async fn write_frame_v2<W: AsyncWrite + Unpin>(writer: &mut W, msg: &ControlMessage) -> Result<()> {
     let (flags, tag, payload) = encode_v2_message(msg)?;
-    if payload.len() > MAX_CONTROL_FRAME_LEN {
-        bail!("v2 control frame too large: {} bytes", payload.len());
-    }
+    if payload.len() > MAX_CONTROL_FRAME_LEN { bail!("v2 control frame too large: {} bytes", payload.len()); }
     let mut hdr = [0u8; V2_HEADER_LEN];
     hdr[0..2].copy_from_slice(&PROTO_V2_MAGIC);
-    hdr[2] = PROTO_V2_VERSION;
-    hdr[3] = flags;
+    hdr[2] = PROTO_V2_VERSION; hdr[3] = flags;
     hdr[4..6].copy_from_slice(&tag.to_be_bytes());
     hdr[6..10].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    writer
-        .write_all(&hdr)
-        .await
-        .context("write v2 control header")?;
-    if !payload.is_empty() {
-        writer
-            .write_all(&payload)
-            .await
-            .context("write v2 control payload")?;
-    }
+    writer.write_all(&hdr).await.context("write v2 control header")?;
+    if !payload.is_empty() { writer.write_all(&payload).await.context("write v2 control payload")?; }
     writer.flush().await.context("flush v2 control frame")?;
     Ok(())
 }
 
 /// 读取一条版本化二进制 v2 控制帧（对端正常关闭返回 `Ok(None)`，未知变体返回 `V2Frame::Unknown`）。
-pub async fn read_frame_v2<R>(reader: &mut R) -> Result<Option<V2Frame>>
-where
-    R: AsyncRead + Unpin,
-{
+pub async fn read_frame_v2<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<V2Frame>> {
     let mut hdr = [0u8; V2_HEADER_LEN];
     match reader.read_exact(&mut hdr).await {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e).context("read v2 control header"),
     }
-    if hdr[0..2] != PROTO_V2_MAGIC {
-        bail!("invalid v2 control magic: {:02x?}", &hdr[0..2]);
-    }
-    let version = hdr[2];
-    let flags = hdr[3];
+    if hdr[0..2] != PROTO_V2_MAGIC { bail!("invalid v2 control magic: {:02x?}", &hdr[0..2]); }
+    let (version, flags) = (hdr[2], hdr[3]);
     let tag = u16::from_be_bytes(hdr[4..6].try_into().unwrap());
     let len = u32::from_be_bytes(hdr[6..10].try_into().unwrap()) as usize;
-    if len > MAX_CONTROL_FRAME_LEN {
-        bail!("incoming v2 control frame exceeds limit: {len} bytes");
-    }
+    if len > MAX_CONTROL_FRAME_LEN { bail!("incoming v2 control frame exceeds limit: {len} bytes"); }
     let mut payload = vec![0u8; len];
-    if len > 0 {
-        reader
-            .read_exact(&mut payload)
-            .await
-            .context("read v2 control payload")?;
-    }
+    if len > 0 { reader.read_exact(&mut payload).await.context("read v2 control payload")?; }
     decode_v2_payload(version, flags, tag, &payload).map(Some)
 }
 
@@ -523,6 +510,24 @@ mod tests {
         let mut cursor = wire.as_slice();
         match read_control_frame(ControlProtocol::V2Binary, &mut cursor).await.unwrap() {
             Some(ControlMessage::SetChromaMode { mode }) => assert_eq!(mode, ChromaMode::Always444),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_clipboard_image_chunk_binary_roundtrip() {
+        let mut wire = Vec::new();
+        let sha = [0x5Au8; 32];
+        let payload = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let msg = ControlMessage::ClipboardImageChunk { transfer_id: 9, total_bytes: 8, offset: 0, sha256: sha, data: payload.clone() };
+        write_frame_v2(&mut wire, &msg).await.unwrap();
+        assert_eq!(wire.len(), 10 + 44 + payload.len());
+        let mut cursor = wire.as_slice();
+        match read_control_frame(ControlProtocol::V2Binary, &mut cursor).await.unwrap() {
+            Some(ControlMessage::ClipboardImageChunk { transfer_id, total_bytes, offset, sha256, data }) => {
+                assert_eq!((transfer_id, total_bytes, offset), (9, 8, 0));
+                assert_eq!(sha256, sha); assert_eq!(data, payload);
+            }
             other => panic!("unexpected: {other:?}"),
         }
     }

@@ -10,7 +10,8 @@ use std::time::Duration;
 use arboard::Clipboard;
 use iroh::{Endpoint, EndpointAddr};
 use meshdesk_media::audio::{decode_ima_adpcm_mono, spawn_audio_playback_thread};
-use meshdesk_media::clipboard::ClipboardState;
+use meshdesk_media::clipboard::{ClipboardPayload, ClipboardState};
+use meshdesk_media::clipboard_image::split_clipboard_image_chunks;
 use meshdesk_proto::{
     ALPN_AUDIO, ALPN_AUDIO_LEGACY, AUDIO_CODEC_ADPCM_IMA, AUDIO_CODEC_PCM_I16, AudioStartRequest,
     AudioStartResponse, ControlMessage, read_audio_frame, read_frame, write_frame,
@@ -28,6 +29,7 @@ pub(super) struct AuxWorkersConfig {
     pub video_paused: Arc<AtomicBool>,
     pub user_muted: Arc<AtomicBool>,
     pub clipboard_enabled: Arc<AtomicBool>,
+    pub clipboard_image_enabled: Arc<AtomicBool>,
     pub view_only: bool,
     pub ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
 }
@@ -42,6 +44,7 @@ pub(super) fn spawn_session_aux_workers(
         Arc::clone(&cfg.stop_flag),
         Arc::clone(&cfg.video_paused),
         Arc::clone(&cfg.clipboard_enabled),
+        Arc::clone(&cfg.clipboard_image_enabled),
         cfg.view_only,
         Arc::clone(&clipboard_state),
         cfg.ctrl_tx,
@@ -166,11 +169,12 @@ fn spawn_session_audio_task(rt: &TokioHandle, cfg: AudioWorkerConfig) {
     });
 }
 
-/// 启动本地剪贴板轮询线程：仅在前台活跃、允许操控且开启剪贴板同步时将本地文本推送给被控端。
+/// 启动本地剪贴板轮询线程：仅在前台活跃、允许操控且开启剪贴板同步时将本地文本或 PNG 图片推送给被控端。
 pub(super) fn spawn_session_clipboard_poller(
     stop_flag: Arc<AtomicBool>,
     video_paused: Arc<AtomicBool>,
     clipboard_enabled: Arc<AtomicBool>,
+    clipboard_image_enabled: Arc<AtomicBool>,
     view_only: bool,
     clipboard_state: Arc<ClipboardState>,
     ctrl_tx: tokio_mpsc::Sender<ControlMessage>,
@@ -184,12 +188,27 @@ pub(super) fn spawn_session_clipboard_poller(
             let Ok(mut clipboard) = Clipboard::new() else {
                 return;
             };
+            let mut next_transfer_id: u32 = 1;
             while !stop_flag.load(Ordering::Relaxed) {
-                if clipboard_enabled.load(Ordering::Relaxed)
-                    && !video_paused.load(Ordering::Relaxed)
-                    && let Some(text) = clipboard_state.poll_local_change(&mut clipboard)
-                {
-                    let _ = ctrl_tx.try_send(ControlMessage::ClipboardText { text });
+                if clipboard_enabled.load(Ordering::Relaxed) && !video_paused.load(Ordering::Relaxed) {
+                    let allow_img = clipboard_image_enabled.load(Ordering::Relaxed);
+                    match clipboard_state.poll_local_payload(&mut clipboard, allow_img) {
+                        Some(ClipboardPayload::Text(text)) => {
+                            let _ = ctrl_tx.try_send(ControlMessage::ClipboardText { text });
+                        }
+                        Some(ClipboardPayload::ImagePng(png)) => {
+                            let tid = next_transfer_id;
+                            next_transfer_id = next_transfer_id.wrapping_add(1).max(1);
+                            if let Ok(chunks) = split_clipboard_image_chunks(tid, &png) {
+                                for msg in chunks {
+                                    if ctrl_tx.blocking_send(msg).is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        None => {}
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(400));
             }

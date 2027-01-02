@@ -9,7 +9,7 @@ pub use self::v2::{
 };
 pub use self::video_caps::{
     CODEC_AV1, CODEC_H264, CODEC_HEVC, CODEC_I444_SHARPEN, ChromaMode, CursorShapeKind, DEFAULT_VIDEO_FPS, MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS, MIN_VIDEO_FPS,
-    VIDEO_CAP_AV1, VIDEO_CAP_CHROMA_444, VIDEO_CAP_CURSOR_LAYER, VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY, VIDEO_CAP_GOP_STREAM_V1, VIDEO_CAP_H264, VIDEO_CAP_HEVC,
+    VIDEO_CAP_AV1, VIDEO_CAP_CHROMA_444, VIDEO_CAP_CLIPBOARD_IMAGE, VIDEO_CAP_CURSOR_LAYER, VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY, VIDEO_CAP_GOP_STREAM_V1, VIDEO_CAP_H264, VIDEO_CAP_HEVC,
     VIDEO_CAP_HIGH_FPS_120, VIDEO_CAP_VIRTUAL_DISPLAY_4K, VideoCodecKind, VideoNegotiationResult, negotiate_video_stream,
 };
 
@@ -68,8 +68,10 @@ pub const AUDIO_CODEC_ADPCM_IMA: u8 = 2;
 const MAX_CONTROL_FRAME_LEN: usize = 512 * 1024;
 /// 单帧视频数据包最大长度（8 MiB，兼容 4K 高码率 IDR 关键帧并防止 OOM）。
 const MAX_VIDEO_FRAME_LEN: usize = 8 * 1024 * 1024;
-/// 剪贴板单次同步文本上限（256 KiB）与会话聊天单条文本上限（8 KiB）。
+/// 剪贴板文本/PNG 图片与聊天消息上限（图片分块 <= 192 KiB 远低于控制帧 512 KiB 限额）。
 pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub const CLIPBOARD_IMAGE_CHUNK_BYTES: usize = 192 * 1024;
 pub const MAX_CHAT_BYTES: usize = 8 * 1024;
 
 /// 视频帧头固定字节长度：
@@ -343,11 +345,10 @@ pub enum ControlMessage {
         #[serde(default)]
         message: String,
     },
-    /// 双向剪贴板纯文本同步
+    /// 双向剪贴板纯文本与 PNG 图片分块同步
     ClipboardText { text: String },
-    /// 双向会话内文字聊天消息
+    ClipboardImageChunk { transfer_id: u32, total_bytes: u32, offset: u32, sha256: [u8; 32], data: Vec<u8> },
     ChatText { text: String },
-    /// 客户端发送键鼠输入事件
     Input(InputEvent),
     /// 客户端通知被控端主控视口尺寸与动态编码宽度上限（向后兼容：仅对支持 DISPLAY_PROTOCOL_V1_VIEWPORT 的节点发送）
     SetViewport {

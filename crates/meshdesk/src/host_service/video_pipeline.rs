@@ -30,7 +30,7 @@ use meshdesk_media::{
 use meshdesk_proto::{
     CODEC_I444_SHARPEN, ChromaMode, ControlMessage, DISPLAY_PROTOCOL_V2_HOST_MODE,
     FLAG_COLOR_BT709_FULL, FLAG_KEYFRAME, HostDesktopState, INPUT_PROTOCOL_V2_SCANCODE,
-    InputEvent, PlatformOs, RemoteDisplayModeInfo, VIDEO_CAP_CHROMA_444, VIDEO_CAP_CURSOR_LAYER,
+    InputEvent, PlatformOs, RemoteDisplayModeInfo, VIDEO_CAP_CHROMA_444, VIDEO_CAP_CLIPBOARD_IMAGE, VIDEO_CAP_CURSOR_LAYER,
     VideoCodecKind, VideoFrameHeader, negotiate_video_stream,
 };
 use meshdesk_transport::config::default_data_dir;
@@ -277,7 +277,7 @@ impl VideoPipeline {
         let monitor_count = monitors.len();
         let host_caps = detect_preferred_backend_for(params.codec_backend).to_video_caps_mask()
             | detect_virtual_display_capabilities().to_video_caps_mask()
-            | VIDEO_CAP_CURSOR_LAYER | VIDEO_CAP_CHROMA_444;
+            | VIDEO_CAP_CURSOR_LAYER | VIDEO_CAP_CHROMA_444 | VIDEO_CAP_CLIPBOARD_IMAGE;
         let init_br_req = if params.bitrate_kbps > 0 {
             params.bitrate_kbps
         } else {

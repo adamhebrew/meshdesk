@@ -13,6 +13,7 @@ use meshdesk_media::codec_backend::{
     detect_preferred_backend_for,
 };
 use meshdesk_media::convert::ColorSpace;
+use meshdesk_media::clipboard_image::ClipboardImageReassembler;
 use meshdesk_media::freshness::FreshnessSlot;
 use meshdesk_media::i444_sharpen::decode_i444_sharpen_into;
 use meshdesk_proto::{
@@ -218,7 +219,7 @@ async fn run_quic_session_attempt(
     };
     let client_video_caps = detect_preferred_backend_for(CodecBackendPreference::resolve(cfg.params.codec_backend.as_deref())).to_video_caps_mask()
         | meshdesk_proto::VIDEO_CAP_VIRTUAL_DISPLAY_4K | meshdesk_proto::VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY
-        | meshdesk_proto::VIDEO_CAP_CURSOR_LAYER | meshdesk_proto::VIDEO_CAP_CHROMA_444;
+        | meshdesk_proto::VIDEO_CAP_CURSOR_LAYER | meshdesk_proto::VIDEO_CAP_CHROMA_444 | meshdesk_proto::VIDEO_CAP_CLIPBOARD_IMAGE;
     let start = ControlMessage::StartStream {
         max_width: cfg.params.max_width, fps: cfg.params.fps, bitrate_kbps: cfg.params.bitrate_kbps,
         monitor_index: cfg.params.monitor_index, access_token: cfg.params.access_token.clone(),
@@ -229,11 +230,13 @@ async fn run_quic_session_attempt(
         return AttemptOutcome::TransientDisconnect { reason: format!("发送握手失败：{err}"), stable_established: false };
     }
     let attempt_stop = Arc::new(AtomicBool::new(false));
+    let clipboard_image_enabled = Arc::new(AtomicBool::new(false));
     let (clipboard_state, auto_muted) = spawn_session_aux_workers(AuxWorkersConfig {
         rt_handle: cfg.rt_handle.clone(), endpoint: cfg.endpoint.clone(), addr: cfg.params.addr.clone(),
         access_token: cfg.params.access_token.clone(), stop_flag: Arc::clone(&attempt_stop),
         video_paused: Arc::clone(&cfg.video_paused), user_muted: Arc::clone(&cfg.muted_flag),
-        clipboard_enabled: Arc::clone(&cfg.clipboard_enabled), view_only: cfg.params.view_only, ctrl_tx: cfg.ctrl_tx.clone(),
+        clipboard_enabled: Arc::clone(&cfg.clipboard_enabled), clipboard_image_enabled: Arc::clone(&clipboard_image_enabled),
+        view_only: cfg.params.view_only, ctrl_tx: cfg.ctrl_tx.clone(),
     });
     let received_video_bytes = Arc::new(AtomicU64::new(0));
     let logged_first_rx = Arc::new(AtomicBool::new(false));
@@ -280,6 +283,7 @@ async fn run_quic_session_attempt(
     let mut host_paused = false;
     let mut last_seen_decoded: u64 = 0;
     let mut stream_ready_at: Option<Instant> = None;
+    let mut clipboard_img_reasm = ClipboardImageReassembler::new();
     let mut disconnect_reason: Option<String> = None;
     let mut auth_rejected: Option<String> = None;
     let mut feedback_tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(1), Duration::from_secs(1));
@@ -306,6 +310,7 @@ async fn run_quic_session_attempt(
                         telemetry.capture_width = if capture_width > 0 { capture_width } else { screen_width };
                         telemetry.capture_height = if capture_height > 0 { capture_height } else { screen_height };
                         telemetry.monitor_index = monitor_index; telemetry.monitor_count = monitor_count.max(1); telemetry.host_video_caps = video_caps;
+                        clipboard_image_enabled.store((video_caps & meshdesk_proto::VIDEO_CAP_CLIPBOARD_IMAGE) != 0, Ordering::Relaxed);
                         if !encoder_backend.is_empty() { telemetry.encoder_backend = encoder_backend; }
                         telemetry.decoder_backend = metrics.backend_str().to_string();
                         emit_session_event(&cfg.ev_tx, &cfg.repaint, SessionEvent::Telemetry { session_id: sid, telemetry: telemetry.clone() });
@@ -319,6 +324,11 @@ async fn run_quic_session_attempt(
                     Ok(Some(ControlMessage::ClipboardText { text })) => {
                         if cfg.clipboard_enabled.load(Ordering::Relaxed) && text.len() <= MAX_CLIPBOARD_BYTES
                             && let Err(err) = clipboard_state.apply_remote_text(text) { debug!(%err, session = sid.0, "failed to apply remote clipboard text"); }
+                    }
+                    Ok(Some(ControlMessage::ClipboardImageChunk { transfer_id, total_bytes, offset, sha256, data })) => {
+                        if cfg.clipboard_enabled.load(Ordering::Relaxed)
+                            && let Some(png) = clipboard_img_reasm.push_chunk(transfer_id, total_bytes, offset, sha256, &data)
+                            && let Err(err) = clipboard_state.apply_remote_image_png(&png) { debug!(%err, session = sid.0, "failed to apply remote clipboard image"); }
                     }
                     Ok(Some(ControlMessage::ChatText { text })) => {
                         if !text.trim().is_empty() && text.len() <= MAX_CHAT_BYTES {

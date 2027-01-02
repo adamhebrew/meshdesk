@@ -24,6 +24,7 @@ iroh = "1"
 iroh-mdns-address-lookup = "0.6"
 iroh-tickets = "1"
 openh264 = "0.9"
+png = "0.17"
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

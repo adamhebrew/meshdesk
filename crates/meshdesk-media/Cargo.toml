@@ -12,6 +12,7 @@ cpal.workspace = true
 meshdesk-proto.workspace = true
 enigo.workspace = true
 openh264.workspace = true
+png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

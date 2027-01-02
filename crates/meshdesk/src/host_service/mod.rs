@@ -1,4 +1,5 @@
 mod access_gate;
+mod clipboard_sync;
 mod datagram;
 mod session_guard;
 pub mod ui_bridge;
@@ -12,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arboard::Clipboard;
 use iroh::{
     Endpoint, EndpointId, RelayUrl,
     endpoint::Connection,
@@ -21,6 +21,7 @@ use iroh::{
 use meshdesk_media::{
     audio::{EncodedAudioPacket, spawn_audio_capture_thread},
     clipboard::ClipboardState,
+    clipboard_image::ClipboardImageReassembler,
     codec_backend::CodecBackendPreference,
     display_mode::list_usable_display_modes,
 };
@@ -298,6 +299,7 @@ impl ProtocolHandler for SessionHandler {
 
         let clipboard_stop = Arc::new(AtomicBool::new(false));
         let clipboard_state = ClipboardState::shared();
+        let mut clipboard_img_reasm = ClipboardImageReassembler::new();
         let mut clipboard_enabled = false;
         let mut clipboard_started = false;
         let mut video_permit: Option<VideoSessionPermit> = None;
@@ -366,33 +368,6 @@ impl ProtocolHandler for SessionHandler {
                     video_permit = Some(permit);
                     if let Some(b) = &self.ui_bridge {
                         b.register_active_session(peer_id.to_string(), ctrl_tx.clone(), Arc::clone(&kick_notify));
-                    }
-
-                    if snap.enable_clipboard && !clipboard_started {
-                        clipboard_started = true;
-                        let clip_stop = Arc::clone(&clipboard_stop);
-                        let clip_state = Arc::clone(&clipboard_state);
-                        let clip_tx = ctrl_tx.clone();
-                        std::thread::Builder::new()
-                            .name("meshdesk-host-clipboard".to_string())
-                            .spawn(move || {
-                                let mut clipboard = match Clipboard::new() {
-                                    Ok(c) => c,
-                                    Err(err) => {
-                                        warn!(%err, "host clipboard unavailable");
-                                        return;
-                                    }
-                                };
-                                while !clip_stop.load(Ordering::Relaxed) {
-                                    if let Some(text) = clip_state.poll_local_change(&mut clipboard)
-                                    {
-                                        let _ = clip_tx
-                                            .try_send(ControlMessage::ClipboardText { text });
-                                    }
-                                    std::thread::sleep(Duration::from_millis(400));
-                                }
-                            })
-                            .ok();
                     }
 
                     let layout = match VideoPipeline::probe_initial_layout(&VideoPipelineParams {
@@ -466,6 +441,11 @@ impl ProtocolHandler for SessionHandler {
                         })
                         .await;
 
+                    if snap.enable_clipboard && !clipboard_started {
+                        clipboard_started = true;
+                        let allow_img = (layout.negotiated_video_caps & meshdesk_proto::VIDEO_CAP_CLIPBOARD_IMAGE) != 0;
+                        clipboard_sync::spawn_host_clipboard_poller(Arc::clone(&clipboard_stop), Arc::clone(&clipboard_state), allow_img, ctrl_tx.clone());
+                    }
                     let capture_wake = Arc::new(datagram::CaptureWakeSignal::new());
                     if snap.allow_input {
                         let (tx, rx) = mpsc::sync_channel::<InputCommand>(256);
@@ -542,12 +522,15 @@ impl ProtocolHandler for SessionHandler {
                     }
                 }
                 ControlMessage::ClipboardText { text } => {
-                    if pipeline.is_some()
-                        && clipboard_enabled
-                        && text.len() <= MAX_CLIPBOARD_BYTES
+                    if pipeline.is_some() && clipboard_enabled && text.len() <= MAX_CLIPBOARD_BYTES
                         && let Err(err) = clipboard_state.apply_remote_text(text)
                     {
                         debug!(%err, "failed to apply remote clipboard text");
+                    }
+                }
+                ControlMessage::ClipboardImageChunk { transfer_id, total_bytes, offset, sha256, data } => {
+                    if pipeline.is_some() && clipboard_enabled {
+                        clipboard_sync::handle_incoming_clipboard_image_chunk(&mut clipboard_img_reasm, &clipboard_state, transfer_id, total_bytes, offset, sha256, &data);
                     }
                 }
                 ControlMessage::ChatText { text } => {
