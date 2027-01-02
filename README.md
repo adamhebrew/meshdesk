@@ -2,7 +2,7 @@
 
 基于 `iroh`（QUIC + NAT 穿透）与自建 Linux `iroh-relay` 的**自托管、低延迟跨平台远程桌面工具**。
 
-`v1.1.1` · `Rust Edition 2024` · `MIT OR Apache-2.0` · `Windows x86_64 / ARM64` · `macOS arm64` · `Linux Relay`
+`v1.2.0` · `Rust Edition 2024` · `MIT OR Apache-2.0` · `Windows x86_64 / ARM64` · `macOS arm64` · `Linux Relay`
 
 采用**端侧纯原生单窗口 C/S + 纯净隐蔽 443 中继**架构：
 - **原生桌面端（C/S，无浏览器 / 无本地 Web 服务）**：单一原生 `eframe (glow)` 窗口集成本机被控服务与多标签主控控制台，提供 macOS（Apple Silicon）`.dmg` 与 Windows（`x86_64` / `ARM64`）`.exe` 安装程序；支持端侧短指纹（`MD-XXXX-XXXX`）与设备簿别名直连。
@@ -31,7 +31,7 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 下载最新稳定版产物（当前 `v1.1.1`）
+### 1. 下载最新稳定版产物（当前 `v1.2.0`）
 
 - **最新 Release 总览页**：[https://github.com/adamhebrew/meshdesk/releases/latest](https://github.com/adamhebrew/meshdesk/releases/latest)
 - **云端构建进度**：[https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml](https://github.com/adamhebrew/meshdesk/actions/workflows/release.yml)
@@ -89,7 +89,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-推送版本标签（如 `git push origin v1.1.1`）或在 GitHub Actions 手动触发 `Build & Release` 工作流，即可自动完成 Windows（`x86_64` / `ARM64`）、macOS（`arm64`）与 Linux 中继产物的构建、SLSA 溯源签发与发布。
+推送版本标签（如 `git push origin v1.2.0`）或在 GitHub Actions 手动触发 `Build & Release` 工作流，即可自动完成 Windows（`x86_64` / `ARM64`）、macOS（`arm64`）与 Linux 中继产物的构建、SLSA 溯源签发与发布。
 
 ## 开源协议
 
