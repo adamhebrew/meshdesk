@@ -171,13 +171,12 @@ fn hash_rgba_tile(
     for y in y0..y1 {
         let row_start = y * stride;
         let row = &rgba[row_start + byte_x0..row_start + byte_x1];
-        let mut chunks = row.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let (chunks, rem) = row.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_ne_bytes(*chunk);
             acc = acc.rotate_left(5) ^ word;
             acc = acc.wrapping_mul(MUL);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             let mut tail = 0u64;
             for (i, &b) in rem.iter().enumerate() {

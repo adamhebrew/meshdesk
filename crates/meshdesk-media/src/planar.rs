@@ -74,21 +74,21 @@ impl PlanarFrameLayout {
         self.width >= 2 && self.height >= 2 && buf.len() >= self.total_bytes()
     }
 
-    pub fn y_slice<'a>(self, buf: &'a [u8]) -> &'a [u8] {
+    pub fn y_slice(self, buf: &[u8]) -> &[u8] {
         &buf[..self.y_len()]
     }
 
-    pub fn uv_slice<'a>(self, buf: &'a [u8]) -> &'a [u8] {
+    pub fn uv_slice(self, buf: &[u8]) -> &[u8] {
         let y = self.y_len();
         &buf[y..y + self.uv_interleaved_len()]
     }
 
-    pub fn u_slice<'a>(self, buf: &'a [u8]) -> &'a [u8] {
+    pub fn u_slice(self, buf: &[u8]) -> &[u8] {
         let y = self.y_len();
         &buf[y..y + self.u_len()]
     }
 
-    pub fn v_slice<'a>(self, buf: &'a [u8]) -> &'a [u8] {
+    pub fn v_slice(self, buf: &[u8]) -> &[u8] {
         let start = self.y_len() + self.u_len();
         &buf[start..start + self.v_len()]
     }
