@@ -75,10 +75,14 @@ jobs:
             runner: windows-latest
             rust_target: x86_64-pc-windows-msvc
             artifact: MeshDesk-Setup-windows-x86_64.exe
+            vdd_asset: VirtualDisplayDriver-x64.Driver.Only.zip
+            vdd_sha256: 9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066
           - arch: arm64
             runner: windows-11-arm
             rust_target: aarch64-pc-windows-msvc
             artifact: MeshDesk-Setup-windows-arm64.exe
+            vdd_asset: VirtualDisplayDriver-ARM64.Driver.Only.zip
+            vdd_sha256: 7cab01391c58219fd37d04d01114a1f9b55241c321b3b0b074ffbaa3868c2274
     steps:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -113,6 +117,37 @@ jobs:
             python3 packaging/generate_icons.py --windows-ico dist/MeshDesk.ico
           } else {
             py -3 packaging/generate_icons.py --windows-ico dist/MeshDesk.ico
+          }
+
+      - name: Download & verify signed MttVDD virtual display driver (26.12.3)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VDD_REPO: "VirtualDrivers/Virtual-Display-Driver"
+          VDD_TAG: "26.12.3"
+          VDD_ASSET: ${{ matrix.vdd_asset }}
+          VDD_SHA256: ${{ matrix.vdd_sha256 }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = Join-Path $env:RUNNER_TEMP $env:VDD_ASSET
+          $extractDir = Join-Path $env:RUNNER_TEMP "mttvdd-extract"
+          gh release download $env:VDD_TAG --repo $env:VDD_REPO --pattern $env:VDD_ASSET --dir $env:RUNNER_TEMP --clobber
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          if ($actual -ne $env:VDD_SHA256.ToLowerInvariant()) {
+            throw "MttVDD SHA-256 mismatch: expected $($env:VDD_SHA256), got $actual"
+          }
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $inf = Get-ChildItem -Path $extractDir -Recurse -Filter "MttVDD.inf" | Select-Object -First 1
+          if (-not $inf) {
+            throw "MttVDD.inf not found inside $($env:VDD_ASSET)"
+          }
+          $destDir = "dist\drivers\mttvdd"
+          if (Test-Path $destDir) { Remove-Item -Recurse -Force $destDir }
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          Copy-Item -Path (Join-Path $inf.DirectoryName "*") -Destination $destDir -Recurse -Force
+          if (-not (Test-Path (Join-Path $destDir "MttVDD.inf"))) {
+            throw "Expected dist\drivers\mttvdd\MttVDD.inf not found after copy"
           }
 
       - name: Build Windows installer (.exe via Inno Setup 6)

@@ -16,7 +16,7 @@ use meshdesk_media::{
     dirty_tiles::DirtyTileTracker,
     display_mode::{DisplayModeGuard, ModeSwitchOutcome, list_usable_display_modes},
     freshness::FreshnessSlot,
-    i444_sharpen::{DEFAULT_MAX_SHARPEN_BYTES, DEFAULT_STATIC_SHARPEN_DELAY, StaticSharpenScheduler, encode_i444_sharpen_rgba},
+    i444_sharpen::{DEFAULT_STATIC_SHARPEN_DELAY, StaticSharpenScheduler, compute_sharpen_byte_budget, encode_i444_sharpen_rgba},
     input::MonitorBounds,
     power::{
         DisplayAwakeGuard, attach_thread_to_active_input_desktop, is_input_desktop_accessible,
@@ -827,8 +827,10 @@ impl VideoPipeline {
                 let mut i444_buf = Vec::new(); let mut last_captured: Option<CapturedFrame> = None;
                 let mut last_reported_backend = encoder.backend_kind();
                 let mut last_reported_codec = encoder.codec_kind();
-                let mut emit_i444 = |cap: &CapturedFrame, fid: &mut u64| -> bool {
-                    let Some((sw, sh, data)) = encode_i444_sharpen_rgba(&cap.rgba, cap.width, cap.height, enc_max_w.load(Ordering::Relaxed), layout.color_space, DEFAULT_MAX_SHARPEN_BYTES, &mut i444_buf) else { return false; };
+                let mut live_bitrate_kbps = layout.bitrate_kbps;
+                let mut emit_i444 = |cap: &CapturedFrame, fid: &mut u64, br_kbps: u32| -> bool {
+                    let budget = compute_sharpen_byte_budget(br_kbps);
+                    let Some((sw, sh, data)) = encode_i444_sharpen_rgba(&cap.rgba, cap.width, cap.height, enc_max_w.load(Ordering::Relaxed), layout.color_space, budget, &mut i444_buf) else { return false; };
                     let header = VideoFrameHeader { frame_id: *fid, pts_us: now_us(), width: sw, height: sh, codec: CODEC_I444_SHARPEN, flags: FLAG_KEYFRAME | color_flag, payload_len: data.len() as u32 };
                     if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: data.into() }) { enc_idr.store(true, Ordering::Relaxed); }
                     enc_notify.notify_one(); *fid += 1; true
@@ -853,6 +855,7 @@ impl VideoPipeline {
                         if let Err(err) = encoder.reconfigure(target_br, target_fps) {
                             warn!(%err, "failed to reconfigure video encoder");
                         } else {
+                            live_bitrate_kbps = target_br;
                             let clamped_fps = target_fps.clamp(5, layout.max_fps);
                             enc_fps.store(clamped_fps, Ordering::Relaxed);
                             info!(bitrate_kbps = target_br, fps = clamped_fps, "ABR updated encoder settings");
@@ -861,7 +864,7 @@ impl VideoPipeline {
 
                     let Some(captured) = enc_in.wait_take_timeout(Duration::from_millis(120)) else {
                         let now = Instant::now(); sharpen_sched.set_mode(ChromaMode::from_wire_u8(enc_chroma.load(Ordering::Relaxed)), now);
-                        if chroma_444_ok && sharpen_sched.should_sharpen_still(now) && let Some(ref last) = last_captured { let _ = emit_i444(last, &mut frame_id); }
+                        if chroma_444_ok && sharpen_sched.should_sharpen_still(now) && let Some(ref last) = last_captured { let _ = emit_i444(last, &mut frame_id, live_bitrate_kbps); }
                         continue;
                     };
                     let captured = last_captured.insert(captured);
@@ -870,7 +873,7 @@ impl VideoPipeline {
                     let need_idr = enc_idr.swap(false, Ordering::Relaxed);
                     let dirty = dirty_tracker.inspect_rgba(&captured.rgba, captured.width, captured.height);
                     let is_motion = need_idr || !dirty.is_static();
-                    if is_motion && chroma_444_ok && sharpen_sched.on_motion_frame(now) && emit_i444(captured, &mut frame_id) {
+                    if is_motion && chroma_444_ok && sharpen_sched.on_motion_frame(now) && emit_i444(captured, &mut frame_id, live_bitrate_kbps) {
                         sharpen_sched.mark_sharpened(); static_streak = 0; enc_static.store(0, Ordering::Relaxed); continue;
                     }
                     let enc_res = if !is_motion {
@@ -905,7 +908,7 @@ impl VideoPipeline {
                         Ok(None) => {
                             static_streak = static_streak.saturating_add(1);
                             enc_static.store(static_streak, Ordering::Relaxed);
-                            if chroma_444_ok && sharpen_sched.should_sharpen_still(now) && emit_i444(captured, &mut frame_id) { continue; }
+                            if chroma_444_ok && sharpen_sched.should_sharpen_still(now) && emit_i444(captured, &mut frame_id, live_bitrate_kbps) { continue; }
                             match encoder.encode_still_refinement_if_due(&captured.rgba, captured.width, captured.height, now) {
                                 Ok(Some(pkt)) if !pkt.data.is_empty() => {
                                     let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;

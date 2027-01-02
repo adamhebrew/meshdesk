@@ -3,11 +3,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use meshdesk_proto::{
-    Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, read_frame, sanitize_relative_path,
-    write_frame,
+    Crc32, FILE_CHUNK_SIZE, FileRequest, FileResponse, Sha256, feed_sha256_prefix, read_frame,
+    sanitize_relative_path, write_frame,
 };
 use meshdesk_transport::path::inspect_active_path;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::iroh_client::{IrohRemoteClient, with_optional_timeout};
 use super::{PeerTarget, ProgressCallback, PullDestination, TransferProgress, TransferReceipt};
@@ -23,6 +23,12 @@ async fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     tokio::fs::rename(src, dst).await?;
     Ok(())
+}
+
+fn report_progress(cb: &Option<ProgressCallback>, transferred: u64, total: u64, elapsed: Duration) {
+    if let Some(f) = cb {
+        f(TransferProgress { transferred_bytes: transferred, total_bytes: total, elapsed });
+    }
 }
 
 pub(crate) async fn push_file_impl(
@@ -80,8 +86,11 @@ pub(crate) async fn push_file_impl(
             Ok((conn, path, send, recv, resume_offset))
         })
         .await?;
+        let mut sha = Sha256::new();
         if resume_offset > 0 {
-            file.seek(std::io::SeekFrom::Start(resume_offset)).await?;
+            feed_sha256_prefix(&mut file, &mut sha, resume_offset)
+                .await
+                .context("计算本地文件续传前缀 SHA-256 失败")?;
         }
 
         let start = Instant::now();
@@ -90,58 +99,39 @@ pub(crate) async fn push_file_impl(
         let mut sent = 0u64;
         let mut hasher = Crc32::new();
 
-        if let Some(cb) = &on_progress {
-            cb(TransferProgress {
-                transferred_bytes: resume_offset,
-                total_bytes: total_size,
-                elapsed: Duration::ZERO,
-            });
-        }
-
+        report_progress(&on_progress, resume_offset, total_size, Duration::ZERO);
         loop {
             let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
+            if n == 0 { break; }
             send.write_all(&buf[..n]).await?;
             hasher.update(&buf[..n]);
+            sha.update(&buf[..n]);
             sent += n as u64;
-
             let delay = client.pacing_delay();
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-
-            if let Some(cb) = &on_progress
-                && last_report.elapsed() >= Duration::from_millis(150)
-            {
-                cb(TransferProgress {
-                    transferred_bytes: resume_offset + sent,
-                    total_bytes: total_size,
-                    elapsed: start.elapsed(),
-                });
+            if !delay.is_zero() { tokio::time::sleep(delay).await; }
+            if last_report.elapsed() >= Duration::from_millis(150) {
+                report_progress(&on_progress, resume_offset + sent, total_size, start.elapsed());
                 last_report = Instant::now();
             }
         }
         let _ = send.finish();
-        let local_crc = hasher.finalize();
-
-        if let Some(cb) = &on_progress {
-            cb(TransferProgress {
-                transferred_bytes: resume_offset + sent,
-                total_bytes: total_size,
-                elapsed: start.elapsed(),
-            });
-        }
+        let (local_crc, local_sha256) = (hasher.finalize(), sha.finalize_hex());
+        report_progress(&on_progress, resume_offset + sent, total_size, start.elapsed());
 
         let result = match read_frame::<_, FileResponse>(&mut recv).await? {
             Some(FileResponse::Done {
                 bytes: _,
                 crc32,
                 saved_name,
+                sha256,
             }) => {
                 if crc32 != local_crc {
                     bail!("CRC32 校验不一致（本地={local_crc:08x}, 远端={crc32:08x}）");
+                }
+                if let Some(remote_sha) = sha256
+                    && remote_sha != local_sha256
+                {
+                    bail!("全文件 SHA-256 校验不一致（续传分片已损坏或源文件内容已变更）");
                 }
                 Ok(TransferReceipt {
                     filename: saved_name.unwrap_or(filename),
@@ -222,6 +212,17 @@ pub(crate) async fn pull_file_impl(
         }
         let part_path = PathBuf::from(format!("{}.meshdesk.part", dest_path.display()));
 
+        let mut sha = Sha256::new();
+        if confirmed_offset > 0 {
+            let mut existing = tokio::fs::File::open(&part_path)
+                .await
+                .with_context(|| format!("无法读取续传临时文件 {}", part_path.display()))?;
+            if let Err(err) = feed_sha256_prefix(&mut existing, &mut sha, confirmed_offset).await {
+                drop(existing);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err).context("读取续传前缀失败，已清理损坏临时文件");
+            }
+        }
         let mut file = if confirmed_offset > 0 {
             tokio::fs::OpenOptions::new()
                 .write(true)
@@ -242,86 +243,56 @@ pub(crate) async fn pull_file_impl(
         let mut received = 0u64;
         let mut hasher = Crc32::new();
 
-        if let Some(cb) = &on_progress {
-            cb(TransferProgress {
-                transferred_bytes: confirmed_offset,
-                total_bytes: total_size,
-                elapsed: Duration::ZERO,
-            });
-        }
-
+        report_progress(&on_progress, confirmed_offset, total_size, Duration::ZERO);
         while remaining > 0 {
             let to_read = (remaining as usize).min(buf.len());
             match recv.read(&mut buf[..to_read]).await {
                 Ok(Some(n)) if n > 0 => {
                     if let Err(err) = file.write_all(&buf[..n]).await {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&part_path).await;
+                        drop(file); let _ = tokio::fs::remove_file(&part_path).await;
                         return Err(err).context("写入本地临时文件失败");
                     }
-                    hasher.update(&buf[..n]);
-                    received += n as u64;
-                    remaining -= n as u64;
-
+                    hasher.update(&buf[..n]); sha.update(&buf[..n]);
+                    received += n as u64; remaining -= n as u64;
                     let delay = client.pacing_delay();
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
-                    }
-
-                    if let Some(cb) = &on_progress
-                        && last_report.elapsed() >= Duration::from_millis(150)
-                    {
-                        cb(TransferProgress {
-                            transferred_bytes: confirmed_offset + received,
-                            total_bytes: total_size,
-                            elapsed: start.elapsed(),
-                        });
+                    if !delay.is_zero() { tokio::time::sleep(delay).await; }
+                    if last_report.elapsed() >= Duration::from_millis(150) {
+                        report_progress(&on_progress, confirmed_offset + received, total_size, start.elapsed());
                         last_report = Instant::now();
                     }
                 }
                 Ok(_) => {
-                    let _ = file.flush().await;
-                    drop(file);
-                    if confirmed_offset + received == 0 {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                    }
-                    bail!(
-                        "传输中断：已接收 {}/{total_size} 字节（再次下载将自动断点续传）",
-                        confirmed_offset + received
-                    );
+                    let _ = file.flush().await; drop(file);
+                    if confirmed_offset + received == 0 { let _ = tokio::fs::remove_file(&part_path).await; }
+                    bail!("传输中断：已接收 {}/{total_size} 字节（再次下载将自动断点续传）", confirmed_offset + received);
                 }
                 Err(err) => {
-                    let _ = file.flush().await;
-                    drop(file);
-                    if confirmed_offset + received == 0 {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                    }
+                    let _ = file.flush().await; drop(file);
+                    if confirmed_offset + received == 0 { let _ = tokio::fs::remove_file(&part_path).await; }
                     return Err(err).context("读取远端文件流失败");
                 }
             }
         }
-
-        file.flush().await?;
-        drop(file);
-        let local_crc = hasher.finalize();
-
-        if let Some(cb) = &on_progress {
-            cb(TransferProgress {
-                transferred_bytes: confirmed_offset + received,
-                total_bytes: total_size,
-                elapsed: start.elapsed(),
-            });
-        }
+        file.flush().await?; drop(file);
+        let (local_crc, local_sha256) = (hasher.finalize(), sha.finalize_hex());
+        report_progress(&on_progress, confirmed_offset + received, total_size, start.elapsed());
 
         let result = match read_frame::<_, FileResponse>(&mut recv).await? {
             Some(FileResponse::Done {
                 bytes: _,
                 crc32,
+                sha256,
                 ..
             }) => {
                 if crc32 != local_crc {
                     let _ = tokio::fs::remove_file(&part_path).await;
                     bail!("CRC32 校验不一致（本地={local_crc:08x}, 远端={crc32:08x}）");
+                }
+                if let Some(remote_sha) = sha256
+                    && remote_sha != local_sha256
+                {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    bail!("全文件 SHA-256 校验不一致（续传分片已损坏或远端文件已变更），已清理损坏分片");
                 }
                 replace_file_atomic(&part_path, &dest_path).await?;
                 Ok(TransferReceipt {
@@ -386,5 +357,40 @@ pub(crate) fn resolve_pull_destination(
             }
         }
         PullDestination::ExactPath(path) => Ok(path.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn full_file_sha256_detects_tampered_resume_prefix_even_when_tail_crc_matches() {
+        let original: Vec<u8> = (0..131_072).map(|i| (i * 31 % 251) as u8).collect();
+        let resume_offset = 65_536u64;
+        let tail = &original[resume_offset as usize..];
+
+        let mut sender_cursor = std::io::Cursor::new(&original);
+        let mut sender_sha = Sha256::new();
+        feed_sha256_prefix(&mut sender_cursor, &mut sender_sha, resume_offset)
+            .await
+            .expect("hash sender prefix");
+        sender_sha.update(tail);
+        let mut sender_crc = Crc32::new();
+        sender_crc.update(tail);
+
+        let mut tampered_part = original[..resume_offset as usize].to_vec();
+        tampered_part[1024] ^= 0x01;
+        let mut recv_cursor = std::io::Cursor::new(&tampered_part);
+        let mut recv_sha = Sha256::new();
+        feed_sha256_prefix(&mut recv_cursor, &mut recv_sha, resume_offset)
+            .await
+            .expect("hash tampered prefix");
+        recv_sha.update(tail);
+        let mut recv_crc = Crc32::new();
+        recv_crc.update(tail);
+
+        assert_eq!(sender_crc.finalize(), recv_crc.finalize());
+        assert_ne!(sender_sha.finalize_hex(), recv_sha.finalize_hex());
     }
 }

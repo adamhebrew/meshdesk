@@ -3,5 +3,6 @@
 mod aux_workers;
 pub mod file_worker;
 pub mod manager;
+mod reconnect;
 mod viewport_sync;
 mod worker;

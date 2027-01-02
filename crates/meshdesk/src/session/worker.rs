@@ -31,6 +31,7 @@ use crate::state::session::{LinkPathKind, SessionId, SessionTelemetry};
 
 use super::aux_workers::{AuxWorkersConfig, spawn_session_aux_workers};
 use super::manager::{SessionEvent, SessionLaunchParams};
+use super::reconnect::{AttemptOutcome, MAX_RECONNECT_ATTEMPTS, RECONNECT_RESET_WINDOW, compute_reconnect_delay, sleep_until_retry_or_stop};
 use super::viewport_sync::{DecoderMetrics, unpack_dims};
 
 struct EncodedPacket {
@@ -161,35 +162,60 @@ pub(super) fn spawn_remote_worker(cfg: RemoteWorkerConfig) {
     rt.spawn(async move { run_quic_session_loop(cfg, encoded_slot, metrics).await });
 }
 
+fn emit_session_event(tx: &std_mpsc::Sender<SessionEvent>, r: &RepaintHook, ev: SessionEvent) {
+    let _ = tx.send(ev);
+    (r)();
+}
+
 async fn run_quic_session_loop(
     mut cfg: RemoteWorkerConfig,
     encoded_slot: Arc<FreshnessSlot<EncodedPacket>>,
     metrics: Arc<DecoderMetrics>,
 ) {
     let sid = cfg.session_id;
-    let notify = |tx: &std_mpsc::Sender<SessionEvent>, r: &RepaintHook, ev: SessionEvent| {
-        let _ = tx.send(ev);
-        (r)();
+    let mut attempt: u32 = 0;
+    let final_reason = loop {
+        if cfg.stop_flag.load(Ordering::Relaxed) { break None; }
+        let banner = if attempt == 0 { "正在建立 QUIC P2P/中继连接...".to_string() } else { format!("正在自动重连（第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次）...") };
+        emit_session_event(&cfg.ev_tx, &cfg.repaint, SessionEvent::StatusBanner { session_id: sid, message: banner });
+        match run_quic_session_attempt(&mut cfg, &encoded_slot, &metrics).await {
+            AttemptOutcome::UserStopped => break None,
+            AttemptOutcome::AuthRejected(reason) => break Some(reason),
+            AttemptOutcome::TransientDisconnect { reason, stable_established } => {
+                if stable_established { attempt = 0; }
+                if attempt >= MAX_RECONNECT_ATTEMPTS { break Some(format!("{reason}（已重试 {MAX_RECONNECT_ATTEMPTS} 次仍未恢复）")); }
+                attempt += 1;
+                let delay = compute_reconnect_delay(attempt);
+                warn!(session = sid.0, attempt, delay_secs = delay.as_secs(), %reason, "session disconnected; scheduling auto-reconnect");
+                emit_session_event(&cfg.ev_tx, &cfg.repaint, SessionEvent::StatusBanner { session_id: sid, message: format!("{reason}，{} 秒后自动重连（第 {attempt}/{MAX_RECONNECT_ATTEMPTS} 次）...", delay.as_secs()) });
+                if !sleep_until_retry_or_stop(delay, &cfg.stop_flag).await { break None; }
+            }
+        }
     };
+    let user_stopped = cfg.stop_flag.swap(true, Ordering::Relaxed);
+    if !user_stopped && let Some(reason) = final_reason {
+        emit_session_event(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected { session_id: sid, reason });
+    }
+}
 
-    notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::StatusBanner { session_id: sid, message: "正在建立 QUIC P2P/中继连接...".to_string() });
-
+async fn run_quic_session_attempt(
+    cfg: &mut RemoteWorkerConfig,
+    encoded_slot: &Arc<FreshnessSlot<EncodedPacket>>,
+    metrics: &Arc<DecoderMetrics>,
+) -> AttemptOutcome {
+    let sid = cfg.session_id;
     let (conn, protocol) = match cfg.endpoint.connect(cfg.params.addr.clone(), ALPN_V2).await {
         Ok(c) => (c, ControlProtocol::V2Binary),
         Err(_) => match cfg.endpoint.connect(cfg.params.addr.clone(), ALPN).await {
             Ok(c) => (c, ControlProtocol::V1Json),
-            Err(err) => {
-                notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected { session_id: sid, reason: format!("连接失败：{err}") });
-                return;
-            }
+            Err(err) => return if cfg.stop_flag.load(Ordering::Relaxed) { AttemptOutcome::UserStopped } else { AttemptOutcome::TransientDisconnect { reason: format!("连接失败：{err}"), stable_established: false } },
         },
     };
-
+    if cfg.stop_flag.load(Ordering::Relaxed) { conn.close(0u32.into(), b"cancelled"); return AttemptOutcome::UserStopped; }
     let Ok((mut send, mut recv)) = conn.open_bi().await else {
-        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected { session_id: sid, reason: "无法打开控制双向流".to_string() });
-        return;
+        conn.close(0u32.into(), b"open_bi failed");
+        return AttemptOutcome::TransientDisconnect { reason: "无法打开控制双向流".to_string(), stable_established: false };
     };
-
     let client_video_caps = detect_preferred_backend_for(CodecBackendPreference::resolve(cfg.params.codec_backend.as_deref())).to_video_caps_mask()
         | meshdesk_proto::VIDEO_CAP_VIRTUAL_DISPLAY_4K | meshdesk_proto::VIDEO_CAP_EXCLUSIVE_VIRTUAL_DISPLAY
         | meshdesk_proto::VIDEO_CAP_CURSOR_LAYER | meshdesk_proto::VIDEO_CAP_CHROMA_444;
@@ -199,23 +225,21 @@ async fn run_quic_session_loop(
         color_bt709_full: true, video_caps: client_video_caps,
     };
     if let Err(err) = write_control_frame(protocol, &mut send, &start).await {
-        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected { session_id: sid, reason: format!("发送握手失败：{err}") });
-        return;
+        conn.close(0u32.into(), b"handshake failed");
+        return AttemptOutcome::TransientDisconnect { reason: format!("发送握手失败：{err}"), stable_established: false };
     }
-
+    let attempt_stop = Arc::new(AtomicBool::new(false));
     let (clipboard_state, auto_muted) = spawn_session_aux_workers(AuxWorkersConfig {
         rt_handle: cfg.rt_handle.clone(), endpoint: cfg.endpoint.clone(), addr: cfg.params.addr.clone(),
-        access_token: cfg.params.access_token.clone(), stop_flag: Arc::clone(&cfg.stop_flag),
+        access_token: cfg.params.access_token.clone(), stop_flag: Arc::clone(&attempt_stop),
         video_paused: Arc::clone(&cfg.video_paused), user_muted: Arc::clone(&cfg.muted_flag),
         clipboard_enabled: Arc::clone(&cfg.clipboard_enabled), view_only: cfg.params.view_only, ctrl_tx: cfg.ctrl_tx.clone(),
     });
-
-    // 有界并发接收视频单向流（最多 4 路并发读流，消除接收端队头阻塞 + 保序防旧帧覆盖）
     let received_video_bytes = Arc::new(AtomicU64::new(0));
     let logged_first_rx = Arc::new(AtomicBool::new(false));
     let (vid_conn, vid_stop, vid_paused, vid_slot, vid_metrics, vid_bytes) = (
-        conn.clone(), Arc::clone(&cfg.stop_flag), Arc::clone(&cfg.video_paused),
-        Arc::clone(&encoded_slot), Arc::clone(&metrics), Arc::clone(&received_video_bytes),
+        conn.clone(), Arc::clone(&attempt_stop), Arc::clone(&cfg.video_paused),
+        Arc::clone(encoded_slot), Arc::clone(metrics), Arc::clone(&received_video_bytes),
     );
     let video_task = tokio::spawn(async move {
         let sem = Arc::new(Semaphore::new(4));
@@ -255,8 +279,9 @@ async fn run_quic_session_loop(
     let mut watchdog = VideoWatchdog::new(Instant::now());
     let mut host_paused = false;
     let mut last_seen_decoded: u64 = 0;
+    let mut stream_ready_at: Option<Instant> = None;
     let mut disconnect_reason: Option<String> = None;
-    let mut notified_disconnect = false;
+    let mut auth_rejected: Option<String> = None;
     let mut feedback_tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(1), Duration::from_secs(1));
     feedback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -276,39 +301,32 @@ async fn run_quic_session_loop(
             res = read_control_frame(protocol, &mut recv) => {
                 match res {
                     Ok(Some(ControlMessage::StreamInfo { width, height, fps, screen_width, screen_height, monitor_index, monitor_count, capture_width, capture_height, encoder_backend, video_caps, .. })) => {
+                        stream_ready_at.get_or_insert_with(Instant::now);
                         telemetry.encode_width = width; telemetry.encode_height = height; telemetry.decoded_fps = fps;
                         telemetry.capture_width = if capture_width > 0 { capture_width } else { screen_width };
                         telemetry.capture_height = if capture_height > 0 { capture_height } else { screen_height };
                         telemetry.monitor_index = monitor_index; telemetry.monitor_count = monitor_count.max(1); telemetry.host_video_caps = video_caps;
                         if !encoder_backend.is_empty() { telemetry.encoder_backend = encoder_backend; }
                         telemetry.decoder_backend = metrics.backend_str().to_string();
-                        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Telemetry { session_id: sid, telemetry: telemetry.clone() });
+                        emit_session_event(&cfg.ev_tx, &cfg.repaint, SessionEvent::Telemetry { session_id: sid, telemetry: telemetry.clone() });
                     }
                     Ok(Some(ControlMessage::HostStatus { state, message })) => {
                         host_paused = !matches!(state, HostDesktopState::Active);
                         let locked = matches!(state, HostDesktopState::LockedOrSecureDesktop);
-                        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::HostLocked { session_id: sid, locked, message });
+                        emit_session_event(&cfg.ev_tx, &cfg.repaint, SessionEvent::HostLocked { session_id: sid, locked, message });
                     }
-                    Ok(Some(ControlMessage::AuthFailed { reason })) => {
-                        notified_disconnect = true;
-                        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected { session_id: sid, reason });
-                        break;
-                    }
+                    Ok(Some(ControlMessage::AuthFailed { reason })) => { auth_rejected = Some(reason); break; }
                     Ok(Some(ControlMessage::ClipboardText { text })) => {
-                        if cfg.clipboard_enabled.load(Ordering::Relaxed)
-                            && text.len() <= MAX_CLIPBOARD_BYTES
-                            && let Err(err) = clipboard_state.apply_remote_text(text)
-                        {
-                            debug!(%err, session = sid.0, "failed to apply remote clipboard text");
-                        }
+                        if cfg.clipboard_enabled.load(Ordering::Relaxed) && text.len() <= MAX_CLIPBOARD_BYTES
+                            && let Err(err) = clipboard_state.apply_remote_text(text) { debug!(%err, session = sid.0, "failed to apply remote clipboard text"); }
                     }
                     Ok(Some(ControlMessage::ChatText { text })) => {
                         if !text.trim().is_empty() && text.len() <= MAX_CHAT_BYTES {
-                            notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::ChatMessage { session_id: sid, text });
+                            emit_session_event(&cfg.ev_tx, &cfg.repaint, SessionEvent::ChatMessage { session_id: sid, text });
                         }
                     }
                     Ok(Some(ControlMessage::CursorUpdate { x_norm, y_norm, visible, shape })) => {
-                        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::CursorUpdate { session_id: sid, x_norm, y_norm, visible, shape });
+                        emit_session_event(&cfg.ev_tx, &cfg.repaint, SessionEvent::CursorUpdate { session_id: sid, x_norm, y_norm, visible, shape });
                     }
                     Ok(None) => { disconnect_reason = Some("被控端已关闭远控连接".to_string()); break; }
                     Err(err) => { disconnect_reason = Some(format!("控制连接已中断：{err}")); break; }
@@ -317,80 +335,51 @@ async fn run_quic_session_loop(
             }
             _ = feedback_tick.tick() => {
                 let snap = inspect_active_path(&conn);
-                let next_path = match snap.kind {
-                    ActivePathKind::Direct => LinkPathKind::DirectP2p,
-                    ActivePathKind::Relay => LinkPathKind::Relay,
-                    ActivePathKind::Unknown => LinkPathKind::Connecting,
-                };
+                let next_path = match snap.kind { ActivePathKind::Direct => LinkPathKind::DirectP2p, ActivePathKind::Relay => LinkPathKind::Relay, ActivePathKind::Unknown => LinkPathKind::Connecting };
                 let rtt_ms_f32 = snap.rtt.map(|d| d.as_secs_f32() * 1000.0).unwrap_or(0.0);
                 let next_rtt = rtt_ms_f32.round() as u32;
                 let fps_now = metrics.decoded_frames.swap(0, Ordering::Relaxed).min(u8::MAX as u64) as u8;
                 let total_dec = metrics.total_decoded_frames.load(Ordering::Relaxed);
-                if total_dec > last_seen_decoded {
-                    last_seen_decoded = total_dec;
-                    watchdog.on_frame_received(Instant::now());
-                }
+                if total_dec > last_seen_decoded { last_seen_decoded = total_dec; watchdog.on_frame_received(Instant::now()); }
                 if !cfg.video_paused.load(Ordering::Relaxed) {
                     match watchdog.tick(Instant::now(), metrics.awaiting_idr.load(Ordering::Relaxed), host_paused) {
                         WatchdogAction::Healthy => {}
                         WatchdogAction::RequestKeyframe { attempt } => {
                             warn!(session = sid.0, attempt, "video watchdog requesting keyframe");
-                            if write_control_frame(protocol, &mut send, &ControlMessage::RequestKeyframe).await.is_err() {
-                                disconnect_reason = Some("请求关键帧失败，连接已断开".to_string());
-                                break;
-                            }
+                            if write_control_frame(protocol, &mut send, &ControlMessage::RequestKeyframe).await.is_err() { disconnect_reason = Some("请求关键帧失败，连接已断开".to_string()); break; }
                         }
-                        WatchdogAction::ForceReconnect { reason } => {
-                            warn!(session = sid.0, reason, "video watchdog detected stream stall");
-                            disconnect_reason = Some(reason.to_string());
-                            break;
-                        }
+                        WatchdogAction::ForceReconnect { reason } => { warn!(session = sid.0, reason, "video watchdog detected stream stall"); disconnect_reason = Some(reason.to_string()); break; }
                     }
                 }
                 let dropped_total = metrics.dropped_frames.load(Ordering::Relaxed);
                 let decode_us_now = metrics.decode_ema_us.load(Ordering::Relaxed);
                 let (dec_w, dec_h) = unpack_dims(metrics.decoded_dims.load(Ordering::Relaxed));
-                let next_enc_w = if dec_w > 0 { dec_w } else { telemetry.encode_width };
-                let next_enc_h = if dec_h > 0 { dec_h } else { telemetry.encode_height };
-                let rx_bytes = received_video_bytes.swap(0, Ordering::Relaxed);
-                let live_kbps = ((rx_bytes.saturating_mul(8)) / 1000).min(u32::MAX as u64) as u32;
+                let (next_enc_w, next_enc_h) = (if dec_w > 0 { dec_w } else { telemetry.encode_width }, if dec_h > 0 { dec_h } else { telemetry.encode_height });
+                let live_kbps = ((received_video_bytes.swap(0, Ordering::Relaxed).saturating_mul(8)) / 1000).min(u32::MAX as u64) as u32;
                 match audio_guard.on_tick(rtt_ms_f32, dropped_total) {
                     AudioAutoMuteAction::AutoMuted => auto_muted.store(true, Ordering::Relaxed),
                     AudioAutoMuteAction::AutoResumed => auto_muted.store(false, Ordering::Relaxed),
                     AudioAutoMuteAction::Unchanged => {}
                 }
                 let dec_backend = metrics.backend_str();
-                let fb = ControlMessage::StreamFeedback {
-                    rtt_ms: rtt_ms_f32, decoded_fps: fps_now, dropped_frames: dropped_total,
-                    direct: matches!(snap.kind, ActivePathKind::Direct),
-                };
-                if let Err(err) = write_control_frame(protocol, &mut send, &fb).await {
-                    disconnect_reason = Some(format!("心跳反馈发送失败：{err}"));
-                    break;
-                }
-                if telemetry.path != next_path || telemetry.rtt_ms != next_rtt
-                    || telemetry.decoded_fps != fps_now || telemetry.decode_us != decode_us_now
-                    || telemetry.dropped_frames != dropped_total || telemetry.bitrate_kbps != live_kbps
-                    || telemetry.encode_width != next_enc_w || telemetry.encode_height != next_enc_h
-                    || telemetry.decoder_backend != dec_backend
+                let fb = ControlMessage::StreamFeedback { rtt_ms: rtt_ms_f32, decoded_fps: fps_now, dropped_frames: dropped_total, direct: matches!(snap.kind, ActivePathKind::Direct) };
+                if let Err(err) = write_control_frame(protocol, &mut send, &fb).await { disconnect_reason = Some(format!("心跳反馈发送失败：{err}")); break; }
+                if telemetry.path != next_path || telemetry.rtt_ms != next_rtt || telemetry.decoded_fps != fps_now || telemetry.decode_us != decode_us_now
+                    || telemetry.dropped_frames != dropped_total || telemetry.bitrate_kbps != live_kbps || telemetry.encode_width != next_enc_w
+                    || telemetry.encode_height != next_enc_h || telemetry.decoder_backend != dec_backend
                 {
-                    telemetry.path = next_path; telemetry.rtt_ms = next_rtt; telemetry.decoded_fps = fps_now;
-                    telemetry.decode_us = decode_us_now; telemetry.dropped_frames = dropped_total;
-                    telemetry.bitrate_kbps = live_kbps; telemetry.encode_width = next_enc_w;
+                    telemetry.path = next_path; telemetry.rtt_ms = next_rtt; telemetry.decoded_fps = fps_now; telemetry.decode_us = decode_us_now;
+                    telemetry.dropped_frames = dropped_total; telemetry.bitrate_kbps = live_kbps; telemetry.encode_width = next_enc_w;
                     telemetry.encode_height = next_enc_h; telemetry.decoder_backend = dec_backend.to_string();
-                    notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Telemetry { session_id: sid, telemetry: telemetry.clone() });
+                    emit_session_event(&cfg.ev_tx, &cfg.repaint, SessionEvent::Telemetry { session_id: sid, telemetry: telemetry.clone() });
                 }
             }
         }
     }
-
-    let user_stopped = cfg.stop_flag.swap(true, Ordering::Relaxed);
-    if !notified_disconnect && !user_stopped {
-        notify(&cfg.ev_tx, &cfg.repaint, SessionEvent::Disconnected {
-            session_id: sid,
-            reason: disconnect_reason.unwrap_or_else(|| "远控连接已断开".to_string()),
-        });
-    }
+    attempt_stop.store(true, Ordering::Relaxed);
     video_task.abort();
     conn.close(0u32.into(), b"session closed");
+    if cfg.stop_flag.load(Ordering::Relaxed) { AttemptOutcome::UserStopped }
+    else if let Some(reason) = auth_rejected { AttemptOutcome::AuthRejected(reason) }
+    else { AttemptOutcome::TransientDisconnect { reason: disconnect_reason.unwrap_or_else(|| "远控连接已断开".to_string()), stable_established: stream_ready_at.is_some_and(|t| t.elapsed() >= RECONNECT_RESET_WINDOW) } }
 }

@@ -1,5 +1,7 @@
+pub mod hash;
 pub mod v2;
 pub mod video_caps;
+pub use self::hash::{Sha256, feed_sha256_prefix};
 pub use self::v2::{
     ALPN_V2, ControlProtocol, DATAGRAM_MOUSE_MOVE_LEN, DATAGRAM_MOUSE_MOVE_MAGIC, PROTO_V2_VERSION,
     V2Frame, decode_mouse_move_datagram, encode_mouse_move_datagram, read_control_frame,
@@ -461,12 +463,8 @@ pub enum FileResponse {
         dir: String,
         files: Vec<RemoteFileEntry>,
     },
-    /// 传输完成并附带校验值（续传时为本次传输区间的字节数与 CRC32）
-    Done {
-        bytes: u64,
-        crc32: u32,
-        saved_name: Option<String>,
-    },
+    /// 传输完成并附带校验值（crc32 为本次区间校验，sha256 为 0..size 全文件完整性校验）
+    Done { bytes: u64, crc32: u32, saved_name: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] sha256: Option<String> },
     /// 权限拒绝或 I/O 错误
     Error { message: String },
 }
@@ -1028,6 +1026,11 @@ mod tests {
         let resume_resp = serde_json::to_vec(&FileResponse::ResumeReady { offset: 65536 }).unwrap();
         match serde_json::from_slice::<FileResponse>(&resume_resp).expect("resume ready") {
             FileResponse::ResumeReady { offset } => assert_eq!(offset, 65536),
+            other => panic!("unexpected: {other:?}"),
+        }
+        let legacy_done = br#"{"status":"done","bytes":10,"crc32":42,"saved_name":null}"#;
+        match serde_json::from_slice::<FileResponse>(legacy_done).expect("legacy done") {
+            FileResponse::Done { bytes: 10, crc32: 42, saved_name: None, sha256: None } => {}
             other => panic!("unexpected: {other:?}"),
         }
     }

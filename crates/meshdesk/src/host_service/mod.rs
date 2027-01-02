@@ -29,7 +29,7 @@ use meshdesk_proto::{
     AUDIO_CODEC_ADPCM_IMA, AudioFrameHeader, AudioStartRequest, AudioStartResponse, ControlMessage,
     ControlProtocol, Crc32, DISPLAY_PROTOCOL_V2_HOST_MODE, FILE_CHUNK_SIZE, FileRequest,
     FileResponse, INPUT_PROTOCOL_V2_SCANCODE, MAX_CHAT_BYTES, MAX_CLIPBOARD_BYTES, MAX_FILE_PATH_DEPTH, PlatformOs,
-    RemoteDisplayModeInfo, RemoteFileEntry, read_control_frame, read_frame, sanitize_relative_path,
+    RemoteDisplayModeInfo, RemoteFileEntry, Sha256, feed_sha256_prefix, read_control_frame, read_frame, sanitize_relative_path,
     write_audio_frame, write_control_frame, write_frame,
 };
 use meshdesk_transport::{
@@ -38,7 +38,7 @@ use meshdesk_transport::{
     path::{ActivePathKind, inspect_active_path},
     storage::{StorageGovernance, StoragePolicy},
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -791,53 +791,42 @@ impl ProtocolHandler for FileTransferHandler {
                     return Ok(());
                 }
 
+                let mut sha = Sha256::new();
+                if resume_offset > 0 {
+                    let pre = match tokio::fs::File::open(&part_path).await {
+                        Ok(mut rd) => feed_sha256_prefix(&mut rd, &mut sha, resume_offset).await,
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = pre {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        let _ = write_frame(&mut send, &FileResponse::Error { message: format!("failed to hash staging prefix: {err}") }).await;
+                        let _ = send.finish();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
+                        return Ok(());
+                    }
+                }
                 let open_res = if resume_offset > 0 {
-                    tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .append(true)
-                        .open(&part_path)
-                        .await
+                    tokio::fs::OpenOptions::new().write(true).append(true).open(&part_path).await
                 } else {
                     tokio::fs::File::create(&part_path).await
                 };
                 let mut file = match open_res {
                     Ok(f) => f,
                     Err(err) => {
-                        let _ = write_frame(
-                            &mut send,
-                            &FileResponse::Error {
-                                message: format!("failed to open staging file: {err}"),
-                            },
-                        )
-                        .await;
+                        let _ = write_frame(&mut send, &FileResponse::Error { message: format!("failed to open staging file: {err}") }).await;
                         let _ = send.finish();
-                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed())
-                            .await;
+                        let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
                         return Ok(());
                     }
                 };
 
-                let ready_frame = if resume_offset > 0 {
-                    FileResponse::ResumeReady {
-                        offset: resume_offset,
-                    }
-                } else {
-                    FileResponse::Ready
-                };
+                let ready_frame = if resume_offset > 0 { FileResponse::ResumeReady { offset: resume_offset } } else { FileResponse::Ready };
                 if write_frame(&mut send, &ready_frame).await.is_err() {
-                    if resume_offset == 0 {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                    }
+                    if resume_offset == 0 { let _ = tokio::fs::remove_file(&part_path).await; }
                     return Ok(());
                 }
 
-                info!(
-                    %peer_id,
-                    file = %safe_name,
-                    size,
-                    resume_offset,
-                    "receiving file from peer"
-                );
+                info!(%peer_id, file = %safe_name, size, resume_offset, "receiving file from peer");
                 let mut buf = vec![0u8; FILE_CHUNK_SIZE];
                 let mut remaining = size.saturating_sub(resume_offset);
                 let mut received = 0u64;
@@ -855,29 +844,19 @@ impl ProtocolHandler for FileTransferHandler {
                                 break;
                             }
                             hasher.update(&buf[..n]);
+                            sha.update(&buf[..n]);
                             received += n as u64;
                             remaining -= n as u64;
                         }
-                        Ok(_) => {
-                            transfer_err = Some(format!(
-                                "unexpected EOF after {}/{size} bytes",
-                                resume_offset + received
-                            ));
-                            break;
-                        }
-                        Err(err) => {
-                            transfer_err = Some(format!("stream read error: {err}"));
-                            break;
-                        }
+                        Ok(_) => { transfer_err = Some(format!("unexpected EOF after {}/{size} bytes", resume_offset + received)); break; }
+                        Err(err) => { transfer_err = Some(format!("stream read error: {err}")); break; }
                     }
                 }
 
                 if let Some(msg) = transfer_err {
                     let _ = file.flush().await;
                     drop(file);
-                    if disk_err || !resume || (resume_offset + received) == 0 {
-                        let _ = tokio::fs::remove_file(&part_path).await;
-                    }
+                    if disk_err || !resume || (resume_offset + received) == 0 { let _ = tokio::fs::remove_file(&part_path).await; }
                     warn!(%peer_id, file = %safe_name, %msg, "file upload interrupted");
                     let _ = write_frame(&mut send, &FileResponse::Error { message: msg }).await;
                 } else {
@@ -885,32 +864,11 @@ impl ProtocolHandler for FileTransferHandler {
                     drop(file);
                     if let Err(err) = replace_file_atomic(&part_path, &final_path).await {
                         let _ = tokio::fs::remove_file(&part_path).await;
-                        let _ = write_frame(
-                            &mut send,
-                            &FileResponse::Error {
-                                message: format!("failed to finalize file: {err}"),
-                            },
-                        )
-                        .await;
+                        let _ = write_frame(&mut send, &FileResponse::Error { message: format!("failed to finalize file: {err}") }).await;
                     } else {
-                        let crc = hasher.finalize();
-                        info!(
-                            %peer_id,
-                            path = %final_path.display(),
-                            bytes = received,
-                            resume_offset,
-                            crc32 = format!("{crc:08x}"),
-                            "file upload complete"
-                        );
-                        let _ = write_frame(
-                            &mut send,
-                            &FileResponse::Done {
-                                bytes: received,
-                                crc32: crc,
-                                saved_name: Some(safe_name),
-                            },
-                        )
-                        .await;
+                        let (crc, sha256) = (hasher.finalize(), sha.finalize_hex());
+                        info!(%peer_id, path = %final_path.display(), bytes = received, resume_offset, crc32 = format!("{crc:08x}"), "file upload complete");
+                        let _ = write_frame(&mut send, &FileResponse::Done { bytes: received, crc32: crc, saved_name: Some(safe_name), sha256: Some(sha256) }).await;
                     }
                 }
             }
@@ -996,39 +954,18 @@ impl ProtocolHandler for FileTransferHandler {
                 };
 
                 let effective_offset = offset.min(size);
+                let mut sha = Sha256::new();
                 if effective_offset > 0
-                    && let Err(err) = file.seek(std::io::SeekFrom::Start(effective_offset)).await
+                    && let Err(err) = feed_sha256_prefix(&mut file, &mut sha, effective_offset).await
                 {
-                    let _ = write_frame(
-                        &mut send,
-                        &FileResponse::Error {
-                            message: format!("failed to seek '{safe_name}': {err}"),
-                        },
-                    )
-                    .await;
+                    let _ = write_frame(&mut send, &FileResponse::Error { message: format!("failed to hash prefix '{safe_name}': {err}") }).await;
                     let _ = send.finish();
                     let _ = tokio::time::timeout(Duration::from_secs(3), connection.closed()).await;
                     return Ok(());
                 }
 
-                info!(
-                    %peer_id,
-                    file = %safe_name,
-                    size,
-                    offset = effective_offset,
-                    "sending file to peer"
-                );
-                if write_frame(
-                    &mut send,
-                    &FileResponse::FileMeta {
-                        filename: safe_name.clone(),
-                        size,
-                        offset: effective_offset,
-                    },
-                )
-                .await
-                .is_err()
-                {
+                info!(%peer_id, file = %safe_name, size, offset = effective_offset, "sending file to peer");
+                if write_frame(&mut send, &FileResponse::FileMeta { filename: safe_name.clone(), size, offset: effective_offset }).await.is_err() {
                     return Ok(());
                 }
 
@@ -1040,29 +977,17 @@ impl ProtocolHandler for FileTransferHandler {
                     match file.read(&mut buf).await {
                         Ok(0) => break,
                         Ok(n) => {
-                            if send.write_all(&buf[..n]).await.is_err() {
-                                return Ok(());
-                            }
+                            if send.write_all(&buf[..n]).await.is_err() { return Ok(()); }
                             hasher.update(&buf[..n]);
+                            sha.update(&buf[..n]);
                             sent += n as u64;
                         }
-                        Err(err) => {
-                            warn!(%peer_id, file = %safe_name, %err, "disk read error during pull");
-                            return Ok(());
-                        }
+                        Err(err) => { warn!(%peer_id, file = %safe_name, %err, "disk read error during pull"); return Ok(()); }
                     }
                 }
 
-                let crc = hasher.finalize();
-                let _ = write_frame(
-                    &mut send,
-                    &FileResponse::Done {
-                        bytes: sent,
-                        crc32: crc,
-                        saved_name: None,
-                    },
-                )
-                .await;
+                let (crc, sha256) = (hasher.finalize(), sha.finalize_hex());
+                let _ = write_frame(&mut send, &FileResponse::Done { bytes: sent, crc32: crc, saved_name: None, sha256: Some(sha256) }).await;
                 info!(
                     %peer_id,
                     file = %safe_name,

@@ -20,10 +20,20 @@ const FLAG_BT709_FULL: u8 = 1 << 0;
 
 /// 静止自动补发 4:4:4 锐化帧的默认延迟（300ms）。
 pub const DEFAULT_STATIC_SHARPEN_DELAY: Duration = Duration::from_millis(300);
-/// 单帧 4:4:4 锐化负载默认体积预算（6 MiB，严格低于 8 MiB 线协议上限；超预算自动回退 4:2:0）。
+/// 单帧 4:4:4 锐化负载默认体积上限（6 MiB，严格低于 8 MiB 线协议上限；超预算自动回退 4:2:0）。
 pub const DEFAULT_MAX_SHARPEN_BYTES: usize = 6 * 1024 * 1024;
+/// 单帧 4:4:4 锐化负载最低体积预算（160 KiB，确保低码率下干净界面仍有机会锐化）。
+pub const MIN_SHARPEN_BYTES: usize = 160 * 1024;
 const MAX_SHARPEN_WIDTH: usize = 7680;
 const MAX_SHARPEN_HEIGHT: usize = 4320;
+
+/// 按当前 ABR 实时码率计算单帧 4:4:4 锐化负载字节预算（≤ 0.4s 链路带宽，钳位至 `160 KiB..=6 MiB`）。
+/// 防止弱网或高熵壁纸场景下 4:4:4 帧体积过大触发 1.5s 发送超时与强制 IDR 风暴。
+pub fn compute_sharpen_byte_budget(bitrate_kbps: u32) -> usize {
+    (bitrate_kbps as usize)
+        .saturating_mul(50)
+        .clamp(MIN_SHARPEN_BYTES, DEFAULT_MAX_SHARPEN_BYTES)
+}
 
 #[inline(always)]
 fn rgb_to_yuv_pixel(r: i32, g: i32, b: i32, color_space: ColorSpace) -> (u8, u8, u8) {
@@ -468,5 +478,14 @@ mod tests {
         assert!(sched.on_motion_frame(t0 + Duration::from_millis(2200)));
         sched.mark_sharpened();
         assert!(!sched.should_sharpen_still(t0 + Duration::from_millis(3000)));
+    }
+
+    #[test]
+    fn sharpen_byte_budget_tracks_abr_bitrate_and_clamps() {
+        assert_eq!(compute_sharpen_byte_budget(0), MIN_SHARPEN_BYTES);
+        assert_eq!(compute_sharpen_byte_budget(1_000), MIN_SHARPEN_BYTES);
+        assert_eq!(compute_sharpen_byte_budget(10_000), 500_000);
+        assert_eq!(compute_sharpen_byte_budget(50_000), 2_500_000);
+        assert_eq!(compute_sharpen_byte_budget(200_000), DEFAULT_MAX_SHARPEN_BYTES);
     }
 }
