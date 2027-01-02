@@ -829,7 +829,7 @@ impl VideoPipeline {
                 let mut emit_i444 = |cap: &CapturedFrame, fid: &mut u64| -> bool {
                     let Some((sw, sh, data)) = encode_i444_sharpen_rgba(&cap.rgba, cap.width, cap.height, enc_max_w.load(Ordering::Relaxed), layout.color_space, DEFAULT_MAX_SHARPEN_BYTES, &mut i444_buf) else { return false; };
                     let header = VideoFrameHeader { frame_id: *fid, pts_us: now_us(), width: sw, height: sh, codec: CODEC_I444_SHARPEN, flags: FLAG_KEYFRAME | color_flag, payload_len: data.len() as u32 };
-                    if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: data }) { enc_idr.store(true, Ordering::Relaxed); }
+                    if enc_out.push_and_report_drop(OutgoingVideoFrame { header, payload: data.into() }) { enc_idr.store(true, Ordering::Relaxed); }
                     enc_notify.notify_one(); *fid += 1; true
                 };
 
