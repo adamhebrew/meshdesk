@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use iroh::endpoint::Connection;
 use meshdesk_media::{
     abr::{AdaptiveController, recommended_bitrate_kbps},
-    capture::{CapturedFrame, ScreenCapturer},
+    capture::{CaptureOutcome, CapturedFrame, ScreenCapturer},
     codec_backend::{
         CodecBackendKind, CodecBackendPreference, create_video_encoder_for_codec,
         detect_preferred_backend_for,
@@ -406,6 +406,7 @@ impl VideoPipeline {
                     }
                 };
 
+                info!(monitor = layout.monitor_index, backend = capturer.backend_name(), "initialized host screen capturer");
                 let mut cur_mon = layout.monitor_index;
                 let mut cur_bounds = capturer.monitor_bounds();
                 let mut last_bounds_poll = Instant::now();
@@ -608,8 +609,10 @@ impl VideoPipeline {
                         }
                     }
 
-                    match capturer.capture() {
-                        Ok(f) => {
+                    let target_interval = compute_capture_interval(cur_fps, cap_static.load(Ordering::Relaxed));
+                    let mut event_waited = false;
+                    match capturer.capture_next(target_interval.as_millis().clamp(1, 100) as u32) {
+                        Ok(CaptureOutcome::Frame(f)) => {
                             capture_error_streak = 0;
                             if reported_host_state != HostDesktopState::Active {
                                 reported_host_state = HostDesktopState::Active;
@@ -676,6 +679,12 @@ impl VideoPipeline {
                                 let _ = cap_ctrl_tx.try_send(ControlMessage::CursorUpdate { x_norm: c.x_norm, y_norm: c.y_norm, visible: c.visible, shape: c.shape });
                             }
                         }
+                        Ok(CaptureOutcome::Unchanged) => {
+                            capture_error_streak = 0; cap_static.fetch_add(1, Ordering::Relaxed); event_waited = capturer.is_event_driven_wait();
+                            if cursor_layer_enabled && let Some(c) = capture_host_cursor(cur_bounds).and_then(|s| cursor_filter.filter(s)) {
+                                let _ = cap_ctrl_tx.try_send(ControlMessage::CursorUpdate { x_norm: c.x_norm, y_norm: c.y_norm, visible: c.visible, shape: c.shape });
+                            }
+                        }
                         Err(err) => {
                             capture_error_streak = capture_error_streak.saturating_add(1);
                             warn!(%err, streak = capture_error_streak, "screen capture error");
@@ -737,16 +746,8 @@ impl VideoPipeline {
                         }
                     }
 
-                    let target_interval = compute_capture_interval(
-                        cur_fps,
-                        cap_static.load(Ordering::Relaxed),
-                    );
                     let elapsed = tick.elapsed();
-                    if elapsed < target_interval
-                        && cap_wake_sig.wait_for(wake_seq, target_interval - elapsed)
-                    {
-                        cap_static.store(0, Ordering::Relaxed);
-                    }
+                    if !event_waited && elapsed < target_interval && cap_wake_sig.wait_for(wake_seq, target_interval - elapsed) { cap_static.store(0, Ordering::Relaxed); }
                 }
                 info!(dropped = cap_out.dropped_count(), "capture loop stopped");
             })
@@ -823,7 +824,7 @@ impl VideoPipeline {
                 let mut dirty_tracker = DirtyTileTracker::new();
                 let chroma_444_ok = (layout.negotiated_video_caps & VIDEO_CAP_CHROMA_444) != 0;
                 let mut sharpen_sched = StaticSharpenScheduler::new(DEFAULT_STATIC_SHARPEN_DELAY);
-                let mut i444_buf = Vec::new();
+                let mut i444_buf = Vec::new(); let mut last_captured: Option<CapturedFrame> = None;
                 let mut last_reported_backend = encoder.backend_kind();
                 let mut last_reported_codec = encoder.codec_kind();
                 let mut emit_i444 = |cap: &CapturedFrame, fid: &mut u64| -> bool {
@@ -858,13 +859,18 @@ impl VideoPipeline {
                         }
                     }
 
-                    let Some(captured) = enc_in.wait_take_timeout(Duration::from_millis(120)) else { continue; };
+                    let Some(captured) = enc_in.wait_take_timeout(Duration::from_millis(120)) else {
+                        let now = Instant::now(); sharpen_sched.set_mode(ChromaMode::from_wire_u8(enc_chroma.load(Ordering::Relaxed)), now);
+                        if chroma_444_ok && sharpen_sched.should_sharpen_still(now) && let Some(ref last) = last_captured { let _ = emit_i444(last, &mut frame_id); }
+                        continue;
+                    };
+                    let captured = last_captured.insert(captured);
                     let now = Instant::now();
                     sharpen_sched.set_mode(ChromaMode::from_wire_u8(enc_chroma.load(Ordering::Relaxed)), now);
                     let need_idr = enc_idr.swap(false, Ordering::Relaxed);
                     let dirty = dirty_tracker.inspect_rgba(&captured.rgba, captured.width, captured.height);
                     let is_motion = need_idr || !dirty.is_static();
-                    if is_motion && chroma_444_ok && sharpen_sched.on_motion_frame(now) && emit_i444(&captured, &mut frame_id) {
+                    if is_motion && chroma_444_ok && sharpen_sched.on_motion_frame(now) && emit_i444(captured, &mut frame_id) {
                         sharpen_sched.mark_sharpened(); static_streak = 0; enc_static.store(0, Ordering::Relaxed); continue;
                     }
                     let enc_res = if !is_motion {
@@ -899,7 +905,7 @@ impl VideoPipeline {
                         Ok(None) => {
                             static_streak = static_streak.saturating_add(1);
                             enc_static.store(static_streak, Ordering::Relaxed);
-                            if chroma_444_ok && sharpen_sched.should_sharpen_still(now) && emit_i444(&captured, &mut frame_id) { continue; }
+                            if chroma_444_ok && sharpen_sched.should_sharpen_still(now) && emit_i444(captured, &mut frame_id) { continue; }
                             match encoder.encode_still_refinement_if_due(&captured.rgba, captured.width, captured.height, now) {
                                 Ok(Some(pkt)) if !pkt.data.is_empty() => {
                                     let flags = (if pkt.keyframe { FLAG_KEYFRAME } else { 0 }) | color_flag;

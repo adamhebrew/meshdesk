@@ -11,6 +11,21 @@ pub struct CapturedFrame {
     pub rgba: Vec<u8>,
 }
 
+/// 单次采图结果：区分有新像素帧与硬件通知桌面静止无变化（零拷贝跳过）。
+#[derive(Debug, Clone)]
+pub enum CaptureOutcome {
+    Frame(CapturedFrame),
+    Unchanged,
+}
+
+enum NativeBackend {
+    #[cfg(target_os = "windows")]
+    Dxgi(crate::capture_dxgi::DxgiDuplicator),
+    #[cfg(target_os = "macos")]
+    MacOsCg(crate::capture_macos::MacOsDisplayCapturer),
+    Xcap,
+}
+
 /// 显示器摘要信息（用于 `--list-monitors`、多屏切换与高 DPI 坐标映射）。
 #[derive(Debug, Clone)]
 pub struct MonitorInfo {
@@ -69,9 +84,10 @@ impl MonitorInfo {
     }
 }
 
-/// 基于 `xcap` 的跨平台桌面采集器（Windows: DXGI / macOS: CoreGraphics/SCK）。
+/// 跨平台桌面采集器（Windows 原生 DXGI Desktop Duplication / macOS 原生 CoreGraphics，自动回退 `xcap`）。
 pub struct ScreenCapturer {
     monitor: Monitor,
+    backend: NativeBackend,
     monitor_index: usize,
     monitor_count: usize,
     bounds: MonitorBounds,
@@ -154,12 +170,54 @@ impl ScreenCapturer {
             height: monitor.height().unwrap_or(1080).max(1) as u16,
             scale_factor: monitor.scale_factor().unwrap_or(1.0),
         };
+        #[cfg(target_os = "windows")]
+        let backend = match crate::capture_dxgi::DxgiDuplicator::for_bounds(bounds) {
+            Ok(dup) => NativeBackend::Dxgi(dup),
+            Err(err) => {
+                tracing::warn!(%err, "DXGI desktop duplication unavailable; falling back to xcap");
+                NativeBackend::Xcap
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let backend = match crate::capture_macos::MacOsDisplayCapturer::for_bounds(bounds) {
+            Ok(cg) => NativeBackend::MacOsCg(cg),
+            Err(err) => {
+                tracing::warn!(%err, "macOS CoreGraphics capturer unavailable; falling back to xcap");
+                NativeBackend::Xcap
+            }
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let backend = NativeBackend::Xcap;
+
         Ok(Self {
             monitor,
+            backend,
             monitor_index: idx,
             monitor_count: monitors.len(),
             bounds,
         })
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            #[cfg(target_os = "windows")]
+            NativeBackend::Dxgi(_) => "windows-dxgi-duplication",
+            #[cfg(target_os = "macos")]
+            NativeBackend::MacOsCg(_) => "macos-coregraphics",
+            NativeBackend::Xcap => "xcap",
+        }
+    }
+
+    /// 后端是否已在 `capture_next(timeout_ms)` 内以事件驱动方式等待硬件合成器（如 DXGI）。
+    pub fn is_event_driven_wait(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            matches!(self.backend, NativeBackend::Dxgi(_))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 
     pub fn monitor_index(&self) -> usize {
@@ -183,7 +241,32 @@ impl ScreenCapturer {
         self.bounds
     }
 
+    /// 采集下一帧；Windows DXGI 静止时可在 `timeout_ms` 超时后零拷贝返回 `CaptureOutcome::Unchanged`。
+    pub fn capture_next(&mut self, timeout_ms: u32) -> Result<CaptureOutcome> {
+        #[cfg(not(target_os = "windows"))]
+        let _ = timeout_ms;
+
+        match &mut self.backend {
+            #[cfg(target_os = "windows")]
+            NativeBackend::Dxgi(dup) => dup.capture_next(timeout_ms),
+            #[cfg(target_os = "macos")]
+            NativeBackend::MacOsCg(cg) => match cg.capture_frame() {
+                Ok(out) => Ok(out),
+                Err(err) => {
+                    tracing::warn!(%err, "macOS CoreGraphics capture failed; switching to xcap fallback");
+                    self.backend = NativeBackend::Xcap;
+                    self.capture_xcap().map(CaptureOutcome::Frame)
+                }
+            },
+            NativeBackend::Xcap => self.capture_xcap().map(CaptureOutcome::Frame),
+        }
+    }
+
     pub fn capture(&self) -> Result<CapturedFrame> {
+        self.capture_xcap()
+    }
+
+    fn capture_xcap(&self) -> Result<CapturedFrame> {
         let img = self
             .monitor
             .capture_image()
@@ -217,5 +300,16 @@ mod tests {
         assert_eq!((pw, ph), (3024, 1964));
         #[cfg(not(target_os = "macos"))]
         assert_eq!((pw, ph), (1512, 982));
+    }
+
+    #[test]
+    fn capture_outcome_distinguishes_frame_and_unchanged() {
+        let frame = CaptureOutcome::Frame(CapturedFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        });
+        assert!(matches!(frame, CaptureOutcome::Frame(ref f) if f.width == 2 && f.height == 2));
+        assert!(matches!(CaptureOutcome::Unchanged, CaptureOutcome::Unchanged));
     }
 }

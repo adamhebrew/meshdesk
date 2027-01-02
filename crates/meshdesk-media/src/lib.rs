@@ -1,6 +1,11 @@
 pub mod abr;
 pub mod audio;
 pub mod capture;
+#[cfg(target_os = "windows")]
+pub(crate) mod capture_dxgi;
+#[cfg(target_os = "macos")]
+pub(crate) mod capture_macos;
+pub mod capture_swizzle;
 pub mod clipboard;
 pub mod codec;
 pub mod codec_backend;
