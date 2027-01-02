@@ -165,6 +165,11 @@ impl WorkspaceState {
                     s.open_popover = None;
                 }
             }
+            UiAction::ToggleSessionHud(id) => {
+                if let Some(s) = self.remotes.get_mut(&id) {
+                    s.hud_visible = !s.hud_visible;
+                }
+            }
             UiAction::ReconnectSession(id) => {
                 if let Some(s) = self.remotes.get_mut(&id) {
                     s.host_locked = false;

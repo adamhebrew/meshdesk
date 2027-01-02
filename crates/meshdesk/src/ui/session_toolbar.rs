@@ -200,6 +200,13 @@ pub fn render_session_toolbar(
                             });
                         }
                         if ui
+                            .selectable_label(session.hud_visible, "诊断")
+                            .on_hover_text("开关右上角实时连接质量与权限排查 HUD")
+                            .clicked()
+                        {
+                            actions.push(UiAction::ToggleSessionHud(sid));
+                        }
+                        if ui
                             .selectable_label(
                                 session.fullscreen,
                                 if session.fullscreen { "退出全屏" } else { "全屏" },

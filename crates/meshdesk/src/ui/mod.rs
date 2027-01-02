@@ -9,6 +9,7 @@ pub mod host_session_panel;
 mod layout_tests;
 pub mod modals;
 pub mod palette;
+pub mod session_hud;
 pub mod session_toolbar;
 pub mod session_viewport;
 mod settings_sections;

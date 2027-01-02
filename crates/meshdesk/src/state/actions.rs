@@ -67,6 +67,7 @@ pub enum UiAction {
     ToolbarPointerEnter(SessionId),
     ToggleToolbarPopover(SessionId, ToolbarPopover),
     CloseToolbarPopover(SessionId),
+    ToggleSessionHud(SessionId),
     ReconnectSession(SessionId),
     SwitchSessionMonitor(SessionId, usize),
     RequestSessionKeyframe(SessionId),

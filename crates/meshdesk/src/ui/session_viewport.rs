@@ -196,6 +196,8 @@ pub fn render_session_viewport(
             });
     }
 
+    super::session_hud::render_session_hud(ui.ctx(), session, theme, actions);
+
     if session.chat_open {
         render_chat_drawer(ui.ctx(), session, chat_draft, theme, actions);
     }
