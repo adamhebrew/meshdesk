@@ -39,10 +39,6 @@ pub struct MfH264Decoder {
 unsafe impl Send for MfH264Decoder {}
 
 impl MfH264Decoder {
-    /// 创建硬件加速优先的 Media Foundation H.264 解码器（无 GPU 硬解时返回错误供工厂回退 OpenH264）。
-    pub fn new() -> Result<Self> {
-        Self::with_codec(VideoCodecKind::H264)
-    }
 
     /// 创建指定编码格式（H.264 / HEVC）的 Media Foundation GPU 硬件解码器。
     pub fn with_codec(codec: VideoCodecKind) -> Result<Self> {

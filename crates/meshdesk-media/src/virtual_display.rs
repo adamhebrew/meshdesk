@@ -211,6 +211,7 @@ enum PlatformHandle {
     #[cfg(target_os = "windows")]
     Windows(crate::virtual_display_win::WindowsVirtualDisplayHandle),
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[allow(dead_code)]
     Unsupported,
 }
 

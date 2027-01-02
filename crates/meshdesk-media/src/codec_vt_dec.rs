@@ -100,9 +100,6 @@ pub struct VtH264Decoder {
 unsafe impl Send for VtH264Decoder {}
 
 impl VtH264Decoder {
-    pub fn new() -> Result<Self> {
-        Self::with_codec(VideoCodecKind::H264)
-    }
 
     pub fn with_codec(codec: VideoCodecKind) -> Result<Self> {
         Ok(Self {

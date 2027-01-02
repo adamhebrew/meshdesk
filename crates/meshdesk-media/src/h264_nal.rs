@@ -146,8 +146,11 @@ pub fn hevc_nal_unit_type(nal: &[u8]) -> u8 {
     nal.first().map_or(0, |b| (b >> 1) & 0x3F)
 }
 
+/// HEVC 参数集切片三元组 `(VPS, SPS, PPS)`。
+pub type HevcParamSets<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
+
 /// 从 HEVC Annex-B 帧中提取最新的 VPS (32)、SPS (33) 与 PPS (34)。
-pub fn extract_hevc_vps_sps_pps(annex_b: &[u8]) -> (Option<&[u8]>, Option<&[u8]>, Option<&[u8]>) {
+pub fn extract_hevc_vps_sps_pps(annex_b: &[u8]) -> HevcParamSets<'_> {
     let (mut vps, mut sps, mut pps) = (None, None, None);
     for nal in split_annex_b_nals(annex_b) {
         match hevc_nal_unit_type(nal) {
