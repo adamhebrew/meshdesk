@@ -13,13 +13,15 @@ use super::iroh_client::{IrohRemoteClient, with_optional_timeout};
 use super::{PeerTarget, ProgressCallback, PullDestination, TransferProgress, TransferReceipt};
 
 async fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
     if let Err(err) = tokio::fs::rename(src, dst).await {
-        #[cfg(windows)]
         if dst.exists() && tokio::fs::remove_file(dst).await.is_ok() {
             return tokio::fs::rename(src, dst).await;
         }
         return Err(err);
     }
+    #[cfg(not(windows))]
+    tokio::fs::rename(src, dst).await?;
     Ok(())
 }
 

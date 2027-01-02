@@ -206,13 +206,15 @@ fn part_path_for(final_path: &Path) -> PathBuf {
 }
 
 async fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
     if let Err(err) = tokio::fs::rename(src, dst).await {
-        #[cfg(windows)]
         if dst.exists() && tokio::fs::remove_file(dst).await.is_ok() {
             return tokio::fs::rename(src, dst).await;
         }
         return Err(err);
     }
+    #[cfg(not(windows))]
+    tokio::fs::rename(src, dst).await?;
     Ok(())
 }
 
