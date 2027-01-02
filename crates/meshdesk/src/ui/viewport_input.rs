@@ -344,7 +344,8 @@ mod tests {
         };
         let mut out = Vec::new();
         tracker.reset_if_needed(&mut out);
-        assert_eq!(out, vec![InputEvent::ReleaseAll]);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], InputEvent::ReleaseAll));
         assert!(!tracker.ime_composing);
         assert!(tracker.mods_down.iter().all(|&m| !m));
         // 幂等：再次调用不应重复下发 ReleaseAll
